@@ -105,6 +105,7 @@ pub enum UiEvent {
     WorkerVaultLocked,
     WorkerStartScreenshot,
     WorkerPinLatestClipboard,
+    WorkerReleaseAllClickThrough,
     WorkerToggleAllStickersHidden,
     WorkerShutdown,
 }
@@ -471,6 +472,9 @@ impl AppRuntime {
                     WorkerPushEvent::VaultLocked => UiEvent::WorkerVaultLocked,
                     WorkerPushEvent::StartScreenshot => UiEvent::WorkerStartScreenshot,
                     WorkerPushEvent::PinLatestClipboard => UiEvent::WorkerPinLatestClipboard,
+                    WorkerPushEvent::ReleaseAllClickThrough => {
+                        UiEvent::WorkerReleaseAllClickThrough
+                    }
                     WorkerPushEvent::ToggleAllStickersHidden => {
                         UiEvent::WorkerToggleAllStickersHidden
                     }
@@ -905,6 +909,9 @@ impl AppRuntime {
         };
         NativeTrayLabels {
             show_hide: crate::t!("tray.show_hide").into_owned(),
+            screenshot: crate::t!("tray.screenshot").into_owned(),
+            release_click_through: crate::t!("tray.release_click_through").into_owned(),
+            toggle_stickers_hidden: crate::t!("tray.toggle_stickers_hidden").into_owned(),
             pause_toggle,
             ignore_next_copy,
             settings: crate::t!("tray.settings").into_owned(),

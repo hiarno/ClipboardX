@@ -747,6 +747,7 @@ pub(super) fn handle_worker_ui_events(
             }
             UiEvent::WorkerStartScreenshot => shell.start_screenshot_session(cx),
             UiEvent::WorkerPinLatestClipboard => shell.pin_latest_clipboard(cx),
+            UiEvent::WorkerReleaseAllClickThrough => shell.release_all_stickers_click_through(cx),
             UiEvent::WorkerToggleAllStickersHidden => shell.toggle_all_stickers_hidden(cx),
             UiEvent::WorkerQueueClipCaptured(id) => {
                 let _ = shell.runtime.engine.reload_from_storage_if_changed();

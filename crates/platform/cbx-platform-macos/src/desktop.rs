@@ -13,6 +13,9 @@ use cbx_platform_shared::{
 };
 
 const MENU_ID_SHOW_OR_HIDE: &str = "cbx.tray.show_or_hide";
+const MENU_ID_SCREENSHOT: &str = "cbx.tray.screenshot";
+const MENU_ID_RELEASE_CLICK_THROUGH: &str = "cbx.tray.release_click_through";
+const MENU_ID_TOGGLE_STICKERS_HIDDEN: &str = "cbx.tray.toggle_stickers_hidden";
 const MENU_ID_TOGGLE_PAUSE: &str = "cbx.tray.toggle_pause";
 const MENU_ID_IGNORE_NEXT: &str = "cbx.tray.ignore_next";
 const MENU_ID_SETTINGS: &str = "cbx.tray.settings";
@@ -22,6 +25,9 @@ const MENU_ID_QUIT: &str = "cbx.tray.quit";
 pub fn map_macos_tray_menu_id(id: &str) -> Option<TrayAction> {
     match id {
         MENU_ID_SHOW_OR_HIDE => Some(TrayAction::ShowOrHide),
+        MENU_ID_SCREENSHOT => Some(TrayAction::StartScreenshot),
+        MENU_ID_RELEASE_CLICK_THROUGH => Some(TrayAction::ReleaseAllClickThrough),
+        MENU_ID_TOGGLE_STICKERS_HIDDEN => Some(TrayAction::ToggleAllStickersHidden),
         MENU_ID_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
         MENU_ID_IGNORE_NEXT => Some(TrayAction::IgnoreNextCopy),
         MENU_ID_SETTINGS => Some(TrayAction::OpenSettings),
@@ -81,6 +87,9 @@ struct MacosTrayController {
     _tray: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
     item_show: tray_icon::menu::MenuItem,
+    item_screenshot: tray_icon::menu::MenuItem,
+    item_release_click_through: tray_icon::menu::MenuItem,
+    item_toggle_stickers_hidden: tray_icon::menu::MenuItem,
     item_pause: tray_icon::menu::MenuItem,
     item_ignore_next: tray_icon::menu::MenuItem,
     item_settings: tray_icon::menu::MenuItem,
@@ -116,6 +125,11 @@ impl TrayController for MacosTrayController {
 
     fn sync_labels(&self, labels: &NativeTrayLabels) {
         self.item_show.set_text(&labels.show_hide);
+        self.item_screenshot.set_text(&labels.screenshot);
+        self.item_release_click_through
+            .set_text(&labels.release_click_through);
+        self.item_toggle_stickers_hidden
+            .set_text(&labels.toggle_stickers_hidden);
         self.item_pause.set_text(&labels.pause_toggle);
         self.item_ignore_next.set_text(&labels.ignore_next_copy);
         self.item_settings.set_text(&labels.settings);
@@ -183,6 +197,20 @@ impl DesktopBackend for MacosDesktopBackend {
 
         let item_show =
             MenuItem::with_id(MENU_ID_SHOW_OR_HIDE, &initial_labels.show_hide, true, None);
+        let item_screenshot =
+            MenuItem::with_id(MENU_ID_SCREENSHOT, &initial_labels.screenshot, true, None);
+        let item_release_click_through = MenuItem::with_id(
+            MENU_ID_RELEASE_CLICK_THROUGH,
+            &initial_labels.release_click_through,
+            true,
+            None,
+        );
+        let item_toggle_stickers_hidden = MenuItem::with_id(
+            MENU_ID_TOGGLE_STICKERS_HIDDEN,
+            &initial_labels.toggle_stickers_hidden,
+            true,
+            None,
+        );
         let item_pause = MenuItem::with_id(
             MENU_ID_TOGGLE_PAUSE,
             &initial_labels.pause_toggle,
@@ -200,15 +228,20 @@ impl DesktopBackend for MacosDesktopBackend {
         let item_quit = MenuItem::with_id(MENU_ID_QUIT, &initial_labels.quit, true, None);
         let sep1 = PredefinedMenuItem::separator();
         let sep2 = PredefinedMenuItem::separator();
+        let sep3 = PredefinedMenuItem::separator();
 
         let menu = Menu::new();
         menu.append_items(&[
             &item_show,
             &sep1,
+            &item_screenshot,
+            &item_release_click_through,
+            &item_toggle_stickers_hidden,
+            &sep2,
             &item_pause,
             &item_ignore_next,
             &item_settings,
-            &sep2,
+            &sep3,
             &item_quit,
         ])
         .map_err(|err| {
@@ -230,6 +263,9 @@ impl DesktopBackend for MacosDesktopBackend {
             _tray: tray,
             _menu: menu,
             item_show,
+            item_screenshot,
+            item_release_click_through,
+            item_toggle_stickers_hidden,
             item_pause,
             item_ignore_next,
             item_settings,
@@ -352,6 +388,18 @@ mod tests {
         assert_eq!(
             map_macos_tray_menu_id(MENU_ID_SHOW_OR_HIDE),
             Some(TrayAction::ShowOrHide)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_SCREENSHOT),
+            Some(TrayAction::StartScreenshot)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_RELEASE_CLICK_THROUGH),
+            Some(TrayAction::ReleaseAllClickThrough)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_TOGGLE_STICKERS_HIDDEN),
+            Some(TrayAction::ToggleAllStickersHidden)
         );
         assert_eq!(
             map_macos_tray_menu_id(MENU_ID_TOGGLE_PAUSE),

@@ -232,24 +232,14 @@ impl ShellController {
     }
 
     pub(super) fn handle_tray_command(&mut self, command: TrayMenuCommand, cx: &mut App) {
-        match command {
-            TrayMenuCommand::Platform(action) => self.handle_tray_action(action, cx),
-            TrayMenuCommand::IgnoreNextCopy => {
-                self.handle_tray_action(TrayAction::IgnoreNextCopy, cx);
-            }
-            TrayMenuCommand::StartScreenshot => {
-                self.close_tray_menu(cx);
-                self.start_screenshot_session(cx);
-            }
-            TrayMenuCommand::ReleaseAllClickThrough => {
-                self.close_tray_menu(cx);
-                self.release_all_stickers_click_through(cx);
-            }
-            TrayMenuCommand::ToggleAllStickersHidden => {
-                self.close_tray_menu(cx);
-                self.toggle_all_stickers_hidden(cx);
-            }
-        }
+        let action = match command {
+            TrayMenuCommand::Platform(a) => a,
+            TrayMenuCommand::IgnoreNextCopy => TrayAction::IgnoreNextCopy,
+            TrayMenuCommand::StartScreenshot => TrayAction::StartScreenshot,
+            TrayMenuCommand::ReleaseAllClickThrough => TrayAction::ReleaseAllClickThrough,
+            TrayMenuCommand::ToggleAllStickersHidden => TrayAction::ToggleAllStickersHidden,
+        };
+        self.handle_tray_action(action, cx);
     }
 
     pub(super) fn handle_tray_action(&mut self, action: TrayAction, cx: &mut App) {
@@ -268,8 +258,18 @@ impl ShellController {
                     self.show_panel(cx);
                 }
             }
-            TrayAction::OpenMenu { x, y } => {
-                self.open_tray_menu(x, y, cx);
+            TrayAction::OpenMenu { x, y } => self.open_tray_menu(x, y, cx),
+            TrayAction::StartScreenshot => {
+                self.close_tray_menu(cx);
+                self.start_screenshot_session(cx);
+            }
+            TrayAction::ReleaseAllClickThrough => {
+                self.close_tray_menu(cx);
+                self.release_all_stickers_click_through(cx);
+            }
+            TrayAction::ToggleAllStickersHidden => {
+                self.close_tray_menu(cx);
+                self.toggle_all_stickers_hidden(cx);
             }
             TrayAction::TogglePause => {
                 self.close_tray_menu(cx);

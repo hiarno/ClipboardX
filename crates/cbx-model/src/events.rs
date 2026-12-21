@@ -31,21 +31,27 @@ pub enum SimulatedKey {
     Enter,
 }
 
-/// Actions triggered from the system tray icon, native Linux tray menu, or custom GPUI tray menu.
+/// Actions triggered from the system tray icon, native OS tray menu, or custom GPUI tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowOrHide,
     OpenMenu { x: i32, y: i32 },
+    StartScreenshot,
+    ReleaseAllClickThrough,
+    ToggleAllStickersHidden,
     TogglePause,
     IgnoreNextCopy,
     OpenSettings,
     Quit,
 }
 
-/// Localized label snapshot for OS-native tray menus (Linux KSNI).
+/// Localized label snapshot for OS-native tray menus (macOS `NSMenu` / Linux KSNI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTrayLabels {
     pub show_hide: String,
+    pub screenshot: String,
+    pub release_click_through: String,
+    pub toggle_stickers_hidden: String,
     pub pause_toggle: String,
     pub ignore_next_copy: String,
     pub settings: String,

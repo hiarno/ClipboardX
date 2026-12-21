@@ -45,6 +45,7 @@ pub enum WorkerPushEvent {
     VaultLocked,
     StartScreenshot,
     PinLatestClipboard,
+    ReleaseAllClickThrough,
     ToggleAllStickersHidden,
     Shutdown,
     ParentDisconnected,
@@ -200,6 +201,9 @@ impl WorkerIpcClient {
                             }
                             DaemonToWorkerMsg::PinLatestClipboard => {
                                 on_push(WorkerPushEvent::PinLatestClipboard);
+                            }
+                            DaemonToWorkerMsg::ReleaseAllClickThrough => {
+                                on_push(WorkerPushEvent::ReleaseAllClickThrough);
                             }
                             DaemonToWorkerMsg::ToggleAllStickersHidden => {
                                 on_push(WorkerPushEvent::ToggleAllStickersHidden);

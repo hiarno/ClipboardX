@@ -193,6 +193,7 @@ fn dispatch_or_spawn_worker(
         msg,
         DaemonToWorkerMsg::StartScreenshot
             | DaemonToWorkerMsg::PinLatestClipboard
+            | DaemonToWorkerMsg::ReleaseAllClickThrough
             | DaemonToWorkerMsg::ToggleAllStickersHidden
     )
     .then(|| msg.clone());
@@ -923,6 +924,32 @@ pub fn run_thin_daemon(
             match action {
                 TrayAction::ShowOrHide => {
                     let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
+                }
+                TrayAction::StartScreenshot => {
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
+                    dispatch_or_spawn_worker(
+                        &mut active_worker,
+                        &mut retiring_workers,
+                        &mut next_worker_id,
+                        &spawn_ctx,
+                        &DaemonToWorkerMsg::StartScreenshot,
+                        None,
+                    );
+                }
+                TrayAction::ReleaseAllClickThrough => {
+                    if let Some(worker) = active_worker.as_mut() {
+                        let _ = worker.send(&DaemonToWorkerMsg::ReleaseAllClickThrough);
+                    }
+                }
+                TrayAction::ToggleAllStickersHidden => {
+                    if let Some(worker) = active_worker.as_mut() {
+                        let _ = worker.send(&DaemonToWorkerMsg::ToggleAllStickersHidden);
+                    }
                 }
                 TrayAction::TogglePause => {
                     let next = !paused.load(Ordering::Acquire);
