@@ -1,0 +1,467 @@
+//! Pure-functional annotation editor state machine (`AnnotationFsm`) shared by
+//! the screenshot overlay and pin-sticker editor.
+
+use cbx_model::{
+    AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
+    AnnotationTool,
+};
+
+pub const ANNOTATION_STROKE_MIN: f32 = 1.0;
+pub const ANNOTATION_STROKE_MAX: f32 = 24.0;
+pub const ANNOTATION_FONT_MIN: f32 = 10.0;
+pub const ANNOTATION_FONT_MAX: f32 = 72.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActiveGesture {
+    Drawing {
+        anchor: AnnotationPoint,
+    },
+    Moving {
+        item_id: u64,
+        last_pos: AnnotationPoint,
+        pushed_undo: bool,
+    },
+}
+
+/// Pure annotation editor state machine with undo/redo, selection/dragging, deletion,
+/// and scroll-wheel stroke/font sizing.
+#[derive(Debug, Clone)]
+pub struct AnnotationFsm {
+    pub tool: AnnotationTool,
+    pub color: AnnotationColor,
+    pub stroke_width: f32,
+    pub font_size: f32,
+    pub items: Vec<AnnotationItem>,
+    pub draft: Option<AnnotationItem>,
+    pub selected_id: Option<u64>,
+    undo_stack: Vec<Vec<AnnotationItem>>,
+    redo_stack: Vec<Vec<AnnotationItem>>,
+    next_id: u64,
+    next_counter: u32,
+    gesture: Option<ActiveGesture>,
+}
+
+impl Default for AnnotationFsm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnnotationFsm {
+    pub fn new() -> Self {
+        Self {
+            tool: AnnotationTool::Select,
+            color: AnnotationColor::RED,
+            stroke_width: 3.0,
+            font_size: 20.0,
+            items: Vec::new(),
+            draft: None,
+            selected_id: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            next_id: 1,
+            next_counter: 1,
+            gesture: None,
+        }
+    }
+
+    pub fn set_tool(&mut self, tool: AnnotationTool) {
+        self.tool = tool;
+        self.draft = None;
+        self.gesture = None;
+    }
+
+    pub fn set_color(&mut self, color: AnnotationColor) {
+        self.color = color;
+    }
+
+    pub fn set_stroke_width(&mut self, width: f32) {
+        self.stroke_width = width.clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX);
+    }
+
+    /// Adjusts font size when `Text` tool is active, or stroke width otherwise.
+    pub fn adjust_wheel(&mut self, delta_steps: f32) {
+        if self.tool == AnnotationTool::Text {
+            self.font_size = (self.font_size + delta_steps * 2.0)
+                .clamp(ANNOTATION_FONT_MIN, ANNOTATION_FONT_MAX);
+        } else {
+            self.stroke_width = (self.stroke_width + delta_steps)
+                .clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX);
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.items.clone());
+        self.items = prev;
+        self.draft = None;
+        self.gesture = None;
+        if let Some(sel) = self.selected_id
+            && !self.items.iter().any(|it| it.id == sel)
+        {
+            self.selected_id = None;
+        }
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.items.clone());
+        self.items = next;
+        self.draft = None;
+        self.gesture = None;
+        true
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        let Some(pos) = self.items.iter().position(|it| it.id == sel) else {
+            self.selected_id = None;
+            return false;
+        };
+        self.push_undo_snapshot();
+        self.items.remove(pos);
+        self.selected_id = None;
+        true
+    }
+
+    pub fn pointer_down(&mut self, pos: AnnotationPoint) {
+        if self.tool == AnnotationTool::Select {
+            let hit = self
+                .items
+                .iter()
+                .rev()
+                .find(|it| it.hit_test(pos))
+                .map(|it| it.id);
+            self.selected_id = hit;
+            if let Some(item_id) = hit {
+                self.gesture = Some(ActiveGesture::Moving {
+                    item_id,
+                    last_pos: pos,
+                    pushed_undo: false,
+                });
+            }
+            return;
+        }
+
+        let id = self.alloc_id();
+        match self.tool {
+            AnnotationTool::CounterBubble => {
+                self.push_undo_snapshot();
+                let number = self.next_counter;
+                self.next_counter = self.next_counter.saturating_add(1);
+                let radius = (10.0 + self.stroke_width * 1.2).clamp(12.0, 28.0);
+                self.items.push(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::CounterBubble {
+                        pos,
+                        number,
+                        color: self.color,
+                        radius,
+                    },
+                });
+                self.selected_id = Some(id);
+            }
+            AnnotationTool::Text => {
+                self.push_undo_snapshot();
+                self.items.push(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Text {
+                        pos,
+                        text: "Text".to_owned(),
+                        color: self.color,
+                        font_size: self.font_size,
+                    },
+                });
+                self.selected_id = Some(id);
+            }
+            AnnotationTool::Rect => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Rect {
+                        rect: AnnotationRect::from_points(pos, pos),
+                        color: self.color,
+                        stroke_width: self.stroke_width,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Ellipse => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Ellipse {
+                        rect: AnnotationRect::from_points(pos, pos),
+                        color: self.color,
+                        stroke_width: self.stroke_width,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Arrow => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Arrow {
+                        start: pos,
+                        end: pos,
+                        color: self.color,
+                        stroke_width: self.stroke_width,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Pen | AnnotationTool::Highlighter => {
+                let highlighter = self.tool == AnnotationTool::Highlighter;
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Freehand {
+                        points: vec![pos],
+                        color: self.color,
+                        stroke_width: if highlighter {
+                            (self.stroke_width * 3.0).clamp(8.0, 36.0)
+                        } else {
+                            self.stroke_width
+                        },
+                        highlighter,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Mosaic => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Mosaic {
+                        rect: AnnotationRect::from_points(pos, pos),
+                        block_size: (self.stroke_width.round() as u32 * 3).clamp(6, 40),
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Blur => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Blur {
+                        rect: AnnotationRect::from_points(pos, pos),
+                        radius: (self.stroke_width.round() as u32 * 2).clamp(3, 24),
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Spotlight => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::Spotlight {
+                        rect: AnnotationRect::from_points(pos, pos),
+                        dim_alpha: 150,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::Select => {}
+        }
+    }
+
+    pub fn pointer_move(&mut self, pos: AnnotationPoint) {
+        let Some(gesture) = self.gesture else {
+            return;
+        };
+        match gesture {
+            ActiveGesture::Drawing { anchor } => {
+                if let Some(ref mut draft) = self.draft {
+                    match &mut draft.kind {
+                        AnnotationKind::Rect { rect, .. }
+                        | AnnotationKind::Ellipse { rect, .. }
+                        | AnnotationKind::Mosaic { rect, .. }
+                        | AnnotationKind::Blur { rect, .. }
+                        | AnnotationKind::Spotlight { rect, .. } => {
+                            *rect = AnnotationRect::from_points(anchor, pos);
+                        }
+                        AnnotationKind::Arrow { end, .. } => {
+                            *end = pos;
+                        }
+                        AnnotationKind::Freehand { points, .. } => {
+                            let should_push = points.last().is_none_or(|last| {
+                                let dx = pos.x - last.x;
+                                let dy = pos.y - last.y;
+                                dx * dx + dy * dy >= 2.25
+                            });
+                            if should_push {
+                                points.push(pos);
+                            }
+                        }
+                        AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => {}
+                    }
+                }
+            }
+            ActiveGesture::Moving {
+                item_id,
+                last_pos,
+                pushed_undo,
+            } => {
+                let dx = pos.x - last_pos.x;
+                let dy = pos.y - last_pos.y;
+                if dx.abs() < 0.01 && dy.abs() < 0.01 {
+                    return;
+                }
+                if !pushed_undo {
+                    self.push_undo_snapshot();
+                }
+                if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
+                    item.translate(dx, dy);
+                }
+                self.gesture = Some(ActiveGesture::Moving {
+                    item_id,
+                    last_pos: pos,
+                    pushed_undo: true,
+                });
+            }
+        }
+    }
+
+    pub fn pointer_up(&mut self) {
+        if let Some(draft) = self.draft.take()
+            && is_meaningful_draft(&draft)
+        {
+            self.push_undo_snapshot();
+            let id = draft.id;
+            self.items.push(draft);
+            self.selected_id = Some(id);
+        }
+        self.gesture = None;
+    }
+
+    /// Updates the text string of the currently selected `Text` annotation.
+    pub fn set_selected_text(&mut self, text: String) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel)
+            && let AnnotationKind::Text {
+                text: ref mut t, ..
+            } = item.kind
+        {
+            *t = text;
+            return true;
+        }
+        false
+    }
+
+    /// Returns committed annotations plus any in-progress draft stroke for live preview.
+    pub fn all_items(&self) -> Vec<AnnotationItem> {
+        let mut out = self.items.clone();
+        if let Some(ref d) = self.draft {
+            out.push(d.clone());
+        }
+        out
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        self.undo_stack.push(self.items.clone());
+        self.redo_stack.clear();
+    }
+}
+
+fn is_meaningful_draft(item: &AnnotationItem) -> bool {
+    match &item.kind {
+        AnnotationKind::Rect { rect, .. }
+        | AnnotationKind::Ellipse { rect, .. }
+        | AnnotationKind::Mosaic { rect, .. }
+        | AnnotationKind::Blur { rect, .. }
+        | AnnotationKind::Spotlight { rect, .. } => rect.width >= 2.0 || rect.height >= 2.0,
+        AnnotationKind::Arrow { start, end, .. } => {
+            let dx = end.x - start.x;
+            let dy = end.y - start.y;
+            dx * dx + dy * dy >= 9.0
+        }
+        AnnotationKind::Freehand { points, .. } => !points.is_empty(),
+        AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_redo_drag_and_delete_work_deterministically() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::Rect);
+        fsm.pointer_down(AnnotationPoint::new(10.0, 20.0));
+        fsm.pointer_move(AnnotationPoint::new(110.0, 80.0));
+        fsm.pointer_up();
+        assert_eq!(fsm.items.len(), 1);
+        assert!(fsm.can_undo());
+
+        // Drag existing mark in Select mode
+        fsm.set_tool(AnnotationTool::Select);
+        fsm.pointer_down(AnnotationPoint::new(50.0, 50.0));
+        fsm.pointer_move(AnnotationPoint::new(70.0, 90.0));
+        fsm.pointer_up();
+        let moved_rect = match &fsm.items[0].kind {
+            AnnotationKind::Rect { rect, .. } => *rect,
+            _ => unreachable!(),
+        };
+        assert!((moved_rect.x - 30.0).abs() < 0.01);
+        assert!((moved_rect.y - 60.0).abs() < 0.01);
+
+        // Undo restores pre-drag position; Redo re-applies drag
+        assert!(fsm.undo());
+        let orig_rect = match &fsm.items[0].kind {
+            AnnotationKind::Rect { rect, .. } => *rect,
+            _ => unreachable!(),
+        };
+        assert!((orig_rect.x - 10.0).abs() < 0.01);
+        assert!(fsm.redo());
+        assert!(fsm.delete_selected());
+        assert!(fsm.items.is_empty());
+        assert!(fsm.undo());
+        assert_eq!(fsm.items.len(), 1);
+    }
+
+    #[test]
+    fn wheel_adjusts_stroke_width_or_font_size_and_counter_increments() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::Pen);
+        let s0 = fsm.stroke_width;
+        fsm.adjust_wheel(2.0);
+        assert!((fsm.stroke_width - (s0 + 2.0)).abs() < 0.01);
+
+        fsm.set_tool(AnnotationTool::Text);
+        let f0 = fsm.font_size;
+        fsm.adjust_wheel(3.0);
+        assert!((fsm.font_size - (f0 + 6.0)).abs() < 0.01);
+
+        fsm.set_tool(AnnotationTool::CounterBubble);
+        fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+        fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+        assert_eq!(fsm.items.len(), 2);
+        let nums: Vec<u32> = fsm
+            .items
+            .iter()
+            .filter_map(|it| match it.kind {
+                AnnotationKind::CounterBubble { number, .. } => Some(number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nums, vec![1, 2]);
+    }
+}

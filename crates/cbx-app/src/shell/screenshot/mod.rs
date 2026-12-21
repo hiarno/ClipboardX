@@ -302,18 +302,26 @@ impl ShellController {
                 action,
                 selection,
                 frame,
+                annotations,
             } => match action {
                 ScreenshotAction::Copy => {
-                    execute_copy_action(&self.runtime, frame, selection);
+                    execute_copy_action(&self.runtime, frame, selection, annotations);
                 }
                 ScreenshotAction::Ocr => {
-                    execute_ocr_action(&self.runtime, frame, selection);
+                    execute_ocr_action(&self.runtime, frame, selection, annotations);
                 }
                 ScreenshotAction::Save => {
-                    execute_save_action(&self.runtime, frame, selection, cx);
+                    execute_save_action(&self.runtime, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Pin => {
-                    execute_pin_action(&self.runtime, frame, selection, self.weak_self.clone(), cx);
+                    execute_pin_action(
+                        &self.runtime,
+                        frame,
+                        selection,
+                        annotations,
+                        self.weak_self.clone(),
+                        cx,
+                    );
                 }
                 ScreenshotAction::Cancel => {}
             },

@@ -7,17 +7,19 @@ use std::time::{Duration, Instant};
 
 use cbx_engine::{decode_base64_bytes, parse_data_image_uri};
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, NativeWindowHandle, SmartSubtype,
+    AnnotationPoint, AnnotationTool, ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec,
+    NativeWindowHandle, SmartSubtype,
 };
-use cbx_ui_primitives::{
-    ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
-};
+use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
+use cbx_platform_shared::screenshot_ops::encode_bgra_to_png_bytes;
+use cbx_shell_fsm::AnnotationFsm;
+use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, sync_readonly_textarea};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    Hsla, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta,
-    ScrollEvent, SharedString, Window, div, point, px, size,
+    App, BoxShadow, Context, Entity, FocusHandle, Focusable, Hsla, Image, ImageFormat,
+    KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollDelta,
+    ScrollEvent, Window, point, px, size,
 };
 
 use crate::focus_driver::focus_raw_handle;
@@ -519,6 +521,9 @@ pub struct PinStickerView {
     pub(super) flip_v: bool,
     pub(super) click_through: bool,
     pub(super) context_menu_pos: Option<(f32, f32)>,
+    pub(super) editing_annotations: bool,
+    pub(super) annotation_dragging: bool,
+    pub(super) annotations: AnnotationFsm,
     pub(super) card_hovered: bool,
     pub(super) toolbar_hovered: bool,
     pub(super) code_selecting: bool,
@@ -587,6 +592,9 @@ impl PinStickerView {
             flip_v: false,
             click_through: false,
             context_menu_pos: None,
+            editing_annotations: false,
+            annotation_dragging: false,
+            annotations: AnnotationFsm::new(),
             card_hovered: false,
             toolbar_hovered: false,
             code_selecting: false,
@@ -700,11 +708,126 @@ impl PinStickerView {
         ) else {
             return;
         };
-        if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, out_bgra)
+        let final_bgra = if self.editing_annotations {
+            let marks = self.annotations.all_items();
+            composite_annotations_onto_bgra(out_w, out_h, &out_bgra, &marks)
+        } else {
+            out_bgra
+        };
+        if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, final_bgra)
             && let Some(old_img) = self.payload.image.replace(next_img)
         {
             release_gpu_image(old_img, Some(window), cx);
         }
+    }
+
+    pub(super) fn enter_or_toggle_annotation_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.payload.item.summary.kind != ClipKind::Image || self.payload.source_bgra.is_none() {
+            return;
+        }
+        self.editing_annotations = !self.editing_annotations;
+        self.annotation_dragging = false;
+        self.context_menu_pos = None;
+        if self.editing_annotations {
+            if self.annotations.tool == AnnotationTool::Select {
+                self.annotations.set_tool(AnnotationTool::Rect);
+            }
+        } else {
+            self.annotations = AnnotationFsm::new();
+        }
+        self.rebuild_transformed_gpu_image(window, cx);
+        cx.notify();
+    }
+
+    /// Commits annotations onto the sticker BGRA buffer, updates its GPU texture, and copies PNG.
+    pub(super) fn commit_annotations_and_copy(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((src_w, src_h, ref src_bgra)) = self.payload.source_bgra else {
+            self.editing_annotations = false;
+            return;
+        };
+        let Some((out_w, out_h, base_bgra)) = transform_bgra_pixels(
+            src_w,
+            src_h,
+            src_bgra,
+            self.rotation_quarter_turns,
+            self.flip_h,
+            self.flip_v,
+        ) else {
+            self.editing_annotations = false;
+            return;
+        };
+        let composited =
+            composite_annotations_onto_bgra(out_w, out_h, &base_bgra, &self.annotations.items);
+        self.payload.source_bgra = Some((out_w, out_h, composited.clone()));
+        self.rotation_quarter_turns = 0;
+        self.flip_h = false;
+        self.flip_v = false;
+        self.editing_annotations = false;
+        self.annotation_dragging = false;
+        self.annotations = AnnotationFsm::new();
+        if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, composited.clone())
+            && let Some(old_img) = self.payload.image.replace(next_img)
+        {
+            release_gpu_image(old_img, Some(window), cx);
+        }
+        self.set_copied_toast(t!("pin.copied").into_owned(), cx);
+
+        let host = Arc::clone(&self.runtime.host);
+        let sink = self.runtime.event_sink();
+        let sink_err = sink.clone();
+        let _ = crate::runtime::worker_supervisor::spawn_tracked_task(
+            "cbx-sticker-annotation-copy",
+            move || match encode_bgra_to_png_bytes(out_w, out_h, &composited) {
+                Ok(png_bytes) => {
+                    let payload = ClipboardPayload::Image {
+                        png_bytes,
+                        width: out_w,
+                        height: out_h,
+                    };
+                    if let Err(err) = host.write_clipboard_payload(&payload) {
+                        tracing::warn!(error = %err, "annotated sticker copy failed");
+                        sink.push_toast(
+                            t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "annotated sticker PNG encode failed");
+                    sink.push_toast(
+                        t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
+                    );
+                }
+            },
+            move |err| {
+                sink_err
+                    .push_toast(t!("screenshot.copy_failed", error = err.to_string()).into_owned());
+            },
+        );
+        cx.notify();
+    }
+
+    fn event_pos_to_annotation_point(&self, px_x: f32, px_y: f32) -> Option<AnnotationPoint> {
+        let (src_w, src_h, _) = self.payload.source_bgra.as_ref()?;
+        let (img_w, img_h) = if self.rotation_quarter_turns % 2 == 1 {
+            (*src_h as f32, *src_w as f32)
+        } else {
+            (*src_w as f32, *src_h as f32)
+        };
+        let (vis_w, vis_h) = self.visual_size();
+        let lx = (px_x - PIN_WINDOW_MARGIN).clamp(0.0, vis_w);
+        let ly = (px_y - PIN_WINDOW_MARGIN).clamp(0.0, vis_h);
+        Some(AnnotationPoint::new(
+            (lx / vis_w.max(1.0)) * img_w,
+            (ly / vis_h.max(1.0)) * img_h,
+        ))
     }
 
     pub(super) fn rotate_90_cw(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -927,8 +1050,39 @@ impl PinStickerView {
         let key = ev.keystroke.key.as_str();
         let secondary = ev.keystroke.modifiers.secondary(cx);
         match key {
+            "space" if !secondary => {
+                self.enter_or_toggle_annotation_editor(window, cx);
+                cx.stop_propagation();
+            }
+            "enter" if self.editing_annotations => {
+                self.commit_annotations_and_copy(window, cx);
+                cx.stop_propagation();
+            }
+            "z" | "Z" if self.editing_annotations && secondary && ev.keystroke.modifiers.shift => {
+                if self.annotations.redo() {
+                    self.rebuild_transformed_gpu_image(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "z" | "Z" if self.editing_annotations && secondary => {
+                if self.annotations.undo() {
+                    self.rebuild_transformed_gpu_image(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "backspace" | "delete" if self.editing_annotations => {
+                if self.annotations.delete_selected() {
+                    self.rebuild_transformed_gpu_image(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
             "escape" => {
-                if self.context_menu_pos.is_some() {
+                if self.editing_annotations {
+                    self.enter_or_toggle_annotation_editor(window, cx);
+                } else if self.context_menu_pos.is_some() {
                     self.context_menu_pos = None;
                     cx.notify();
                 } else {
@@ -982,6 +1136,12 @@ impl PinStickerView {
             return;
         }
         let step_dir = if dy > 0.0 { 1.0 } else { -1.0 };
+        if self.editing_annotations {
+            self.annotations.adjust_wheel(step_dir);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let ctrl_or_cmd = ev.modifiers.control || ev.modifiers.platform;
         if ctrl_or_cmd {
             let next = step_pin_opacity(self.opacity, step_dir);
@@ -1009,6 +1169,18 @@ impl PinStickerView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.editing_annotations {
+            if let Some(pt) = self
+                .event_pos_to_annotation_point(f32::from(ev.position.x), f32::from(ev.position.y))
+            {
+                self.annotation_dragging = true;
+                self.annotations.pointer_down(pt);
+                self.rebuild_transformed_gpu_image(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.context_menu_pos.is_some() {
             self.context_menu_pos = None;
             cx.notify();
@@ -1028,6 +1200,37 @@ impl PinStickerView {
             return;
         }
         start_sticker_window_drag(window);
+    }
+
+    pub(super) fn handle_card_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.editing_annotations
+            && self.annotation_dragging
+            && let Some(pt) = self
+                .event_pos_to_annotation_point(f32::from(ev.position.x), f32::from(ev.position.y))
+        {
+            self.annotations.pointer_move(pt);
+            self.rebuild_transformed_gpu_image(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_card_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.editing_annotations && self.annotation_dragging {
+            self.annotation_dragging = false;
+            self.annotations.pointer_up();
+            self.rebuild_transformed_gpu_image(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn handle_card_right_click(
@@ -1064,67 +1267,6 @@ pub(super) fn pin_sticker_shadows(is_dark: bool) -> Vec<BoxShadow> {
             inset: false,
         },
     ]
-}
-
-/// Renders a compact borderless close button for pinned sticker headers.
-pub(super) fn pin_close_button(
-    id: &'static str,
-    size_px: f32,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .occlude()
-        .cursor_pointer()
-        .size(px(size_px))
-        .rounded(px(5.0))
-        .bg(palette.bg_surface)
-        .hover(|s| s.bg(palette.accent_red_soft).text_color(palette.accent_red))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.0))
-        .text_color(palette.text_tertiary)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .child("×")
-        .into_any_element()
-}
-
-/// Renders a `+` or `−` zoom step button inside the bottom sticker toolbar.
-pub(super) fn pin_step_button(
-    id: SharedString,
-    label: &'static str,
-    enabled: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let fg = if enabled {
-        palette.text_primary
-    } else {
-        palette.text_muted
-    };
-    let mut el = div()
-        .id(id)
-        .size(px(19.0))
-        .rounded(px(5.0))
-        .bg(palette.bg_window)
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(mono_font_family())
-        .text_size(px(10.5))
-        .line_height(px(12.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(fg);
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(|s| s.bg(palette.bg_control_secondary))
-            .on_click(on_click);
-    }
-    el.child(label).into_any_element()
 }
 
 #[cfg(test)]

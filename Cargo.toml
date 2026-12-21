@@ -94,6 +94,8 @@ image = { version = "0.25.10", default-features = false, features = [
     "bmp",
     "gif",
 ] }
+tiny-skia = "0.12.0"
+ab_glyph = "0.2"
 
 # Platform Native Bridges
 raw-window-handle = "0.6"

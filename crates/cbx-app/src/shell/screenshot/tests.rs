@@ -189,6 +189,7 @@ fn headless_screenshot_overlay_start_snap_nudge_esc_release_and_enter_copy(
         action: ScreenshotAction::Copy,
         selection,
         frame: committed_frame,
+        annotations,
     }) = committed
     else {
         panic!("Enter should emit Commit(Copy) for the active selection");
@@ -200,7 +201,7 @@ fn headless_screenshot_overlay_start_snap_nudge_esc_release_and_enter_copy(
         window.remove_window();
     });
 
-    execute_copy_action(&runtime, committed_frame, selection);
+    execute_copy_action(&runtime, committed_frame, selection, annotations);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut copied_payload = None;

@@ -3,6 +3,7 @@
 //! Pure-functional window shell state machine, deterministic focus stack, capability-driven
 //! shell policies, multi-monitor magnetic capsule geometry, and hover triangle aim corridor.
 
+pub mod annotation_fsm;
 pub mod dock_geometry;
 pub mod focus_stack;
 pub mod fsm;
@@ -15,6 +16,7 @@ mod popup_geometry;
 pub mod reclaim;
 pub mod screenshot_fsm;
 
+pub use annotation_fsm::*;
 pub use dock_geometry::*;
 pub use focus_stack::*;
 pub use fsm::*;

@@ -9,9 +9,10 @@ use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    CapturedClipboardEvent, CapturedDisplayFrame, ClipboardPayload, ResizeHandle, RgbColor,
-    ScreenPixelGrid, ScreenRect, SelectionRect,
+    AnnotationItem, CapturedClipboardEvent, CapturedDisplayFrame, ClipboardPayload, ResizeHandle,
+    RgbColor, ScreenPixelGrid, ScreenRect, SelectionRect,
 };
+use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, encode_bgra_to_png_bytes};
 use gpui_kit::App;
 
@@ -27,10 +28,12 @@ pub(crate) struct CroppedPngResult {
     pub(crate) height: u32,
 }
 
-/// Crops `selection` (in virtual desktop physical coordinates) from `frame` and encodes PNG bytes.
+/// Crops `selection` (in virtual desktop physical coordinates) from `frame`, composites
+/// `annotations` off-screen onto the BGRA buffer, and encodes PNG bytes.
 pub(crate) fn crop_and_encode_selection(
     frame: &CapturedDisplayFrame,
     selection: SelectionRect,
+    annotations: &[AnnotationItem],
 ) -> Result<CroppedPngResult, String> {
     let local_rect = SelectionRect::new(
         selection.x.saturating_sub(frame.bounds.0),
@@ -40,8 +43,9 @@ pub(crate) fn crop_and_encode_selection(
     );
     let (width, height, bgra) = crop_bgra_region(frame, local_rect)
         .ok_or_else(|| "screenshot selection outside display frame".to_owned())?;
+    let composited = composite_annotations_onto_bgra(width, height, &bgra, annotations);
     let png_bytes =
-        encode_bgra_to_png_bytes(width, height, &bgra).map_err(|err| err.to_string())?;
+        encode_bgra_to_png_bytes(width, height, &composited).map_err(|err| err.to_string())?;
     Ok(CroppedPngResult {
         png_bytes,
         width,
@@ -189,6 +193,7 @@ pub(crate) fn execute_copy_action(
     runtime: &Rc<AppRuntime>,
     frame: Arc<CapturedDisplayFrame>,
     selection: SelectionRect,
+    annotations: Vec<AnnotationItem>,
 ) {
     let host = Arc::clone(&runtime.host);
     let engine = runtime.engine.clone();
@@ -198,7 +203,7 @@ pub(crate) fn execute_copy_action(
     let _ = spawn_tracked_task(
         "cbx-screenshot-copy",
         move || {
-            let encoded = match crop_and_encode_selection(&frame, selection) {
+            let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
                 Ok(res) => res,
                 Err(err) => {
                     tracing::warn!(error = %err, "screenshot crop/encode failed");
@@ -251,6 +256,7 @@ pub(crate) fn execute_ocr_action(
     runtime: &Rc<AppRuntime>,
     frame: Arc<CapturedDisplayFrame>,
     selection: SelectionRect,
+    annotations: Vec<AnnotationItem>,
 ) {
     let host = Arc::clone(&runtime.host);
     let engine = runtime.engine.clone();
@@ -268,7 +274,7 @@ pub(crate) fn execute_ocr_action(
     let _ = spawn_tracked_task(
         "cbx-screenshot-ocr",
         move || {
-            let encoded = match crop_and_encode_selection(&frame, selection) {
+            let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
                 Ok(res) => res,
                 Err(err) => {
                     tracing::warn!(error = %err, "screenshot OCR crop/encode failed");
@@ -329,6 +335,7 @@ pub(crate) fn execute_save_action(
     runtime: &Rc<AppRuntime>,
     frame: Arc<CapturedDisplayFrame>,
     selection: SelectionRect,
+    annotations: Vec<AnnotationItem>,
     cx: &mut App,
 ) {
     let cfg = runtime.snapshot_config();
@@ -347,7 +354,7 @@ pub(crate) fn execute_save_action(
         let _ = spawn_tracked_task(
             "cbx-screenshot-save",
             move || {
-                let encoded = match crop_and_encode_selection(&frame, selection) {
+                let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
                     Ok(res) => res,
                     Err(err) => {
                         sink.push_toast(
@@ -392,7 +399,7 @@ pub(crate) fn execute_save_action(
     let _ = spawn_tracked_task(
         "cbx-screenshot-save-encode",
         move || {
-            let _ = tx.send(crop_and_encode_selection(&frame, selection));
+            let _ = tx.send(crop_and_encode_selection(&frame, selection, &annotations));
         },
         move |err| {
             sink_encode_err.push_toast(
@@ -455,6 +462,7 @@ pub(crate) fn execute_pin_action(
     runtime: &Rc<AppRuntime>,
     frame: Arc<CapturedDisplayFrame>,
     selection: SelectionRect,
+    annotations: Vec<AnnotationItem>,
     weak_shell: Weak<RefCell<ShellController>>,
     cx: &mut App,
 ) {
@@ -474,7 +482,7 @@ pub(crate) fn execute_pin_action(
     let _ = spawn_tracked_task(
         "cbx-screenshot-pin",
         move || {
-            let encoded = match crop_and_encode_selection(&frame, selection) {
+            let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
                 Ok(res) => res,
                 Err(err) => {
                     let _ = tx.send(Err(err));

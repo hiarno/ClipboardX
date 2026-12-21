@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{ClipKind, SmartSubtype};
+use cbx_model::{AnnotationColor, AnnotationTool, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla,
     render_selectable_text_box, selected_textarea_snippet, ui_font_family,
@@ -24,7 +24,7 @@ use crate::shell::pin_sticker::{
     PIN_NOTE_FOOTER_H, PIN_NOTE_GAP, PIN_NOTE_HEADER_H, PIN_NOTE_WELL_PAD_BOTTOM,
     PIN_NOTE_WELL_PAD_TOP, PIN_NOTE_WELL_PAD_X, PIN_SCALE_MAX, PIN_SCALE_MIN, PIN_SLOT_RADIUS,
     PinStickerMode, PinStickerView, compute_note_typography, derive_soft_tint_swatch,
-    pin_close_button, pin_step_button, pin_sticker_shadows, pin_window_style_spec,
+    pin_sticker_shadows, pin_window_style_spec,
 };
 use crate::t;
 
@@ -893,6 +893,8 @@ impl Render for PinStickerView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_card_mouse_down))
+            .on_mouse_move(cx.listener(Self::handle_card_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_card_mouse_up))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(Self::handle_card_right_click),
@@ -905,10 +907,13 @@ impl Render for PinStickerView {
                     .overflow_hidden()
                     .child(card),
             );
+        if self.editing_annotations {
+            shell = shell.child(self.render_annotation_toolbar(&palette, cx));
+        }
         if let Some((mx, my)) = self.context_menu_pos {
             shell = shell.child(self.render_context_menu(mx, my, w, h, &palette, cx));
         }
-        if style.uses_native_drag_control_area {
+        if style.uses_native_drag_control_area && !self.editing_annotations {
             shell = shell.window_control_area(WindowControlArea::Drag);
         }
 
@@ -969,6 +974,115 @@ impl PinStickerView {
             );
         }
         root.into_any_element()
+    }
+
+    /// Renders the compact inline annotation toolbar when `Space` enters sticker edit mode.
+    fn render_annotation_toolbar(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let cur_tool = self.annotations.tool;
+        let tool_btn = |id: &'static str,
+                        label: &'static str,
+                        tool: AnnotationTool,
+                        cx: &mut Context<'_, Self>| {
+            let active = cur_tool == tool;
+            div()
+                .id(id)
+                .occlude()
+                .cursor_pointer()
+                .px(px(4.5))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(if active {
+                    palette.accent_blue_soft
+                } else {
+                    palette.bg_surface
+                })
+                .text_size(px(9.5))
+                .text_color(if active {
+                    palette.accent_blue
+                } else {
+                    palette.text_secondary
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.annotations.set_tool(tool);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .child(label)
+        };
+
+        let mut bar = div()
+            .id("pin-annotation-toolbar")
+            .occlude()
+            .absolute()
+            .left(px(6.0))
+            .bottom(px(6.0))
+            .p(px(4.0))
+            .rounded(px(7.0))
+            .bg(palette.bg_window)
+            .border_1()
+            .border_color(palette.divider_subtle)
+            .shadow(pin_sticker_shadows(palette.is_dark))
+            .flex()
+            .items_center()
+            .gap(px(2.5))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tool_btn("pin-ann-rect", "□", AnnotationTool::Rect, cx))
+            .child(tool_btn("pin-ann-oval", "○", AnnotationTool::Ellipse, cx))
+            .child(tool_btn("pin-ann-arrow", "↗", AnnotationTool::Arrow, cx))
+            .child(tool_btn("pin-ann-pen", "✎", AnnotationTool::Pen, cx))
+            .child(tool_btn("pin-ann-mosaic", "▦", AnnotationTool::Mosaic, cx))
+            .child(tool_btn("pin-ann-text", "T", AnnotationTool::Text, cx))
+            .child(tool_btn(
+                "pin-ann-num",
+                "①",
+                AnnotationTool::CounterBubble,
+                cx,
+            ))
+            .child(tool_btn("pin-ann-spot", "◎", AnnotationTool::Spotlight, cx));
+
+        for (idx, color) in AnnotationColor::PALETTE.iter().copied().take(5).enumerate() {
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("pin-ann-color-{idx}")))
+                    .occlude()
+                    .cursor_pointer()
+                    .size(px(11.0))
+                    .rounded(px(999.0))
+                    .bg(gpui_kit::rgb(color.to_hex_u32()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.annotations.set_color(color);
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+
+        bar.child(
+            div()
+                .id("pin-ann-commit")
+                .occlude()
+                .cursor_pointer()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(palette.accent_blue)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(gpui_kit::rgb(0xFFFFFF))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, win, cx| {
+                    this.commit_annotations_and_copy(win, cx);
+                    cx.stop_propagation();
+                }))
+                .child("↵"),
+        )
+        .into_any_element()
     }
 
     /// Renders the right-click context menu for pinned stickers.
@@ -1233,4 +1347,63 @@ fn pin_action_chip(
         .on_click(on_click)
         .child(label.to_owned())
         .into_any_element()
+}
+
+fn pin_close_button(
+    id: &'static str,
+    size_px: f32,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .occlude()
+        .cursor_pointer()
+        .size(px(size_px))
+        .rounded(px(5.0))
+        .bg(palette.bg_surface)
+        .hover(|s| s.bg(palette.accent_red_soft).text_color(palette.accent_red))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .text_color(palette.text_tertiary)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child("×")
+        .into_any_element()
+}
+
+fn pin_step_button(
+    id: SharedString,
+    label: &'static str,
+    enabled: bool,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let fg = if enabled {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    let mut el = div()
+        .id(id)
+        .size(px(19.0))
+        .rounded(px(5.0))
+        .bg(palette.bg_window)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(mono_font_family())
+        .text_size(px(10.5))
+        .line_height(px(12.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg);
+    if enabled {
+        el = el
+            .cursor_pointer()
+            .hover(|s| s.bg(palette.bg_control_secondary))
+            .on_click(on_click);
+    }
+    el.child(label).into_any_element()
 }

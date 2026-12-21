@@ -8,19 +8,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_model::{
-    CapturedDisplayFrame, DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenWindowRect,
-    ScreenshotAction, SelectionRect,
+    AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
+    DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
-use cbx_platform_shared::screenshot_ops::hit_test_snap_window;
+use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
+use cbx_platform_shared::screenshot_ops::{crop_bgra_region, hit_test_snap_window};
 use cbx_shell_fsm::{
-    NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput, ScreenshotState,
+    AnnotationFsm, NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput,
+    ScreenshotState,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, CursorStyle, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, SharedString,
-    Window, div, hsla, img, px, rgb,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, ScrollDelta,
+    ScrollEvent, SharedString, Window, div, hsla, img, px, rgb,
 };
 
 use crate::focus_driver::focus_raw_handle;
@@ -34,8 +36,8 @@ use crate::t;
 
 const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
-const TOOLBAR_ESTIMATED_W: f32 = 340.0;
-const TOOLBAR_ESTIMATED_H: f32 = 36.0;
+const TOOLBAR_ESTIMATED_W: f32 = 580.0;
+const TOOLBAR_ESTIMATED_H: f32 = 66.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
 const LOUPE_CARD_W: f32 = 122.0;
 const LOUPE_CARD_H: f32 = 148.0;
@@ -47,6 +49,7 @@ pub(crate) enum ScreenshotOutcome {
         action: ScreenshotAction,
         selection: SelectionRect,
         frame: Arc<CapturedDisplayFrame>,
+        annotations: Vec<AnnotationItem>,
     },
     ColorPicked {
         text: String,
@@ -59,6 +62,9 @@ pub(crate) struct ScreenshotOverlayView {
     runtime: Rc<AppRuntime>,
     frame: Arc<CapturedDisplayFrame>,
     gpu_image: Option<CachedGpuImage>,
+    annotated_preview: Option<CachedGpuImage>,
+    annotations: AnnotationFsm,
+    annotating_active: bool,
     window_rects: Vec<ScreenWindowRect>,
     fsm: ScreenshotFsm,
     cursor_local: Option<(f32, f32)>,
@@ -99,6 +105,9 @@ impl ScreenshotOverlayView {
             runtime,
             frame,
             gpu_image,
+            annotated_preview: None,
+            annotations: AnnotationFsm::new(),
+            annotating_active: false,
             window_rects,
             fsm,
             cursor_local: None,
@@ -118,6 +127,44 @@ impl ScreenshotOverlayView {
         if let Some(image) = self.gpu_image.take() {
             release_gpu_image(image, Some(window), cx);
         }
+        if let Some(preview) = self.annotated_preview.take() {
+            release_gpu_image(preview, Some(window), cx);
+        }
+    }
+
+    fn refresh_annotated_preview(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(sel) = self.fsm.active_selection() else {
+            return;
+        };
+        let marks = self.annotations.all_items();
+        if marks.is_empty() {
+            if let Some(old) = self.annotated_preview.take() {
+                release_gpu_image(old, Some(window), cx);
+            }
+            return;
+        }
+        let local_rect = SelectionRect::new(
+            sel.x.saturating_sub(self.frame.bounds.0),
+            sel.y.saturating_sub(self.frame.bounds.1),
+            sel.width,
+            sel.height,
+        );
+        let Some((cw, ch, cropped)) = crop_bgra_region(&self.frame, local_rect) else {
+            return;
+        };
+        let composited = composite_annotations_onto_bgra(cw, ch, &cropped, &marks);
+        if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
+            && let Some(old) = self.annotated_preview.replace(next)
+        {
+            release_gpu_image(old, Some(window), cx);
+        }
+    }
+
+    fn local_to_annotation_point(&self, lx: f32, ly: f32) -> Option<AnnotationPoint> {
+        let sel = self.fsm.active_selection()?;
+        let (sx, sy, _, _) = self.selection_to_local(sel);
+        let scale = self.safe_scale();
+        Some(AnnotationPoint::new((lx - sx) * scale, (ly - sy) * scale))
     }
 
     #[cfg(test)]
@@ -178,6 +225,7 @@ impl ScreenshotOverlayView {
                     action,
                     selection,
                     frame: Arc::clone(&self.frame),
+                    annotations: self.annotations.items.clone(),
                 });
             }
             ScreenshotEffect::Dismissed => {
@@ -190,12 +238,20 @@ impl ScreenshotOverlayView {
     fn handle_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
+        if self.annotating_active
+            && let Some(pt) = self.local_to_annotation_point(lx, ly)
+        {
+            self.annotations.pointer_move(pt);
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+            return;
+        }
         let pos = self.local_to_physical(lx, ly);
         let snapped_window = hit_test_snap_window(&self.window_rects, pos, self.frame.bounds);
         self.apply_fsm_input(
@@ -211,12 +267,25 @@ impl ScreenshotOverlayView {
     fn handle_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
+        if self.annotations.tool != AnnotationTool::Select
+            && matches!(
+                self.fsm.state(),
+                ScreenshotState::Selected { drag: None, .. }
+            )
+            && let Some(pt) = self.local_to_annotation_point(lx, ly)
+        {
+            self.annotating_active = true;
+            self.annotations.pointer_down(pt);
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+            return;
+        }
         let pos = self.local_to_physical(lx, ly);
         if ev.click_count >= 2 {
             self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, cx);
@@ -240,12 +309,19 @@ impl ScreenshotOverlayView {
     fn handle_mouse_up(
         &mut self,
         ev: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
+        if self.annotating_active {
+            self.annotating_active = false;
+            self.annotations.pointer_up();
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+            return;
+        }
         let pos = self.local_to_physical(lx, ly);
         self.apply_fsm_input(
             ScreenshotInput::PointerUp {
@@ -256,10 +332,31 @@ impl ScreenshotOverlayView {
         );
     }
 
+    fn handle_scroll_wheel(
+        &mut self,
+        ev: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.annotations.tool == AnnotationTool::Select {
+            return;
+        }
+        let dy = match ev.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
+        };
+        if dy.abs() > 0.01 {
+            self.annotations
+                .adjust_wheel(if dy > 0.0 { 1.0 } else { -1.0 });
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         ev: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         let key = ev.keystroke.key.as_str();
@@ -268,6 +365,34 @@ impl ScreenshotOverlayView {
         } else {
             ev.keystroke.modifiers.control
         };
+
+        match key {
+            "z" | "Z" if primary_mod && ev.keystroke.modifiers.shift => {
+                if self.annotations.redo() {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "z" | "Z" if primary_mod => {
+                if self.annotations.undo() {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "backspace" | "delete" if self.annotations.selected_id.is_some() => {
+                if self.annotations.delete_selected() {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
 
         match key {
             "escape" => {
@@ -659,23 +784,175 @@ impl ScreenshotOverlayView {
                 )
         };
 
-        div()
-            .id("screenshot-action-toolbar")
-            .debug_selector(|| "screenshot-action-toolbar".to_owned())
-            .occlude()
-            .absolute()
-            .left(px(tx))
-            .top(px(ty))
-            .px(px(6.0))
-            .py(px(5.0))
-            .rounded(px(9.0))
-            .bg(palette.bg_window)
-            .border_1()
-            .border_color(palette.divider_subtle)
+        let active_tool = self.annotations.tool;
+        let tool_btn = |id: &'static str,
+                        label: &'static str,
+                        tool: AnnotationTool,
+                        cx: &mut Context<'_, Self>| {
+            let selected = active_tool == tool;
+            div()
+                .id(SharedString::from(id))
+                .occlude()
+                .cursor_pointer()
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if selected {
+                    palette.accent_blue_soft
+                } else {
+                    palette.bg_surface
+                })
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if selected {
+                    palette.accent_blue
+                } else {
+                    palette.text_secondary
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = if this.annotations.tool == tool {
+                        AnnotationTool::Select
+                    } else {
+                        tool
+                    };
+                    this.annotations.set_tool(next);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .child(label)
+        };
+
+        let mut annotation_row = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(tool_btn("ss-tool-rect", "□", AnnotationTool::Rect, cx))
+            .child(tool_btn(
+                "ss-tool-ellipse",
+                "○",
+                AnnotationTool::Ellipse,
+                cx,
+            ))
+            .child(tool_btn("ss-tool-arrow", "↗", AnnotationTool::Arrow, cx))
+            .child(tool_btn("ss-tool-pen", "✎", AnnotationTool::Pen, cx))
+            .child(tool_btn(
+                "ss-tool-hi",
+                "HL",
+                AnnotationTool::Highlighter,
+                cx,
+            ))
+            .child(tool_btn("ss-tool-mosaic", "▦", AnnotationTool::Mosaic, cx))
+            .child(tool_btn("ss-tool-blur", "◌", AnnotationTool::Blur, cx))
+            .child(tool_btn("ss-tool-text", "T", AnnotationTool::Text, cx))
+            .child(tool_btn(
+                "ss-tool-counter",
+                "①",
+                AnnotationTool::CounterBubble,
+                cx,
+            ))
+            .child(tool_btn(
+                "ss-tool-spotlight",
+                "◎",
+                AnnotationTool::Spotlight,
+                cx,
+            ));
+
+        for (idx, color) in AnnotationColor::PALETTE.iter().copied().enumerate() {
+            let is_cur = self.annotations.color == color;
+            annotation_row = annotation_row.child(
+                div()
+                    .id(SharedString::from(format!("ss-color-{idx}")))
+                    .occlude()
+                    .cursor_pointer()
+                    .size(px(14.0))
+                    .rounded(px(999.0))
+                    .bg(rgb(color.to_hex_u32()))
+                    .border_1()
+                    .border_color(if is_cur {
+                        palette.accent_blue
+                    } else {
+                        palette.divider_subtle
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.annotations.set_color(color);
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+
+        annotation_row = annotation_row
+            .child(
+                div()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(palette.bg_surface)
+                    .font_family(mono_font_family())
+                    .text_size(px(9.5))
+                    .text_color(palette.text_secondary)
+                    .child(format!(
+                        "{}px",
+                        self.annotations.stroke_width.round() as u32
+                    )),
+            )
+            .child(
+                div()
+                    .id("ss-btn-undo")
+                    .occlude()
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(palette.bg_surface)
+                    .text_size(px(10.0))
+                    .text_color(if self.annotations.can_undo() {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if this.annotations.undo() {
+                            this.refresh_annotated_preview(win, cx);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child("↶"),
+            )
+            .child(
+                div()
+                    .id("ss-btn-redo")
+                    .occlude()
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(palette.bg_surface)
+                    .text_size(px(10.0))
+                    .text_color(if self.annotations.can_redo() {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if this.annotations.redo() {
+                            this.refresh_annotated_preview(win, cx);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child("↷"),
+            );
+
+        let action_row = div()
             .flex()
             .items_center()
             .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(btn(
                 "ss-btn-copy",
                 t!("screenshot.toolbar.copy").into_owned(),
@@ -715,7 +992,27 @@ impl ScreenshotOverlayView {
                 false,
                 None,
                 cx,
-            ))
+            ));
+
+        div()
+            .id("screenshot-action-toolbar")
+            .debug_selector(|| "screenshot-action-toolbar".to_owned())
+            .occlude()
+            .absolute()
+            .left(px(tx))
+            .top(px(ty))
+            .px(px(6.0))
+            .py(px(5.0))
+            .rounded(px(9.0))
+            .bg(palette.bg_window)
+            .border_1()
+            .border_color(palette.divider_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(annotation_row)
+            .child(action_row)
             .into_any_element()
     }
 }
@@ -751,6 +1048,7 @@ impl Render for ScreenshotOverlayView {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_key_down(cx.listener(Self::handle_key_down));
 
         if let Some(gpu_img) = &self.gpu_image {
@@ -760,6 +1058,23 @@ impl Render for ScreenshotOverlayView {
                         .size_full()
                         .object_fit(ObjectFit::Fill),
                 ),
+            );
+        }
+
+        if let (Some(sel), Some(preview)) = (active_rect, &self.annotated_preview) {
+            let (sx, sy, sw, sh) = self.selection_to_local(sel);
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(sx))
+                    .top(px(sy))
+                    .w(px(sw))
+                    .h(px(sh))
+                    .child(
+                        img(preview.clone().into_image_source())
+                            .size_full()
+                            .object_fit(ObjectFit::Fill),
+                    ),
             );
         }
 

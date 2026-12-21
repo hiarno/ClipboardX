@@ -7,6 +7,7 @@
 //! multi-monitor display geometry, window roles,
 //! standardized domain errors, and cross-subsystem event contracts.
 
+pub mod annotation;
 pub mod base64;
 pub mod capabilities;
 pub mod cli_spec;
@@ -30,6 +31,7 @@ pub mod totp;
 pub mod window_roles;
 pub mod workflow;
 
+pub use annotation::*;
 pub use base64::*;
 pub use capabilities::*;
 pub use cli_spec::*;
