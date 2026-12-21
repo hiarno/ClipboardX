@@ -30,6 +30,14 @@ use self::actions::{
 };
 pub(crate) use self::overlay_view::{ScreenshotOutcome, ScreenshotOverlayView};
 
+/// Shared launch parameters across all per-display screenshot overlay windows in one session.
+struct OverlayLaunchContext {
+    window_rects: Vec<cbx_model::ScreenWindowRect>,
+    compositor: &'static str,
+    session_gen: u64,
+    pending_count: Rc<Cell<usize>>,
+}
+
 /// Active fullscreen screenshot overlay window tracked on [`ShellController`].
 pub(crate) struct OpenScreenshotOverlay {
     pub(crate) handle: AnyWindowHandle,
@@ -94,29 +102,41 @@ impl ShellController {
 
         ensure_embedded_fonts_registered(cx);
         let compositor = cx.compositor_name();
+        let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+        let focus_idx = cursor_pos
+            .and_then(|pt| {
+                frames.iter().position(|f| {
+                    pt.0 >= f.bounds.0
+                        && pt.0 < f.bounds.2
+                        && pt.1 >= f.bounds.1
+                        && pt.1 < f.bounds.3
+                })
+            })
+            .unwrap_or(0);
 
-        for raw_frame in frames {
+        let launch = OverlayLaunchContext {
+            window_rects,
+            compositor,
+            session_gen,
+            pending_count,
+        };
+        for (idx, raw_frame) in frames.into_iter().enumerate() {
             let frame = Arc::new(raw_frame);
-            self.open_single_display_overlay(
-                frame,
-                window_rects.clone(),
-                compositor,
-                session_gen,
-                Rc::clone(&pending_count),
-                cx,
-            );
+            self.open_single_display_overlay(frame, &launch, idx == focus_idx, cx);
         }
     }
 
     fn open_single_display_overlay(
         &mut self,
         frame: Arc<CapturedDisplayFrame>,
-        window_rects: Vec<cbx_model::ScreenWindowRect>,
-        compositor: &'static str,
-        session_gen: u64,
-        pending_count: Rc<Cell<usize>>,
+        launch: &OverlayLaunchContext,
+        focus_this_display: bool,
         cx: &mut App,
     ) {
+        let window_rects = launch.window_rects.clone();
+        let compositor = launch.compositor;
+        let session_gen = launch.session_gen;
+        let pending_count = Rc::clone(&launch.pending_count);
         let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
             frame.scale_factor
         } else {
@@ -137,7 +157,7 @@ impl ShellController {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
                 app_id: resolve_window_role_app_id(compositor, WindowRole::ScreenshotOverlay),
-                focus: true,
+                focus: focus_this_display,
                 show: true,
                 kind: WindowKind::PopUp,
                 is_movable: false,
@@ -158,16 +178,10 @@ impl ShellController {
         let built_view_writer = Rc::clone(&built_view_slot);
         let native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
         let native_writer = Rc::clone(&native_slot);
-        let platform_for_bind = Arc::clone(&platform);
 
         let open_task = cx.open_window(options, move |window, cx| {
             let native = extract_native_window_handle(window);
             native_writer.set(native);
-            if let Some(h) = native {
-                platform_for_bind
-                    .window_frame
-                    .configure_screenshot_overlay_window(h, frame_bounds);
-            }
             let on_outcome: Rc<dyn Fn(ScreenshotOutcome)> = Rc::new(move |outcome| {
                 let _ = action_tx.send(ShellAction::ScreenshotFinished(outcome));
                 wake();

@@ -32,19 +32,23 @@ pub const SINGLE_PROCESS_ENV_VAR: &str = "CLIPBOARDX_SINGLE_PROCESS";
 pub struct UiWorkerLaunchArgs {
     pub is_ui_worker: bool,
     pub isolated_local_secret: bool,
+    pub start_minimized: bool,
     pub initial_settings_tab: Option<SettingsTab>,
 }
 
-/// Parses `--ui-worker`, `--isolated-secret`, and optional `--open-settings <tab>` arguments.
+/// Parses `--ui-worker`, `--isolated-secret`, `--minimized`, and optional `--open-settings <tab>` arguments.
 pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
     let mut is_ui_worker = false;
     let mut isolated_local_secret = false;
+    let mut start_minimized = false;
     let mut initial_settings_tab = None;
     for (arg, value) in cli_options(args) {
         if arg == UI_WORKER_CLI_FLAG {
             is_ui_worker = true;
         } else if arg == ISOLATED_SECRET_CLI_FLAG {
             isolated_local_secret = true;
+        } else if arg == "--minimized" {
+            start_minimized = true;
         } else if arg == OPEN_SETTINGS_CLI_FLAG {
             initial_settings_tab = value
                 .and_then(parse_settings_tab_arg)
@@ -56,6 +60,7 @@ pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
     UiWorkerLaunchArgs {
         is_ui_worker,
         isolated_local_secret,
+        start_minimized,
         initial_settings_tab,
     }
 }
@@ -304,11 +309,13 @@ mod tests {
             "clipboardx".to_owned(),
             UI_WORKER_CLI_FLAG.to_owned(),
             ISOLATED_SECRET_CLI_FLAG.to_owned(),
+            "--minimized".to_owned(),
             OPEN_SETTINGS_CLI_FLAG.to_owned(),
             "vault".to_owned(),
         ]);
         assert!(parsed.is_ui_worker);
         assert!(parsed.isolated_local_secret);
+        assert!(parsed.start_minimized);
         assert_eq!(parsed.initial_settings_tab, Some(SettingsTab::AccountVault));
 
         for &tab in SettingsTab::ALL {

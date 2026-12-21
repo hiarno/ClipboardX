@@ -56,6 +56,7 @@ pub(crate) struct UiWorkerSpawnRequest<'a> {
     pub(crate) worker_id: u64,
     pub(crate) data_dir_override: Option<&'a Path>,
     pub(crate) isolated_secret: bool,
+    pub(crate) start_minimized: bool,
     pub(crate) initial_settings_tab: Option<SettingsTab>,
     pub(crate) env_overrides: &'a [(String, String)],
     pub(crate) desktop: Arc<dyn cbx_platform::DesktopBackend>,
@@ -75,6 +76,7 @@ where
         worker_id,
         data_dir_override,
         isolated_secret,
+        start_minimized,
         initial_settings_tab,
         env_overrides,
         desktop,
@@ -90,6 +92,9 @@ where
     cmd.arg(UI_WORKER_CLI_FLAG);
     if isolated_secret {
         cmd.arg(ISOLATED_SECRET_CLI_FLAG);
+    }
+    if start_minimized {
+        cmd.arg("--minimized");
     }
     if let Some(dir) = data_dir_override {
         cmd.arg("--data-dir").arg(dir);

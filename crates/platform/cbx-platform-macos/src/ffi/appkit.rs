@@ -343,6 +343,8 @@ pub(crate) unsafe fn configure_all_live_pin_stickers(visible_collection_behavior
                 continue;
             }
             apply_transparent_custom_shadow_chrome(win);
+            set_window_becomes_key_only_if_needed(win, false);
+            msg_void1_bool(win, sel(c"setAcceptsMouseMovedEvents:"), true);
             msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL);
             msg_void1_usize(
                 win,

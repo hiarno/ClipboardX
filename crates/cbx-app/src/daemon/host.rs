@@ -135,6 +135,7 @@ fn spawn_next_ui_worker(
     next_worker_id: &mut u64,
     spawn_ctx: &WorkerSpawnContext<'_>,
     initial_settings_tab: Option<SettingsTab>,
+    start_minimized: bool,
 ) -> Option<ActiveUiWorker> {
     let wid = *next_worker_id;
     *next_worker_id = next_worker_id.wrapping_add(1);
@@ -147,6 +148,7 @@ fn spawn_next_ui_worker(
             worker_id: wid,
             data_dir_override: spawn_ctx.cli_data_dir,
             isolated_secret: false,
+            start_minimized,
             initial_settings_tab,
             env_overrides: &env_overrides,
             desktop: Arc::clone(&spawn_ctx.platform.desktop),
@@ -194,6 +196,7 @@ fn dispatch_or_spawn_worker(
             | DaemonToWorkerMsg::ToggleAllStickersHidden
     )
     .then(|| msg.clone());
+    let spawn_minimized = pending_on_spawn.is_some();
     match decide_worker_dispatch(slot_state, is_panel_show_or_toggle) {
         WorkerDispatchPlan::SuppressDuplicateWhileStarting => false,
         WorkerDispatchPlan::ForwardToActive => {
@@ -211,8 +214,12 @@ fn dispatch_or_spawn_worker(
                     retiring_workers.push((failed.child, Instant::now()));
                 }
                 spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
-                let mut spawned =
-                    spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+                let mut spawned = spawn_next_ui_worker(
+                    next_worker_id,
+                    spawn_ctx,
+                    initial_settings_tab,
+                    spawn_minimized,
+                );
                 if let Some(w) = spawned.as_mut() {
                     w.pending_initial_msg = pending_on_spawn;
                 }
@@ -229,7 +236,12 @@ fn dispatch_or_spawn_worker(
                 retiring_workers.push((stalled_worker.child, Instant::now()));
             }
             spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
-            let mut spawned = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            let mut spawned = spawn_next_ui_worker(
+                next_worker_id,
+                spawn_ctx,
+                initial_settings_tab,
+                spawn_minimized,
+            );
             if let Some(w) = spawned.as_mut() {
                 w.pending_initial_msg = pending_on_spawn;
             }
@@ -241,7 +253,12 @@ fn dispatch_or_spawn_worker(
                 retiring_workers.push((old_worker.child, Instant::now()));
             }
             spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
-            let mut spawned = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            let mut spawned = spawn_next_ui_worker(
+                next_worker_id,
+                spawn_ctx,
+                initial_settings_tab,
+                spawn_minimized,
+            );
             if let Some(w) = spawned.as_mut() {
                 w.pending_initial_msg = pending_on_spawn;
             }
@@ -249,7 +266,12 @@ fn dispatch_or_spawn_worker(
             false
         }
         WorkerDispatchPlan::SpawnNew => {
-            let mut spawned = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            let mut spawned = spawn_next_ui_worker(
+                next_worker_id,
+                spawn_ctx,
+                initial_settings_tab,
+                spawn_minimized,
+            );
             if let Some(w) = spawned.as_mut() {
                 w.pending_initial_msg = pending_on_spawn;
             }
@@ -535,6 +557,7 @@ pub fn run_thin_daemon(
                 worker_id: smoke_worker_id,
                 data_dir_override: Some(&paths.data_dir),
                 isolated_secret: true,
+                start_minimized: false,
                 initial_settings_tab: None,
                 env_overrides: &smoke_env_overrides,
                 desktop: Arc::clone(&platform.desktop),
@@ -616,7 +639,7 @@ pub fn run_thin_daemon(
             event_tx: &event_tx,
             gpu_affinity_disabled,
         };
-        active_worker = spawn_next_ui_worker(&mut next_worker_id, &spawn_ctx, None);
+        active_worker = spawn_next_ui_worker(&mut next_worker_id, &spawn_ctx, None, false);
     }
 
     let mut capsule_host =
@@ -822,6 +845,7 @@ pub fn run_thin_daemon(
                                 &mut next_worker_id,
                                 &spawn_ctx,
                                 retry_settings_tab,
+                                false,
                             );
                         } else {
                             platform.window_focus.set_companion_ui_pid(None);

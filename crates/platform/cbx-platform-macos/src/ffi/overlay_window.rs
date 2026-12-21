@@ -90,9 +90,10 @@ pub(crate) fn compute_moved_cocoa_origin(
 
 #[cfg(target_os = "macos")]
 mod native {
+    use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use cbx_model::{NativeWindowHandle, ScreenRect};
+    use cbx_model::{NativeWindowHandle, ScreenRect, WindowRole};
 
     use super::{
         NS_SCREEN_SAVER_WINDOW_LEVEL, NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
@@ -101,21 +102,37 @@ mod native {
     };
     use crate::ffi::appkit::{
         apply_cocoa_frame_in_ca_transaction, apply_transparent_custom_shadow_chrome,
-        ensure_accessory_activation_policy, resolve_live_nswindow_from_handle,
-        snapshot_display_space,
+        bind_role_handle, cursor_screen_pos_phys, dispatch_main_async,
+        ensure_accessory_activation_policy, order_panel_front_and_make_key,
+        resolve_live_nswindow_from_handle, shared_application, snapshot_display_space,
     };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, msg_rect0, msg_usize0, msg_void0, msg_void1_bool,
         msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_usize, sel,
     };
 
-    pub(super) fn configure_screenshot_overlay_window(
+    struct ConfigureOverlayTask {
         handle: NativeWindowHandle,
         phys_bounds: ScreenRect,
-    ) {
+    }
+
+    struct MoveWindowTask {
+        handle: NativeWindowHandle,
+        phys_x: i32,
+        phys_y: i32,
+    }
+
+    fn point_in_rect(pt: (i32, i32), rect: ScreenRect) -> bool {
+        pt.0 >= rect.0 && pt.0 < rect.2 && pt.1 >= rect.1 && pt.1 < rect.3
+    }
+
+    unsafe extern "C" fn apply_configure_overlay_trampoline(ctx: *mut c_void) {
         let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `configure_screenshot_overlay_window`.
+        let task = unsafe { Box::from_raw(ctx.cast::<ConfigureOverlayTask>()) };
         let (primary_h, space) = snapshot_display_space();
-        let Some((cx, cy, cw, ch)) = compute_overlay_cocoa_frame(primary_h, &space, phys_bounds)
+        let Some((cx, cy, cw, ch)) =
+            compute_overlay_cocoa_frame(primary_h, &space, task.phys_bounds)
         else {
             return;
         };
@@ -126,13 +143,18 @@ mod native {
                 height: ch,
             },
         };
+        let cursor_on_this_display = cursor_screen_pos_phys()
+            .map(|pt| point_in_rect(pt, task.phys_bounds))
+            .unwrap_or(task.phys_bounds.0 == 0 && task.phys_bounds.1 == 0);
 
-        // SAFETY: Resolves `handle` against live `[NSApp windows]` entries and applies borderless,
-        // transparent, shadow-free, full-space, screen-saver-level configuration with zero animation.
+        // SAFETY: Runs asynchronously on the main GCD queue outside any GPUI `App` borrow so
+        // synchronous AppKit `windowDidResize`/`windowDidMove` delegate callbacks never hit
+        // `RefCell already borrowed`. Validates `handle` against live `[NSApp windows]`.
         unsafe {
-            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
                 return;
             };
+            bind_role_handle(WindowRole::ScreenshotOverlay, task.handle);
             ensure_accessory_activation_policy();
             let cur_style = msg_usize0(win, sel(c"styleMask"));
             msg_void1_usize(
@@ -156,8 +178,64 @@ mod native {
             msg_void1_bool(win, sel(c"setMovable:"), false);
             msg_void1_bool(win, sel(c"setMovableByWindowBackground:"), false);
             msg_void1_bool(win, sel(c"setIgnoresMouseEvents:"), false);
+            msg_void1_bool(win, sel(c"setAcceptsMouseMovedEvents:"), true);
             apply_cocoa_frame_in_ca_transaction(win, target_frame);
+            if cursor_on_this_display {
+                let app = shared_application();
+                if !app.is_null() {
+                    msg_void1_bool(app, sel(c"activateIgnoringOtherApps:"), true);
+                }
+                order_panel_front_and_make_key(win);
+            } else {
+                msg_void0(win, sel(c"orderFrontRegardless"));
+            }
         }
+    }
+
+    unsafe extern "C" fn apply_move_window_trampoline(ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `move_window_visual_to`.
+        let task = unsafe { Box::from_raw(ctx.cast::<MoveWindowTask>()) };
+        let (primary_h, space) = snapshot_display_space();
+        // SAFETY: Runs asynchronously on the main GCD queue outside any GPUI `App` borrow so
+        // AppKit `windowDidMove` delegate callbacks never hit `RefCell already borrowed`.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
+                return;
+            };
+            let frame = msg_rect0(win, sel(c"frame"));
+            let Some((cocoa_x, cocoa_y)) = compute_moved_cocoa_origin(
+                primary_h,
+                &space,
+                task.phys_x,
+                task.phys_y,
+                frame.size.height,
+            ) else {
+                return;
+            };
+            msg_void1_point(
+                win,
+                sel(c"setFrameOrigin:"),
+                CgPoint {
+                    x: cocoa_x,
+                    y: cocoa_y,
+                },
+            );
+        }
+    }
+
+    pub(super) fn configure_screenshot_overlay_window(
+        handle: NativeWindowHandle,
+        phys_bounds: ScreenRect,
+    ) {
+        let boxed = Box::new(ConfigureOverlayTask {
+            handle,
+            phys_bounds,
+        });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_configure_overlay_trampoline,
+        );
     }
 
     pub(super) fn set_window_click_through(handle: NativeWindowHandle, enabled: bool) -> bool {
@@ -177,30 +255,16 @@ mod native {
         phys_x: i32,
         phys_y: i32,
     ) -> bool {
-        let _pool = AutoreleasePool::new();
-        let (primary_h, space) = snapshot_display_space();
-        // SAFETY: Resolves `handle` against live `[NSApp windows]` and updates only its origin via
-        // `setFrameOrigin:`, preserving exact window logical size without animation.
-        unsafe {
-            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
-                return false;
-            };
-            let frame = msg_rect0(win, sel(c"frame"));
-            let Some((cocoa_x, cocoa_y)) =
-                compute_moved_cocoa_origin(primary_h, &space, phys_x, phys_y, frame.size.height)
-            else {
-                return false;
-            };
-            msg_void1_point(
-                win,
-                sel(c"setFrameOrigin:"),
-                CgPoint {
-                    x: cocoa_x,
-                    y: cocoa_y,
-                },
-            );
-            true
-        }
+        let boxed = Box::new(MoveWindowTask {
+            handle,
+            phys_x,
+            phys_y,
+        });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_move_window_trampoline,
+        );
+        true
     }
 
     pub(super) fn set_window_visible(handle: NativeWindowHandle, visible: bool) -> bool {

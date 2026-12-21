@@ -349,9 +349,12 @@ impl ShellController {
         if let Some(tab) = initial_settings_tab {
             controller.borrow_mut().show_settings_tab_inline(tab, cx);
         } else if start_minimized {
-            let blur_mode = effective_blur_behavior(&controller.borrow().runtime.snapshot_config());
-            if blur_mode == WindowBlurBehavior::DockRightCapsule {
-                controller.borrow_mut().park_initial_capsule_standby(cx);
+            if !controller.borrow().runtime.host.is_remote_daemon() {
+                let blur_mode =
+                    effective_blur_behavior(&controller.borrow().runtime.snapshot_config());
+                if blur_mode == WindowBlurBehavior::DockRightCapsule {
+                    controller.borrow_mut().park_initial_capsule_standby(cx);
+                }
             }
         } else {
             controller.borrow_mut().show_panel(cx);

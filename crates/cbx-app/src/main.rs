@@ -521,10 +521,16 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
     };
 
     let initial_settings = worker_args.initial_settings_tab;
+    let start_minimized = worker_args.start_minimized;
     build_gpui_application().run(move |cx| {
         init_gpui_kit_with_fonts(cx);
         runtime.emit_startup_migration_toast_if_any();
-        ShellController::start_with_initial_settings(runtime, false, initial_settings, cx);
+        ShellController::start_with_initial_settings(
+            runtime,
+            start_minimized,
+            initial_settings,
+            cx,
+        );
     });
     drop(log_guard);
     ExitCode::SUCCESS
