@@ -241,6 +241,14 @@ impl ShellController {
                 self.close_tray_menu(cx);
                 self.start_screenshot_session(cx);
             }
+            TrayMenuCommand::ReleaseAllClickThrough => {
+                self.close_tray_menu(cx);
+                self.release_all_stickers_click_through(cx);
+            }
+            TrayMenuCommand::ToggleAllStickersHidden => {
+                self.close_tray_menu(cx);
+                self.toggle_all_stickers_hidden(cx);
+            }
         }
     }
 
@@ -1108,9 +1116,31 @@ impl ShellController {
             (None, (0, 0))
         };
 
-        let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
-        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
-        let (base_w, base_h) = scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale);
+        let mode = crate::shell::pin_sticker::pin_sticker_mode_for_kind(item.summary.kind);
+        let source_bgra = if item.summary.kind == ClipKind::Image {
+            match self.runtime.engine.load_paste_payload(item_id, false) {
+                Ok(cbx_model::ClipboardPayload::Image { png_bytes, .. }) => {
+                    crate::shell::pin_sticker::decode_png_to_bgra(&png_bytes)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (base_w, base_h) = if mode
+            == crate::shell::pin_sticker::PinStickerMode::FramelessCapture
+            && image_dims.0 > 0
+            && image_dims.1 > 0
+        {
+            (
+                (image_dims.0 as f32).clamp(48.0, 960.0),
+                (image_dims.1 as f32).clamp(48.0, 760.0),
+            )
+        } else {
+            let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
+            let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+            scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale)
+        };
         let (total_w, total_h) = pin_window_total_size(base_w, base_h);
 
         let sticker_id = self.pin_sticker_seq;
@@ -1148,11 +1178,14 @@ impl ShellController {
             compositor,
         );
 
-        let payload = PinStickerPayload {
+        let mut payload = PinStickerPayload {
             sticker_id,
             item: Rc::new(item),
             prepared: Rc::new(prepared),
             image,
+            source_bgra,
+            mode,
+            native_handle: None,
             base_w,
             base_h,
         };
@@ -1160,7 +1193,9 @@ impl ShellController {
         let runtime = Rc::clone(&self.runtime);
         let platform = Arc::clone(&self.runtime.platform);
         let close_tx = self.pin_close_tx.clone();
+        let close_all_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
+        let wake_all = Rc::clone(&self.wake_drain);
         let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
@@ -1171,12 +1206,19 @@ impl ShellController {
         let open_task = cx.open_window(options, move |window, cx| {
             let native = extract_native_window_handle(window);
             opened_native_writer.set(native);
+            payload.native_handle = native;
             schedule_pin_sticker_window_bind(native, cx);
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
             });
-            let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
+            let on_close_all = Rc::new(move |_cx: &mut App| {
+                let _ = close_all_tx.send(u64::MAX);
+                wake_all();
+            });
+            let view = cx.new(|cx| {
+                PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx)
+            });
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
         });
@@ -1250,6 +1292,7 @@ impl ShellController {
             return;
         };
         let prepared = PreparedPreview::from_item(&item);
+        let source_bgra = crate::shell::pin_sticker::decode_png_to_bgra(&png_bytes);
         let image = self
             .runtime
             .get_or_load_image_full(item_id)
@@ -1260,14 +1303,8 @@ impl ShellController {
                 )))
             });
 
-        let base_w = logical_w.clamp(
-            crate::shell::pin_sticker::PIN_IMG_BASE_MIN_SIDE,
-            crate::shell::pin_sticker::PIN_IMG_BASE_MAX_W * 2.0,
-        );
-        let base_h = logical_h.clamp(
-            crate::shell::pin_sticker::PIN_IMG_BASE_MIN_SIDE,
-            crate::shell::pin_sticker::PIN_IMG_BASE_MAX_H * 2.0,
-        );
+        let base_w = logical_w.max(24.0);
+        let base_h = logical_h.max(24.0);
         let (total_w, total_h) = pin_window_total_size(base_w, base_h);
         let scale = if logical_w > 0.5 {
             (selection.2.saturating_sub(selection.0) as f32 / logical_w).clamp(0.5, 4.0)
@@ -1299,11 +1336,14 @@ impl ShellController {
             compositor,
         );
 
-        let payload = PinStickerPayload {
+        let mut payload = PinStickerPayload {
             sticker_id,
             item: Rc::new(item),
             prepared: Rc::new(prepared),
             image,
+            source_bgra,
+            mode: crate::shell::pin_sticker::PinStickerMode::FramelessCapture,
+            native_handle: None,
             base_w,
             base_h,
         };
@@ -1311,7 +1351,9 @@ impl ShellController {
         let runtime = Rc::clone(&self.runtime);
         let platform = Arc::clone(&self.runtime.platform);
         let close_tx = self.pin_close_tx.clone();
+        let close_all_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
+        let wake_all = Rc::clone(&self.wake_drain);
         let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
@@ -1322,12 +1364,19 @@ impl ShellController {
         let open_task = cx.open_window(options, move |window, cx| {
             let native = extract_native_window_handle(window);
             opened_native_writer.set(native);
+            payload.native_handle = native;
             schedule_pin_sticker_window_bind(native, cx);
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
             });
-            let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
+            let on_close_all = Rc::new(move |_cx: &mut App| {
+                let _ = close_all_tx.send(u64::MAX);
+                wake_all();
+            });
+            let view = cx.new(|cx| {
+                PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx)
+            });
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
         });
@@ -1353,6 +1402,13 @@ impl ShellController {
                 let mut shell = ctrl.borrow_mut();
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
+                        if let Some(h) = opened_native {
+                            let _ = platform.window_frame.move_window_visual_to(
+                                h,
+                                selection.0,
+                                selection.1,
+                            );
+                        }
                         shell
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));

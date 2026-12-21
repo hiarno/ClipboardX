@@ -350,4 +350,21 @@ impl ShellController {
             }
         }
     }
+
+    /// Releases ghost click-through mode on every open desktop pin-sticker window.
+    pub(crate) fn release_all_stickers_click_through(&mut self, cx: &mut App) {
+        for (_, handle, native, view) in &self.pin_stickers {
+            if let Some(h) = *native {
+                let _ = self
+                    .runtime
+                    .platform
+                    .window_frame
+                    .set_window_click_through(h, false);
+            }
+            let view = view.clone();
+            let _ = handle.update(cx, |_, _, cx| {
+                view.update(cx, |v, cx| v.set_click_through(false, cx));
+            });
+        }
+    }
 }

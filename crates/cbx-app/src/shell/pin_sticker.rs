@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{decode_base64_bytes, parse_data_image_uri};
-use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
+use cbx_model::{
+    ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, NativeWindowHandle, SmartSubtype,
+};
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
 };
@@ -34,13 +36,84 @@ pub const PIN_CARD_RADIUS: f32 = LayoutSpec::STICKER_RADIUS;
 /// Inner tonal slot corner radius inside desktop pin stickers (`9.0px`).
 pub const PIN_SLOT_RADIUS: f32 = LayoutSpec::STICKER_SLOT_RADIUS;
 
-pub const PIN_SCALE_MIN: f32 = 0.50;
-pub const PIN_SCALE_MAX: f32 = 2.50;
+pub const PIN_SCALE_MIN: f32 = 0.20;
+pub const PIN_SCALE_MAX: f32 = 5.00;
 pub const PIN_SCALE_STEP: f32 = 0.10;
-pub const PIN_OPACITY_MIN: f32 = 0.30;
+pub const PIN_OPACITY_MIN: f32 = 0.20;
 pub const PIN_OPACITY_MAX: f32 = 1.00;
 pub const PIN_OPACITY_STEP: f32 = 0.10;
+pub const PIN_GHOST_OPACITY: f32 = 0.60;
 pub const PIN_OPACITY_PRESETS: [f32; 4] = [1.00, 0.80, 0.60, 0.40];
+
+/// Visual presentation mode for a pinned desktop sticker window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinStickerMode {
+    /// Traditional card with header/footer chrome (used for text, code, files, and color swatches).
+    #[default]
+    Card,
+    /// Borderless 1:1 image capture with no title bar, 1px crisp border, and soft drop shadow.
+    FramelessCapture,
+}
+
+/// Resolves the default [`PinStickerMode`] for a clipboard item kind.
+pub const fn pin_sticker_mode_for_kind(kind: ClipKind) -> PinStickerMode {
+    match kind {
+        ClipKind::Image => PinStickerMode::FramelessCapture,
+        _ => PinStickerMode::Card,
+    }
+}
+
+/// Pure pixel-level 90° clockwise rotation (`quarter_turns % 4`) and horizontal/vertical flip
+/// on a tightly packed BGRA8888 buffer. Never panics on malformed inputs.
+pub fn transform_bgra_pixels(
+    width: u32,
+    height: u32,
+    src: &[u8],
+    quarter_turns: u8,
+    flip_h: bool,
+    flip_v: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if w == 0 || h == 0 || src.len() < expected {
+        return None;
+    }
+    let turns = quarter_turns % 4;
+    if turns == 0 && !flip_h && !flip_v {
+        return Some((width, height, src[..expected].to_vec()));
+    }
+    let (out_w, out_h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+    let mut dst = vec![0u8; expected];
+    for sy in 0..h {
+        let fy = if flip_v { h - 1 - sy } else { sy };
+        for sx in 0..w {
+            let fx = if flip_h { w - 1 - sx } else { sx };
+            let (dx, dy) = match turns {
+                0 => (fx, fy),
+                1 => (h - 1 - fy, fx),
+                2 => (w - 1 - fx, h - 1 - fy),
+                _ => (fy, w - 1 - fx),
+            };
+            let src_idx = (sy * w + sx) * 4;
+            let dst_idx = (dy * out_w + dx) * 4;
+            dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+        }
+    }
+    Some((out_w as u32, out_h as u32, dst))
+}
+
+/// Decodes PNG bytes into a BGRA8 buffer for lossless in-memory sticker transforms.
+pub(crate) fn decode_png_to_bgra(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(png_bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    let mut bgra = img.into_raw();
+    let (pixels, _) = bgra.as_chunks_mut::<4>();
+    for px in pixels {
+        px.swap(0, 2);
+    }
+    Some((w, h, bgra))
+}
 
 pub const PIN_IMG_BASE_MAX_W: f32 = 380.0;
 pub const PIN_IMG_BASE_MAX_H: f32 = 320.0;
@@ -415,26 +488,37 @@ pub struct PinStickerPayload {
     pub item: Rc<ClipItem>,
     pub prepared: Rc<PreparedPreview>,
     pub image: Option<CachedGpuImage>,
+    pub source_bgra: Option<(u32, u32, Vec<u8>)>,
+    pub mode: PinStickerMode,
+    pub native_handle: Option<NativeWindowHandle>,
     pub base_w: f32,
     pub base_h: f32,
 }
 
 pub(super) type CloseStickerCallback = Rc<dyn Fn(u64, &mut App)>;
+pub(super) type CloseAllStickersCallback = Rc<dyn Fn(&mut App)>;
 
 /// Independent borderless always-on-top sticker window ("Pin to Screen").
 ///
-/// Supports image stickers with header badges and hover floating toolbars, syntax-highlighted
-/// code/text/file notes, and WCAG color swatch cards with derived soft-tint copy chips,
-/// bottom zoom stepper capsules, `Shift+wheel` zoom, `Ctrl/Cmd+wheel` opacity, and double-click close.
+/// Supports `FramelessCapture` 1:1 image stickers (zero title bar, 1px border, soft shadow,
+/// R/H/V transforms, ghost click-through, and right-click context menu) alongside `Card`
+/// syntax-highlighted code/text/file notes and WCAG color swatch cards.
 pub struct PinStickerView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) payload: PinStickerPayload,
     pub(super) note_textarea: Entity<TextareaState>,
     pub(super) on_close: CloseStickerCallback,
+    pub(super) on_close_all: CloseAllStickersCallback,
     pub(super) focus_handle: FocusHandle,
     pub(super) palette: ThemePalette,
     pub(super) scale: f32,
     pub(super) opacity: f32,
+    pub(super) pre_ghost_opacity: f32,
+    pub(super) rotation_quarter_turns: u8,
+    pub(super) flip_h: bool,
+    pub(super) flip_v: bool,
+    pub(super) click_through: bool,
+    pub(super) context_menu_pos: Option<(f32, f32)>,
     pub(super) card_hovered: bool,
     pub(super) toolbar_hovered: bool,
     pub(super) code_selecting: bool,
@@ -470,12 +554,13 @@ impl PinStickerView {
         runtime: Rc<AppRuntime>,
         payload: PinStickerPayload,
         on_close: CloseStickerCallback,
+        on_close_all: CloseAllStickersCallback,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let initial_opacity = (f32::from(cfg.portable.pin_default_opacity_percent.clamp(30, 100))
+        let initial_opacity = (f32::from(cfg.portable.pin_default_opacity_percent.clamp(20, 100))
             / 100.0)
             .clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
         let initial_text = initial_pin_note_text(&payload);
@@ -491,10 +576,17 @@ impl PinStickerView {
             payload,
             note_textarea,
             on_close,
+            on_close_all,
             focus_handle,
             palette,
             scale: 1.0,
             opacity: initial_opacity,
+            pre_ghost_opacity: initial_opacity,
+            rotation_quarter_turns: 0,
+            flip_h: false,
+            flip_v: false,
+            click_through: false,
+            context_menu_pos: None,
             card_hovered: false,
             toolbar_hovered: false,
             code_selecting: false,
@@ -542,6 +634,17 @@ impl PinStickerView {
     }
 
     pub(super) fn visual_size(&self) -> (f32, f32) {
+        if self.payload.mode == PinStickerMode::FramelessCapture {
+            let (bw, bh) = if self.rotation_quarter_turns % 2 == 1 {
+                (self.payload.base_h, self.payload.base_w)
+            } else {
+                (self.payload.base_w, self.payload.base_h)
+            };
+            return (
+                (bw * self.scale).round().max(24.0),
+                (bh * self.scale).round().max(24.0),
+            );
+        }
         compute_visual_size(
             self.payload.item.summary.kind,
             self.payload.item.summary.subtype,
@@ -579,14 +682,178 @@ impl PinStickerView {
         }
     }
 
+    pub(super) fn rebuild_transformed_gpu_image(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((src_w, src_h, ref src_bgra)) = self.payload.source_bgra else {
+            return;
+        };
+        let Some((out_w, out_h, out_bgra)) = transform_bgra_pixels(
+            src_w,
+            src_h,
+            src_bgra,
+            self.rotation_quarter_turns,
+            self.flip_h,
+            self.flip_v,
+        ) else {
+            return;
+        };
+        if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, out_bgra)
+            && let Some(old_img) = self.payload.image.replace(next_img)
+        {
+            release_gpu_image(old_img, Some(window), cx);
+        }
+    }
+
+    pub(super) fn rotate_90_cw(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.payload.item.summary.kind != ClipKind::Image {
+            return;
+        }
+        self.rotation_quarter_turns = (self.rotation_quarter_turns + 1) % 4;
+        self.rebuild_transformed_gpu_image(window, cx);
+        self.apply_window_size(window);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_flip_h(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.payload.item.summary.kind != ClipKind::Image {
+            return;
+        }
+        self.flip_h = !self.flip_h;
+        self.rebuild_transformed_gpu_image(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_flip_v(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.payload.item.summary.kind != ClipKind::Image {
+            return;
+        }
+        self.flip_v = !self.flip_v;
+        self.rebuild_transformed_gpu_image(window, cx);
+        cx.notify();
+    }
+
+    /// Toggles OS ghost click-through mode, dropping opacity to ~60% while active.
+    pub(crate) fn set_click_through(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        if self.click_through == enabled {
+            return;
+        }
+        self.click_through = enabled;
+        if let Some(native) = self.payload.native_handle {
+            let _ = self
+                .runtime
+                .platform
+                .window_frame
+                .set_window_click_through(native, enabled);
+        }
+        if enabled {
+            self.pre_ghost_opacity = self.opacity;
+            self.opacity = PIN_GHOST_OPACITY;
+            self.context_menu_pos = None;
+        } else {
+            self.opacity = self
+                .pre_ghost_opacity
+                .clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
+        }
+        cx.notify();
+    }
+
     pub(super) fn reset_view(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let changed = (self.scale - 1.0).abs() > 0.001 || (self.opacity - 1.0).abs() > 0.001;
+        let transform_changed = self.rotation_quarter_turns != 0 || self.flip_h || self.flip_v;
+        let changed = (self.scale - 1.0).abs() > 0.001
+            || (self.opacity - 1.0).abs() > 0.001
+            || transform_changed
+            || self.click_through;
         self.scale = 1.0;
         self.opacity = 1.0;
+        self.pre_ghost_opacity = 1.0;
+        self.rotation_quarter_turns = 0;
+        self.flip_h = false;
+        self.flip_v = false;
+        if self.click_through {
+            self.click_through = false;
+            if let Some(native) = self.payload.native_handle {
+                let _ = self
+                    .runtime
+                    .platform
+                    .window_frame
+                    .set_window_click_through(native, false);
+            }
+        }
+        if transform_changed {
+            self.rebuild_transformed_gpu_image(window, cx);
+        }
         if changed {
             self.apply_window_size(window);
             cx.notify();
         }
+    }
+
+    pub(super) fn trigger_ocr(&mut self, cx: &mut Context<'_, Self>) {
+        let ocr_text = self.payload.item.summary.ocr_text.trim().to_owned();
+        if !ocr_text.is_empty() {
+            self.copy_plain_snippet(ocr_text, cx);
+        } else {
+            self.runtime.trigger_ocr_now(self.payload.item.summary.id);
+            self.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
+        }
+    }
+
+    pub(super) fn save_png_to_disk(&mut self, cx: &mut Context<'_, Self>) {
+        let item_id = self.payload.item.summary.id;
+        let png_bytes = match self.runtime.engine.load_paste_payload(item_id, false) {
+            Ok(ClipboardPayload::Image { png_bytes, .. }) => png_bytes,
+            _ => return,
+        };
+        let default_dir = self.runtime.backup_dir();
+        let suggested = format!("clipboardx-sticker-{}.png", item_id.0);
+        let modal_guard = self.runtime.enter_modal_dialog();
+        let sink = self.runtime.event_sink();
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn(async move |_weak, _cx| {
+            let _modal_guard = modal_guard;
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let sink_err = sink.clone();
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&suggested)
+                .to_owned();
+            let _ = crate::runtime::worker_supervisor::spawn_tracked_task(
+                "cbx-sticker-save-png",
+                move || match cbx_engine::write_bytes_atomic(&path, &png_bytes) {
+                    Ok(()) => {
+                        sink.push_toast(
+                            crate::t!("screenshot.saved_toast", name = file_name).into_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "pin sticker save PNG failed");
+                        sink.push_toast(
+                            crate::t!("screenshot.save_failed", error = err.to_string())
+                                .into_owned(),
+                        );
+                    }
+                },
+                move |err| {
+                    sink_err.push_toast(
+                        crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
+                    );
+                },
+            );
+        })
+        .detach();
+    }
+
+    pub(super) fn close_all_stickers(&mut self, cx: &mut Context<'_, Self>) {
+        let on_close_all = Rc::clone(&self.on_close_all);
+        cx.defer(move |cx| {
+            on_close_all(cx);
+        });
     }
 
     pub(super) fn cycle_opacity(&mut self, cx: &mut Context<'_, Self>) {
@@ -661,7 +928,12 @@ impl PinStickerView {
         let secondary = ev.keystroke.modifiers.secondary(cx);
         match key {
             "escape" => {
-                self.close_self(window, cx);
+                if self.context_menu_pos.is_some() {
+                    self.context_menu_pos = None;
+                    cx.notify();
+                } else {
+                    self.close_self(window, cx);
+                }
                 cx.stop_propagation();
             }
             "c" if secondary => {
@@ -670,6 +942,18 @@ impl PinStickerView {
             }
             "0" if secondary => {
                 self.reset_view(window, cx);
+                cx.stop_propagation();
+            }
+            "r" | "R" if !secondary => {
+                self.rotate_90_cw(window, cx);
+                cx.stop_propagation();
+            }
+            "h" | "H" if !secondary => {
+                self.toggle_flip_h(window, cx);
+                cx.stop_propagation();
+            }
+            "v" | "V" if !secondary => {
+                self.toggle_flip_v(window, cx);
                 cx.stop_propagation();
             }
             "=" | "+" if secondary => {
@@ -725,6 +1009,12 @@ impl PinStickerView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.context_menu_pos.is_some() {
+            self.context_menu_pos = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if ev.click_count >= 2 {
             if self
                 .runtime
@@ -738,6 +1028,19 @@ impl PinStickerView {
             return;
         }
         start_sticker_window_drag(window);
+    }
+
+    pub(super) fn handle_card_right_click(
+        &mut self,
+        ev: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let lx = (f32::from(ev.position.x) - PIN_WINDOW_MARGIN).max(4.0);
+        let ly = (f32::from(ev.position.y) - PIN_WINDOW_MARGIN).max(4.0);
+        self.context_menu_pos = Some((lx, ly));
+        cx.notify();
+        cx.stop_propagation();
     }
 }
 
@@ -893,14 +1196,48 @@ mod tests {
         assert_eq!(step_pin_scale(1.0, -1.0), 0.9);
         assert_eq!(step_pin_scale(PIN_SCALE_MAX, 5.0), PIN_SCALE_MAX);
         assert_eq!(step_pin_scale(PIN_SCALE_MIN, -5.0), PIN_SCALE_MIN);
+        assert_eq!(PIN_SCALE_MIN, 0.20);
+        assert_eq!(PIN_SCALE_MAX, 5.00);
+        assert_eq!(PIN_OPACITY_MIN, 0.20);
+        assert_eq!(PIN_OPACITY_MAX, 1.00);
+        assert!((PIN_GHOST_OPACITY - 0.60).abs() < 0.01);
+
+        assert_eq!(
+            pin_sticker_mode_for_kind(ClipKind::Image),
+            PinStickerMode::FramelessCapture
+        );
+        assert_eq!(
+            pin_sticker_mode_for_kind(ClipKind::Text),
+            PinStickerMode::Card
+        );
+        assert_eq!(
+            pin_sticker_mode_for_kind(ClipKind::Files),
+            PinStickerMode::Card
+        );
 
         assert_eq!(step_pin_opacity(1.0, -1.0), 0.9);
+        assert_eq!(step_pin_opacity(0.20, -2.0), 0.20);
         assert_eq!(cycle_pin_opacity(1.00), 0.80);
         assert_eq!(cycle_pin_opacity(0.40), 1.00);
 
         let fallback = rgba_u32(0x2563EB, 1.0);
         let (soft_hex, _, _) = derive_soft_tint_swatch("#2563EB", false, fallback);
         assert!(soft_hex.starts_with('#') && soft_hex.len() == 7);
+    }
+
+    #[test]
+    fn transform_bgra_pixels_rotates_and_flips_accurately() {
+        // 2x1 image: left pixel = [1, 2, 3, 255], right pixel = [10, 20, 30, 255]
+        let src = vec![1, 2, 3, 255, 10, 20, 30, 255];
+        let (w90, h90, rot90) = transform_bgra_pixels(2, 1, &src, 1, false, false).unwrap();
+        assert_eq!((w90, h90), (1, 2));
+        assert_eq!(&rot90[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&rot90[4..8], &[10, 20, 30, 255]);
+
+        let (wh, hh, fliph) = transform_bgra_pixels(2, 1, &src, 0, true, false).unwrap();
+        assert_eq!((wh, hh), (2, 1));
+        assert_eq!(&fliph[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&fliph[4..8], &[1, 2, 3, 255]);
     }
 
     #[test]

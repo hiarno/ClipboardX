@@ -23,8 +23,8 @@ use crate::shell::pin_sticker::{
     PIN_CARD_RADIUS, PIN_NOTE_CARD_PAD_BOTTOM, PIN_NOTE_CARD_PAD_TOP, PIN_NOTE_CARD_PAD_X,
     PIN_NOTE_FOOTER_H, PIN_NOTE_GAP, PIN_NOTE_HEADER_H, PIN_NOTE_WELL_PAD_BOTTOM,
     PIN_NOTE_WELL_PAD_TOP, PIN_NOTE_WELL_PAD_X, PIN_SCALE_MAX, PIN_SCALE_MIN, PIN_SLOT_RADIUS,
-    PinStickerView, compute_note_typography, derive_soft_tint_swatch, pin_close_button,
-    pin_step_button, pin_sticker_shadows, pin_window_style_spec,
+    PinStickerMode, PinStickerView, compute_note_typography, derive_soft_tint_swatch,
+    pin_close_button, pin_step_button, pin_sticker_shadows, pin_window_style_spec,
 };
 use crate::t;
 
@@ -870,11 +870,20 @@ impl Render for PinStickerView {
             self.render_note_sticker(w, h, &palette, cx)
         };
 
+        let is_frameless = self.payload.mode == PinStickerMode::FramelessCapture;
+        let card: AnyElement = if is_frameless {
+            self.render_frameless_capture_sticker(w, h, &palette)
+        } else {
+            card
+        };
+        let card_radius = if is_frameless { 2.0 } else { style.card_radius };
+
         let mut shell = div()
             .id("pin-sticker-shell")
+            .relative()
             .w(px(w))
             .h(px(h))
-            .rounded(px(style.card_radius))
+            .rounded(px(card_radius))
             .shadow(pin_sticker_shadows(palette.is_dark))
             .opacity(self.opacity)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -884,14 +893,21 @@ impl Render for PinStickerView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_card_mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::handle_card_right_click),
+            )
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(
                 div()
                     .size_full()
-                    .rounded(px(style.card_radius))
+                    .rounded(px(card_radius))
                     .overflow_hidden()
                     .child(card),
             );
+        if let Some((mx, my)) = self.context_menu_pos {
+            shell = shell.child(self.render_context_menu(mx, my, w, h, &palette, cx));
+        }
         if style.uses_native_drag_control_area {
             shell = shell.window_control_area(WindowControlArea::Drag);
         }
@@ -909,6 +925,214 @@ impl Render for PinStickerView {
             .font_family(ui_font_family())
             .child(shell)
     }
+}
+
+impl PinStickerView {
+    /// Renders a frameless 1:1 image capture sticker with no title bar, 1px border, and soft shadow.
+    fn render_frameless_capture_sticker(
+        &self,
+        w: f32,
+        h: f32,
+        palette: &ThemePalette,
+    ) -> AnyElement {
+        let mut root = div()
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .border_1()
+            .border_color(palette.divider_subtle)
+            .bg(palette.bg_window);
+
+        if let Some(ref image) = self.payload.image {
+            root = root.child(
+                img(image.clone().into_image_source())
+                    .size_full()
+                    .object_fit(ObjectFit::Fill),
+            );
+        }
+        if let Some((ref msg, _)) = self.copied_feedback {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .left(px(6.0))
+                    .px(px(7.0))
+                    .py(px(2.5))
+                    .rounded(px(5.0))
+                    .bg(palette.bg_window)
+                    .border_1()
+                    .border_color(palette.divider_subtle)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_green)
+                    .child(msg.clone()),
+            );
+        }
+        root.into_any_element()
+    }
+
+    /// Renders the right-click context menu for pinned stickers.
+    fn render_context_menu(
+        &self,
+        mx: f32,
+        my: f32,
+        card_w: f32,
+        card_h: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let menu_w = 152.0_f32;
+        let menu_h = 216.0_f32;
+        let left = mx.min((card_w - menu_w - 4.0).max(4.0)).max(4.0);
+        let top = my.min((card_h - menu_h - 4.0).max(4.0)).max(4.0);
+        let is_image = self.payload.item.summary.kind == ClipKind::Image;
+
+        let mut menu = div()
+            .id("pin-sticker-context-menu")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .bg(palette.bg_window)
+            .border_1()
+            .border_color(palette.divider_subtle)
+            .shadow(pin_sticker_shadows(palette.is_dark))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(pin_menu_row(
+                "pin-ctx-copy",
+                t!("pin.ctx_copy").into_owned(),
+                palette,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu_pos = None;
+                    this.copy_primary_content(cx);
+                }),
+            ));
+
+        if is_image {
+            menu = menu
+                .child(pin_menu_row(
+                    "pin-ctx-ocr",
+                    t!("pin.ctx_ocr").into_owned(),
+                    palette,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu_pos = None;
+                        this.trigger_ocr(cx);
+                    }),
+                ))
+                .child(pin_menu_row(
+                    "pin-ctx-save-png",
+                    t!("pin.ctx_save_png").into_owned(),
+                    palette,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu_pos = None;
+                        this.save_png_to_disk(cx);
+                    }),
+                ))
+                .child(pin_menu_row(
+                    "pin-ctx-rotate",
+                    t!("pin.ctx_rotate").into_owned(),
+                    palette,
+                    false,
+                    cx.listener(|this, _, win, cx| {
+                        this.context_menu_pos = None;
+                        this.rotate_90_cw(win, cx);
+                    }),
+                ));
+        }
+
+        let ghost_label = if self.click_through {
+            t!("pin.ctx_click_through_off").into_owned()
+        } else {
+            t!("pin.ctx_click_through").into_owned()
+        };
+        menu = menu
+            .child(pin_menu_row(
+                "pin-ctx-ghost",
+                ghost_label,
+                palette,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.click_through;
+                    this.context_menu_pos = None;
+                    this.set_click_through(next, cx);
+                }),
+            ))
+            .child(pin_menu_row(
+                "pin-ctx-reset",
+                t!("pin.ctx_reset").into_owned(),
+                palette,
+                false,
+                cx.listener(|this, _, win, cx| {
+                    this.context_menu_pos = None;
+                    this.reset_view(win, cx);
+                }),
+            ))
+            .child(pin_menu_row(
+                "pin-ctx-close",
+                t!("pin.ctx_close_this").into_owned(),
+                palette,
+                false,
+                cx.listener(|this, _, win, cx| {
+                    this.context_menu_pos = None;
+                    this.close_self(win, cx);
+                }),
+            ))
+            .child(pin_menu_row(
+                "pin-ctx-close-all",
+                t!("pin.ctx_close_all").into_owned(),
+                palette,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu_pos = None;
+                    this.close_all_stickers(cx);
+                }),
+            ));
+
+        menu.into_any_element()
+    }
+}
+
+fn pin_menu_row(
+    id: &'static str,
+    label: String,
+    palette: &ThemePalette,
+    danger: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let fg = if danger {
+        palette.accent_red
+    } else {
+        palette.text_primary
+    };
+    div()
+        .id(id)
+        .cursor_pointer()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .text_size(px(11.0))
+        .text_color(fg)
+        .hover(|s| {
+            if danger {
+                s.bg(palette.accent_red_soft)
+            } else {
+                s.bg(palette.bg_surface)
+            }
+        })
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
 }
 
 fn format_compact_rgb_chip(raw_rgb: &str) -> String {

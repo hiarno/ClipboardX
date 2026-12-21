@@ -26,6 +26,8 @@ pub enum TrayMenuCommand {
     Platform(TrayAction),
     IgnoreNextCopy,
     StartScreenshot,
+    ReleaseAllClickThrough,
+    ToggleAllStickersHidden,
 }
 
 /// Borderless GPUI tray context menu matching ClipboardX's zero-border rounded aesthetic.
@@ -251,6 +253,36 @@ impl Render for TrayMenuView {
                         &palette,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayMenuCommand::StartScreenshot, window);
+                        }),
+                    ))
+                    .child(tray_menu_row(
+                        TrayRowSpec {
+                            id: "tray-item-release-click-through",
+                            icon: AppIcon::PinScreen,
+                            label: t!("tray.release_click_through").as_ref(),
+                            shortcut: None,
+                            icon_color: palette.text_secondary,
+                            label_color: palette.text_primary,
+                            ui_scale,
+                        },
+                        &palette,
+                        cx.listener(|this, _, window, _| {
+                            this.trigger(TrayMenuCommand::ReleaseAllClickThrough, window);
+                        }),
+                    ))
+                    .child(tray_menu_row(
+                        TrayRowSpec {
+                            id: "tray-item-toggle-stickers",
+                            icon: AppIcon::PinScreen,
+                            label: t!("tray.toggle_stickers_hidden").as_ref(),
+                            shortcut: None,
+                            icon_color: palette.text_secondary,
+                            label_color: palette.text_primary,
+                            ui_scale,
+                        },
+                        &palette,
+                        cx.listener(|this, _, window, _| {
+                            this.trigger(TrayMenuCommand::ToggleAllStickersHidden, window);
                         }),
                     ))
                     .child(tray_menu_row(

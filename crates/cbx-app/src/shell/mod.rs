@@ -1043,6 +1043,10 @@ impl ShellController {
 
     fn drain_pending_actions(&mut self, cx: &mut App) {
         while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
+            if closed_sid == u64::MAX {
+                self.close_all_pin_stickers(cx);
+                continue;
+            }
             let platform = Arc::clone(&self.runtime.platform);
             self.pin_stickers.retain(|(sid, _, native, _)| {
                 if *sid == closed_sid {
