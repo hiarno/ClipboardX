@@ -965,6 +965,31 @@ mod macos_impl {
         fn finish_atomic_window_transition(&self, wait_vsync: bool) {
             let _ = wait_vsync;
         }
+
+        fn configure_screenshot_overlay_window(
+            &self,
+            handle: NativeWindowHandle,
+            phys_bounds: ScreenRect,
+        ) {
+            crate::ffi::overlay_window::configure_screenshot_overlay_window(handle, phys_bounds);
+        }
+
+        fn set_window_click_through(&self, handle: NativeWindowHandle, enabled: bool) -> bool {
+            crate::ffi::overlay_window::set_window_click_through(handle, enabled)
+        }
+
+        fn move_window_visual_to(
+            &self,
+            handle: NativeWindowHandle,
+            phys_x: i32,
+            phys_y: i32,
+        ) -> bool {
+            crate::ffi::overlay_window::move_window_visual_to(handle, phys_x, phys_y)
+        }
+
+        fn set_window_visible(&self, handle: NativeWindowHandle, visible: bool) -> bool {
+            crate::ffi::overlay_window::set_window_visible(handle, visible)
+        }
     }
 }
 

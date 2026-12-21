@@ -25,7 +25,7 @@ use cbx_platform_shared::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::ffi::{appkit, ax_cg, memory, vision_sec};
+use crate::ffi::{appkit, ax_cg, memory, screen_capture, vision_sec};
 
 /// Darwin `<dlfcn.h>` `RTLD_DEFAULT` sentinel address (`(void *)-2`), distinct from Linux `NULL`.
 pub const DARWIN_RTLD_DEFAULT_ADDR: isize = -2;
@@ -449,14 +449,16 @@ impl SystemBackend for MacosSystemBackend {
             let access_perm = classify_macos_pasteboard_access_behavior(
                 appkit::query_general_pasteboard_access_behavior(),
             );
+            let screen_recording_granted = screen_capture::preflight_screen_capture_access();
             PlatformCapabilities::macos_cocoa(ax_cg::is_accessibility_trusted())
                 .with_secret_store_policy(detect_macos_secret_store_policy())
                 .with_clipboard_access_permission(access_perm)
+                .with_screen_recording_granted(screen_recording_granted)
         }
         #[cfg(not(target_os = "macos"))]
         {
             tracing::debug!("probing macOS capabilities stub on non-macOS host");
-            PlatformCapabilities::macos_cocoa(false)
+            PlatformCapabilities::macos_cocoa(false).with_screen_recording_granted(false)
         }
     }
 

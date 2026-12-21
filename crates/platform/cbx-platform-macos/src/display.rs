@@ -6,11 +6,14 @@
 //! so mixed Retina (2x) and external (1x) monitors map without overlap or coordinate drift.
 
 use crate::ffi::cocoa_display::CocoaMultiDisplaySpace;
-use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
+use cbx_model::{
+    CapturedDisplayFrame, ScreenPixelGrid, ScreenPoint, ScreenRect, ScreenWindowRect,
+    select_work_area_for_point,
+};
 use cbx_platform_shared::{DisplayBackend, clamp_color_picker_grid_radius};
 
 #[cfg(target_os = "macos")]
-use crate::ffi::{appkit, objc};
+use crate::ffi::{appkit, objc, screen_capture};
 
 /// Converts a Cocoa global bottom-left mouse location (`[NSEvent mouseLocation]`) into
 /// global top-left logical points relative to `primary_height_pts`.
@@ -337,6 +340,22 @@ impl DisplayBackend for MacosDisplayBackend {
     ) -> Option<ScreenPixelGrid> {
         cg_capture::sample_screen_pixel_grid(center_x, center_y, radius)
     }
+
+    fn screen_recording_permission_granted(&self) -> bool {
+        screen_capture::preflight_screen_capture_access()
+    }
+
+    fn request_screen_recording_permission(&self) -> bool {
+        screen_capture::request_screen_capture_access()
+    }
+
+    fn capture_all_displays(&self, exclude_own_windows: bool) -> Vec<CapturedDisplayFrame> {
+        screen_capture::capture_all_displays(exclude_own_windows)
+    }
+
+    fn visible_window_rects(&self, exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        screen_capture::visible_window_rects(exclude_own_windows)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -368,6 +387,10 @@ impl DisplayBackend for MacosDisplayBackend {
         _radius: u32,
     ) -> Option<ScreenPixelGrid> {
         None
+    }
+
+    fn screen_recording_permission_granted(&self) -> bool {
+        false
     }
 }
 

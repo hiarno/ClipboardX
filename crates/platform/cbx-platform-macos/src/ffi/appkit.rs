@@ -426,6 +426,18 @@ unsafe fn find_live_nswindow_for_nsview(ns_view: *mut c_void) -> Option<*mut c_v
     }
 }
 
+/// Resolves a [`NativeWindowHandle::AppKitNsView`] to its owning live `NSWindow*` by scanning
+/// `[NSApp windows]` without sending Objective-C messages to a potentially stale view pointer.
+pub(crate) unsafe fn resolve_live_nswindow_from_handle(
+    handle: NativeWindowHandle,
+) -> Option<*mut c_void> {
+    let NativeWindowHandle::AppKitNsView(nz) = handle else {
+        return None;
+    };
+    // SAFETY: `find_live_nswindow_for_nsview` only messages live `[NSApp windows]` entries.
+    unsafe { find_live_nswindow_for_nsview(nz.get() as *mut c_void) }
+}
+
 /// Deterministically binds an explicit `NativeWindowHandle::AppKitNsView` to `role`, resolving its
 /// owning `NSWindow*` via `[NSApp windows]` and recording the view-to-window mapping so CAS unbind
 /// never dereferences post-close `NSView*` pointers.

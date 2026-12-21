@@ -16,7 +16,9 @@ pub(crate) mod memory;
 #[cfg(target_os = "macos")]
 pub(crate) mod objc;
 pub(crate) mod objc_abi;
+pub(crate) mod overlay_window;
 #[cfg(target_os = "macos")]
 pub(crate) mod pasteboard;
+pub(crate) mod screen_capture;
 #[cfg(target_os = "macos")]
 pub(crate) mod vision_sec;

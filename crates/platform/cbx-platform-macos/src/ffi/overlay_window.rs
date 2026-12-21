@@ -1,0 +1,337 @@
+//! macOS AppKit `NSWindow` / `NSPanel` FFI helpers for fullscreen borderless screenshot overlay
+//! windows, pointer click-through (`setIgnoresMouseEvents:`), and handle-addressed visual move
+//! and visibility toggling.
+
+use cbx_model::ScreenRect;
+
+use super::cocoa_display::{CocoaMultiDisplaySpace, top_left_to_cocoa_origin};
+
+/// `NSWindowStyleMaskNonactivatingPanel` (`1 << 7`): preserved when stripping titlebar/border bits
+/// from an `NSPanel` screenshot overlay while keeping standard `NSWindow`s pure borderless (`0`).
+pub(crate) const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+
+/// `NSScreenSaverWindowLevel` (`1000`): floats strictly above the macOS menu bar (`24`),
+/// status bar (`25`), Dock (`20`), and pop-up menus (`101`).
+pub(crate) const NS_SCREEN_SAVER_WINDOW_LEVEL: isize = 1000;
+
+/// `NSWindowAnimationBehaviorNone` (`2`): disables AppKit open/close/resize animations.
+pub(crate) const NS_WINDOW_ANIMATION_BEHAVIOR_NONE: isize = 2;
+
+/// `NSWindowCollectionBehaviorCanJoinAllSpaces` (`1 << 0`).
+const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+/// `NSWindowCollectionBehaviorStationary` (`1 << 4`).
+const NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY: usize = 1 << 4;
+/// `NSWindowCollectionBehaviorIgnoresCycle` (`1 << 6`).
+const NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE: usize = 1 << 6;
+/// `NSWindowCollectionBehaviorFullScreenAuxiliary` (`1 << 8`).
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+
+/// Collection behavior placing a screenshot overlay across all Spaces and above full-screen apps.
+pub(crate) const SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR: usize =
+    NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+        | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY
+        | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
+        | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY;
+
+/// Computes the borderless style mask for a screenshot overlay window, stripping titled/resizable
+/// chrome while preserving `NSWindowStyleMaskNonactivatingPanel` when already set.
+pub(crate) const fn screenshot_overlay_style_mask(current_style_mask: usize) -> usize {
+    current_style_mask & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+}
+
+/// Converts a physical display rectangle `(left, top, right, bottom)` into the exact AppKit Cocoa
+/// bottom-left frame `(x, y, width, height)` in logical points.
+pub(crate) fn compute_overlay_cocoa_frame(
+    primary_h: f64,
+    space: &CocoaMultiDisplaySpace,
+    phys_bounds: ScreenRect,
+) -> Option<(f64, f64, f64, f64)> {
+    let (l, t, r, b) = phys_bounds;
+    if r <= l || b <= t || !primary_h.is_finite() {
+        return None;
+    }
+    let w = r.saturating_sub(l);
+    let h = b.saturating_sub(t);
+    if let Some((cx, cy, cw, ch)) = space.rect_phys_to_cocoa_frame(primary_h, l, t, w, h)
+        && cx.is_finite()
+        && cy.is_finite()
+        && cw.is_finite()
+        && ch.is_finite()
+        && cw > 0.0
+        && ch > 0.0
+    {
+        return Some((cx, cy, cw, ch));
+    }
+    let (cx, cy) = top_left_to_cocoa_origin(primary_h, l, t, h);
+    Some((cx, cy, f64::from(w), f64::from(h)))
+}
+
+/// Converts a target top-left physical origin `(phys_x, phys_y)` into the Cocoa bottom-left
+/// window frame origin `(cocoa_x, cocoa_y)` preserving `window_height_pts`.
+pub(crate) fn compute_moved_cocoa_origin(
+    primary_h: f64,
+    space: &CocoaMultiDisplaySpace,
+    phys_x: i32,
+    phys_y: i32,
+    window_height_pts: f64,
+) -> Option<(f64, f64)> {
+    if !primary_h.is_finite() || !window_height_pts.is_finite() || window_height_pts < 0.0 {
+        return None;
+    }
+    let (pt_x, pt_y) = space
+        .point_phys_to_pts(phys_x, phys_y)
+        .unwrap_or((f64::from(phys_x), f64::from(phys_y)));
+    if !pt_x.is_finite() || !pt_y.is_finite() {
+        return None;
+    }
+    let cocoa_y = primary_h - (pt_y + window_height_pts);
+    Some((pt_x, cocoa_y))
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use std::ptr::null_mut;
+
+    use cbx_model::{NativeWindowHandle, ScreenRect};
+
+    use super::{
+        NS_SCREEN_SAVER_WINDOW_LEVEL, NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
+        SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR, compute_moved_cocoa_origin,
+        compute_overlay_cocoa_frame, screenshot_overlay_style_mask,
+    };
+    use crate::ffi::appkit::{
+        apply_cocoa_frame_in_ca_transaction, apply_transparent_custom_shadow_chrome,
+        ensure_accessory_activation_policy, resolve_live_nswindow_from_handle,
+        snapshot_display_space,
+    };
+    use crate::ffi::objc::{
+        AutoreleasePool, CgPoint, CgRect, CgSize, msg_rect0, msg_usize0, msg_void0, msg_void1_bool,
+        msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_usize, sel,
+    };
+
+    pub(super) fn configure_screenshot_overlay_window(
+        handle: NativeWindowHandle,
+        phys_bounds: ScreenRect,
+    ) {
+        let _pool = AutoreleasePool::new();
+        let (primary_h, space) = snapshot_display_space();
+        let Some((cx, cy, cw, ch)) = compute_overlay_cocoa_frame(primary_h, &space, phys_bounds)
+        else {
+            return;
+        };
+        let target_frame = CgRect {
+            origin: CgPoint { x: cx, y: cy },
+            size: CgSize {
+                width: cw,
+                height: ch,
+            },
+        };
+
+        // SAFETY: Resolves `handle` against live `[NSApp windows]` entries and applies borderless,
+        // transparent, shadow-free, full-space, screen-saver-level configuration with zero animation.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+                return;
+            };
+            ensure_accessory_activation_policy();
+            let cur_style = msg_usize0(win, sel(c"styleMask"));
+            msg_void1_usize(
+                win,
+                sel(c"setStyleMask:"),
+                screenshot_overlay_style_mask(cur_style),
+            );
+            apply_transparent_custom_shadow_chrome(win);
+            msg_void1_isize(win, sel(c"setLevel:"), NS_SCREEN_SAVER_WINDOW_LEVEL);
+            msg_void1_usize(
+                win,
+                sel(c"setCollectionBehavior:"),
+                SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR,
+            );
+            msg_void1_isize(
+                win,
+                sel(c"setAnimationBehavior:"),
+                NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
+            );
+            msg_void1_bool(win, sel(c"setHidesOnDeactivate:"), false);
+            msg_void1_bool(win, sel(c"setMovable:"), false);
+            msg_void1_bool(win, sel(c"setMovableByWindowBackground:"), false);
+            msg_void1_bool(win, sel(c"setIgnoresMouseEvents:"), false);
+            apply_cocoa_frame_in_ca_transaction(win, target_frame);
+        }
+    }
+
+    pub(super) fn set_window_click_through(handle: NativeWindowHandle, enabled: bool) -> bool {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Resolves `handle` against live `[NSApp windows]` and toggles mouse pass-through.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+                return false;
+            };
+            msg_void1_bool(win, sel(c"setIgnoresMouseEvents:"), enabled);
+            true
+        }
+    }
+
+    pub(super) fn move_window_visual_to(
+        handle: NativeWindowHandle,
+        phys_x: i32,
+        phys_y: i32,
+    ) -> bool {
+        let _pool = AutoreleasePool::new();
+        let (primary_h, space) = snapshot_display_space();
+        // SAFETY: Resolves `handle` against live `[NSApp windows]` and updates only its origin via
+        // `setFrameOrigin:`, preserving exact window logical size without animation.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+                return false;
+            };
+            let frame = msg_rect0(win, sel(c"frame"));
+            let Some((cocoa_x, cocoa_y)) =
+                compute_moved_cocoa_origin(primary_h, &space, phys_x, phys_y, frame.size.height)
+            else {
+                return false;
+            };
+            msg_void1_point(
+                win,
+                sel(c"setFrameOrigin:"),
+                CgPoint {
+                    x: cocoa_x,
+                    y: cocoa_y,
+                },
+            );
+            true
+        }
+    }
+
+    pub(super) fn set_window_visible(handle: NativeWindowHandle, visible: bool) -> bool {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Resolves `handle` against live `[NSApp windows]` and shows/hides it cleanly
+        // while preserving macOS Accessory activation policy.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+                return false;
+            };
+            ensure_accessory_activation_policy();
+            if visible {
+                msg_void0(win, sel(c"orderFrontRegardless"));
+            } else {
+                msg_void1_ptr(win, sel(c"orderOut:"), null_mut());
+                ensure_accessory_activation_policy();
+            }
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_screenshot_overlay_window(
+    handle: cbx_model::NativeWindowHandle,
+    phys_bounds: ScreenRect,
+) {
+    native::configure_screenshot_overlay_window(handle, phys_bounds);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_window_click_through(
+    handle: cbx_model::NativeWindowHandle,
+    enabled: bool,
+) -> bool {
+    native::set_window_click_through(handle, enabled)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn move_window_visual_to(
+    handle: cbx_model::NativeWindowHandle,
+    phys_x: i32,
+    phys_y: i32,
+) -> bool {
+    native::move_window_visual_to(handle, phys_x, phys_y)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_window_visible(handle: cbx_model::NativeWindowHandle, visible: bool) -> bool {
+    native::set_window_visible(handle, visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::cocoa_display::CocoaScreenMetrics;
+
+    fn make_heterogeneous_space() -> (f64, CocoaMultiDisplaySpace) {
+        let primary_h = 900.0;
+        let primary = CocoaScreenMetrics::from_cocoa_frames(
+            primary_h,
+            (0.0, 0.0, 1440.0, 900.0),
+            (0.0, 55.0, 1440.0, 820.0),
+            2.0,
+        );
+        let external = CocoaScreenMetrics::from_cocoa_frames(
+            primary_h,
+            (1440.0, 0.0, 1920.0, 1080.0),
+            (1440.0, 0.0, 1920.0, 1055.0),
+            1.0,
+        );
+        (primary_h, CocoaMultiDisplaySpace::new(&[primary, external]))
+    }
+
+    #[test]
+    fn overlay_style_mask_level_and_collection_behavior_enforce_fullscreen_borderless_contract() {
+        assert_eq!(screenshot_overlay_style_mask(0), 0);
+        // Titled (1) | Closable (2) | Miniaturizable (4) | Resizable (8) => stripped to 0
+        assert_eq!(screenshot_overlay_style_mask(1 | 2 | 4 | 8), 0);
+        // Nonactivating panel bit is preserved while titled/resizable bits are stripped
+        assert_eq!(
+            screenshot_overlay_style_mask(1 | 8 | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL),
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        );
+
+        // Strictly above menu bar (24), status bar (25), Dock (20), and popups (101)
+        const {
+            assert!(NS_SCREEN_SAVER_WINDOW_LEVEL > 101);
+            assert!(NS_WINDOW_ANIMATION_BEHAVIOR_NONE == 2);
+            assert!(
+                SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR
+                    & NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+                    != 0
+            );
+            assert!(
+                SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR
+                    & NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY
+                    != 0
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_cocoa_frame_and_move_origin_map_heterogeneous_retina_and_external_displays() {
+        let (primary_h, space) = make_heterogeneous_space();
+
+        // Primary 2x Retina display full physical bounds (0, 0, 2880, 1800) -> Cocoa (0, 0, 1440, 900)
+        assert_eq!(
+            compute_overlay_cocoa_frame(primary_h, &space, (0, 0, 2880, 1800)),
+            Some((0.0, 0.0, 1440.0, 900.0))
+        );
+        // External 1x display full physical bounds (2880, -360, 4800, 720) -> Cocoa (1440, 0, 1920, 1080)
+        assert_eq!(
+            compute_overlay_cocoa_frame(primary_h, &space, (2880, -360, 4800, 720)),
+            Some((1440.0, 0.0, 1920.0, 1080.0))
+        );
+        // Empty / inverted bounds rejected
+        assert_eq!(
+            compute_overlay_cocoa_frame(primary_h, &space, (100, 100, 100, 200)),
+            None
+        );
+
+        // Moving a 300pt-tall sticker to physical (200, 100) on 2x Retina -> top-left (100, 50) -> cocoa_y = 900 - 350 = 550
+        assert_eq!(
+            compute_moved_cocoa_origin(primary_h, &space, 200, 100, 300.0),
+            Some((100.0, 550.0))
+        );
+        // Moving a 200pt-tall sticker to physical (3080, 20) on 1x external -> top-left (1640, 200) -> cocoa_y = 900 - 400 = 500
+        assert_eq!(
+            compute_moved_cocoa_origin(primary_h, &space, 3080, 20, 200.0),
+            Some((1640.0, 500.0))
+        );
+    }
+}

@@ -657,3 +657,50 @@ action = { kind = "paste_shortcut", ctrl_shift_v = true }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+struct DeniedScreenRecordingDisplay;
+
+impl DisplayBackend for DeniedScreenRecordingDisplay {
+    fn cursor_screen_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
+    fn main_window_monitor_work_area(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+    fn monitor_work_area_at(&self, _: i32, _: i32) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+    fn all_monitor_work_areas(&self) -> Vec<(i32, i32, i32, i32)> {
+        Vec::new()
+    }
+    fn screen_recording_permission_granted(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn platform_bundle_capabilities_reflect_display_screen_recording_permission() {
+    use cbx_model::{CapabilityBlockReason, CapabilityState};
+
+    let state = SharedMockState::new(PlatformCapabilities::macos_cocoa(true), [true, true, true]);
+    let m = Arc::new(MockAll(state));
+    let bundle = PlatformBundle::from_backends(PlatformBackends {
+        window_frame: m.clone(),
+        window_focus: m.clone(),
+        display: Arc::new(DeniedScreenRecordingDisplay),
+        clipboard: m.clone(),
+        input: m.clone(),
+        drag: m.clone(),
+        desktop: m.clone(),
+        system: m,
+        suppressor: SelfWriteSuppressor::new(),
+    });
+    let caps = bundle.capabilities();
+    assert!(!caps.screen_recording_granted);
+    assert_eq!(
+        caps.screen_capture_state(),
+        CapabilityState::Unsupported {
+            reason: CapabilityBlockReason::MissingScreenRecordingPermission
+        }
+    );
+}

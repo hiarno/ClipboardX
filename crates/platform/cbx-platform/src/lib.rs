@@ -276,10 +276,13 @@ impl PlatformBundle {
         }
     }
 
-    /// Queries live platform capabilities from the active [`SystemBackend`] and [`ClipboardBackend`].
+    /// Queries live platform capabilities from the active [`SystemBackend`], [`ClipboardBackend`],
+    /// and [`DisplayBackend`].
     pub fn capabilities(&self) -> PlatformCapabilities {
         let mut caps = self.system.detect_capabilities();
         caps.clipboard_watch_mode = self.clipboard.detect_watch_mode();
+        caps.screen_recording_granted =
+            caps.screen_recording_granted && self.display.screen_recording_permission_granted();
         if caps.session.is_wayland() {
             caps.confidential_marker_probe = caps.clipboard_watch_mode.is_available();
             if caps.clipboard_watch_mode == ClipboardWatchMode::WaylandGnomeShellBridge {
