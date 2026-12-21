@@ -25,6 +25,7 @@ use crate::t;
 pub enum TrayMenuCommand {
     Platform(TrayAction),
     IgnoreNextCopy,
+    StartScreenshot,
 }
 
 /// Borderless GPUI tray context menu matching ClipboardX's zero-border rounded aesthetic.
@@ -124,6 +125,7 @@ impl Render for TrayMenuView {
             t!("topbar.listening_active").into_owned()
         };
         let show_hide_label = t!("tray.show_hide");
+        let screenshot_label = t!("tray.screenshot");
         let settings_label = t!("tray.settings");
         let quit_label = t!("tray.quit");
 
@@ -233,6 +235,22 @@ impl Render for TrayMenuView {
                         &palette,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayMenuCommand::Platform(TrayAction::ShowOrHide), window);
+                        }),
+                    ))
+                    .child(tray_menu_row(
+                        TrayRowSpec {
+                            id: "tray-item-screenshot",
+                            icon: AppIcon::PinScreen,
+                            label: screenshot_label.as_ref(),
+                            shortcut: (!cfg.portable.screenshot_hotkey.trim().is_empty())
+                                .then_some(cfg.portable.screenshot_hotkey.as_str()),
+                            icon_color: palette.accent_blue,
+                            label_color: palette.text_primary,
+                            ui_scale,
+                        },
+                        &palette,
+                        cx.listener(|this, _, window, _| {
+                            this.trigger(TrayMenuCommand::StartScreenshot, window);
                         }),
                     ))
                     .child(tray_menu_row(

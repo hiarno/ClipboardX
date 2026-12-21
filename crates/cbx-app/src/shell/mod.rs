@@ -12,6 +12,7 @@ pub mod hover_preview;
 mod layout_transition;
 pub mod pin_sticker;
 mod popup_coordinator;
+pub mod screenshot;
 mod sticker_view;
 mod transient_slot;
 pub mod tray_menu;
@@ -89,6 +90,7 @@ pub(super) enum ShellAction {
     ContextPopupCardResized(cbx_shell_fsm::HoverCardRect),
     ContextPopupDismissed,
     ColorLoupeFinished(crate::shell::color_loupe::ColorLoupeOutcome),
+    ScreenshotFinished(crate::shell::screenshot::ScreenshotOutcome),
 }
 
 /// Coordinates the single resident borderless floating window, custom shadow hit-test passthrough,
@@ -119,6 +121,10 @@ pub struct ShellController {
     pub(super) color_loupe_native_handle: Option<NativeWindowHandle>,
     pub(super) color_loupe_opening: bool,
     pub(super) color_loupe_gen: Rc<Cell<u64>>,
+    pub(super) screenshot_overlays: Vec<crate::shell::screenshot::OpenScreenshotOverlay>,
+    pub(super) screenshot_opening: bool,
+    pub(super) screenshot_session_gen: Rc<Cell<u64>>,
+    pub(super) stickers_hidden: bool,
     pub(super) hover_preview_window: Option<(AnyWindowHandle, Entity<HoverPreviewPopupView>)>,
     pub(super) hover_preview_native_handle: Option<NativeWindowHandle>,
     pub(super) hover_preview_opening: bool,
@@ -230,6 +236,10 @@ impl ShellController {
             color_loupe_native_handle: None,
             color_loupe_opening: false,
             color_loupe_gen: Rc::new(Cell::new(0)),
+            screenshot_overlays: Vec::new(),
+            screenshot_opening: false,
+            screenshot_session_gen: Rc::new(Cell::new(0)),
+            stickers_hidden: false,
             hover_preview_window: None,
             hover_preview_native_handle: None,
             hover_preview_opening: false,
@@ -1153,6 +1163,9 @@ impl ShellController {
                 ShellAction::ColorLoupeFinished(outcome) => {
                     self.handle_color_loupe_finished(outcome, cx);
                 }
+                ShellAction::ScreenshotFinished(outcome) => {
+                    self.handle_screenshot_outcome(outcome, cx);
+                }
                 ShellAction::CapsuleExpandFull => {
                     self.close_hover_preview(cx);
                     self.show_panel(cx);
@@ -1257,10 +1270,10 @@ impl ShellController {
                 HotkeyEventKind::QuickPasteSlot(slot) => {
                     self.trigger_quick_paste_slot(slot, cx);
                 }
-                HotkeyEventKind::ScreenshotPressed
-                | HotkeyEventKind::PinClipboardPressed
-                | HotkeyEventKind::ToggleAllStickersHiddenPressed => {
-                    tracing::debug!(event = ?ev, "screenshot/sticker hotkey received by shell");
+                HotkeyEventKind::ScreenshotPressed => self.start_screenshot_session(cx),
+                HotkeyEventKind::PinClipboardPressed => self.pin_latest_clipboard(cx),
+                HotkeyEventKind::ToggleAllStickersHiddenPressed => {
+                    self.toggle_all_stickers_hidden(cx);
                 }
             }
         }

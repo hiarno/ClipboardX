@@ -43,6 +43,9 @@ pub enum WorkerPushEvent {
     PausedChanged(bool),
     IgnoreNextCopyChanged(bool),
     VaultLocked,
+    StartScreenshot,
+    PinLatestClipboard,
+    ToggleAllStickersHidden,
     Shutdown,
     ParentDisconnected,
 }
@@ -191,6 +194,15 @@ impl WorkerIpcClient {
                             }
                             DaemonToWorkerMsg::IgnoreNextCopyChanged { armed } => {
                                 on_push(WorkerPushEvent::IgnoreNextCopyChanged(armed));
+                            }
+                            DaemonToWorkerMsg::StartScreenshot => {
+                                on_push(WorkerPushEvent::StartScreenshot);
+                            }
+                            DaemonToWorkerMsg::PinLatestClipboard => {
+                                on_push(WorkerPushEvent::PinLatestClipboard);
+                            }
+                            DaemonToWorkerMsg::ToggleAllStickersHidden => {
+                                on_push(WorkerPushEvent::ToggleAllStickersHidden);
                             }
                             DaemonToWorkerMsg::Shutdown => {
                                 on_push(WorkerPushEvent::Shutdown);

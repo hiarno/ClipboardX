@@ -309,6 +309,9 @@ fn handle_daemon_notice<F: FnOnce()>(
                         message: Some(issue),
                     });
                 }
+                if let Some(initial_msg) = worker.pending_initial_msg.take() {
+                    let _ = worker.send(&initial_msg);
+                }
             }
         }
         DaemonNotice::AutoPaste { target, label } => {

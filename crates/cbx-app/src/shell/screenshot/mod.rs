@@ -1,0 +1,353 @@
+//! Multi-display screenshot overlay session coordinator, permission gate, and sticker helpers.
+
+pub mod actions;
+pub mod overlay_view;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use cbx_model::{
+    CapabilityState, CapturedDisplayFrame, ClipboardPayload, NativeWindowHandle, ScreenshotAction,
+    WindowRole,
+};
+use cbx_ui_primitives::ensure_embedded_fonts_registered;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
+    point, px, size,
+};
+
+use crate::platform_bridge::{
+    apply_borderless_window_chrome, extract_native_window_handle, live_capabilities,
+    mount_borderless_window_root, resolve_window_role_app_id,
+};
+use crate::shell::{ShellAction, ShellController};
+
+use self::actions::{
+    execute_copy_action, execute_ocr_action, execute_pin_action, execute_save_action,
+};
+pub(crate) use self::overlay_view::{ScreenshotOutcome, ScreenshotOverlayView};
+
+/// Active fullscreen screenshot overlay window tracked on [`ShellController`].
+pub(crate) struct OpenScreenshotOverlay {
+    pub(crate) handle: AnyWindowHandle,
+    pub(crate) native: Option<NativeWindowHandle>,
+    pub(crate) view: Entity<ScreenshotOverlayView>,
+}
+
+impl ShellController {
+    /// Starts a multi-display screenshot session:
+    /// 1. Checks [`cbx_model::PlatformCapabilities::screen_capture_state()`] — when blocked,
+    ///    shows a clear permission prompt toast and requests permission instead of failing silently.
+    /// 2. Captures all displays via `capture_all_displays(true)` and visible window bounds via
+    ///    `visible_window_rects(true)`.
+    /// 3. Opens one `WindowRole::ScreenshotOverlay` borderless window per display.
+    pub(crate) fn start_screenshot_session(&mut self, cx: &mut App) {
+        if !self.screenshot_overlays.is_empty() || self.screenshot_opening {
+            self.close_all_screenshot_overlays(cx);
+            return;
+        }
+
+        let caps = live_capabilities();
+        match caps.screen_capture_state() {
+            CapabilityState::Supported => {}
+            CapabilityState::Degraded { reason } => {
+                let _ = self
+                    .runtime
+                    .platform
+                    .display
+                    .request_screen_recording_permission();
+                let detail = crate::i18n::translate(reason.locale_key());
+                self.runtime.push_toast(
+                    crate::t!("screenshot.permission_required_toast", reason = detail).into_owned(),
+                );
+                return;
+            }
+            CapabilityState::Unsupported { reason } => {
+                let detail = crate::i18n::translate(reason.locale_key());
+                self.runtime.push_toast(
+                    crate::t!("screenshot.unsupported_toast", reason = detail).into_owned(),
+                );
+                return;
+            }
+        }
+
+        self.close_hover_preview(cx);
+        self.close_external_context_menu(cx);
+        self.close_tray_menu(cx);
+
+        let frames = self.runtime.platform.display.capture_all_displays(true);
+        if frames.is_empty() {
+            tracing::warn!("capture_all_displays returned zero frames");
+            self.runtime
+                .push_toast(crate::t!("screenshot.capture_empty_toast").into_owned());
+            return;
+        }
+        let window_rects = self.runtime.platform.display.visible_window_rects(true);
+
+        self.screenshot_opening = true;
+        let session_gen = self.screenshot_session_gen.get().wrapping_add(1);
+        self.screenshot_session_gen.set(session_gen);
+        let pending_count = Rc::new(Cell::new(frames.len()));
+
+        ensure_embedded_fonts_registered(cx);
+        let compositor = cx.compositor_name();
+
+        for raw_frame in frames {
+            let frame = Arc::new(raw_frame);
+            self.open_single_display_overlay(
+                frame,
+                window_rects.clone(),
+                compositor,
+                session_gen,
+                Rc::clone(&pending_count),
+                cx,
+            );
+        }
+    }
+
+    fn open_single_display_overlay(
+        &mut self,
+        frame: Arc<CapturedDisplayFrame>,
+        window_rects: Vec<cbx_model::ScreenWindowRect>,
+        compositor: &'static str,
+        session_gen: u64,
+        pending_count: Rc<Cell<usize>>,
+        cx: &mut App,
+    ) {
+        let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
+            frame.scale_factor
+        } else {
+            1.0
+        };
+        let logical_bounds = Bounds::new(
+            point(
+                px(frame.bounds.0 as f32 / scale),
+                px(frame.bounds.1 as f32 / scale),
+            ),
+            size(
+                px((frame.bounds.2.saturating_sub(frame.bounds.0) as f32 / scale).max(1.0)),
+                px((frame.bounds.3.saturating_sub(frame.bounds.1) as f32 / scale).max(1.0)),
+            ),
+        );
+
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::ScreenshotOverlay),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
+
+        let runtime = Rc::clone(&self.runtime);
+        let platform = Arc::clone(&self.runtime.platform);
+        let action_tx = self.action_tx.clone();
+        let wake = Rc::clone(&self.wake_drain);
+        let frame_bounds = frame.bounds;
+        let built_view_slot: Rc<RefCell<Option<Entity<ScreenshotOverlayView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_writer = Rc::clone(&built_view_slot);
+        let native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let native_writer = Rc::clone(&native_slot);
+        let platform_for_bind = Arc::clone(&platform);
+
+        let open_task = cx.open_window(options, move |window, cx| {
+            let native = extract_native_window_handle(window);
+            native_writer.set(native);
+            if let Some(h) = native {
+                platform_for_bind
+                    .window_frame
+                    .configure_screenshot_overlay_window(h, frame_bounds);
+            }
+            let on_outcome: Rc<dyn Fn(ScreenshotOutcome)> = Rc::new(move |outcome| {
+                let _ = action_tx.send(ShellAction::ScreenshotFinished(outcome));
+                wake();
+            });
+            let view = cx.new(|cx| {
+                ScreenshotOverlayView::new(runtime, frame, window_rects, on_outcome, window, cx)
+            });
+            *built_view_writer.borrow_mut() = Some(view.clone());
+            mount_borderless_window_root(view, 0.0, window, cx)
+        });
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = native_slot.get();
+            cx.update(|cx| {
+                let remaining = pending_count.get().saturating_sub(1);
+                pending_count.set(remaining);
+
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| window.remove_window());
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                if remaining == 0 {
+                    shell.screenshot_opening = false;
+                }
+                if shell.screenshot_session_gen.get() != session_gen {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, cx| {
+                            if let Some(v) = &built_view {
+                                v.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+                            }
+                            window.remove_window();
+                        });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
+                    }
+                    return;
+                }
+
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .configure_screenshot_overlay_window(h, frame_bounds);
+                        }
+                        shell.screenshot_overlays.push(OpenScreenshotOverlay {
+                            handle: handle.into(),
+                            native: opened_native,
+                            view,
+                        });
+                    }
+                    (Err(err), _) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
+                        }
+                        tracing::warn!(error = %err, "failed to open screenshot overlay window");
+                    }
+                    (Ok(_), None) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Closes every active screenshot overlay window and explicitly releases all frozen GPU
+    /// textures via `release_gpu_image`.
+    pub(crate) fn close_all_screenshot_overlays(&mut self, cx: &mut App) {
+        self.screenshot_session_gen
+            .set(self.screenshot_session_gen.get().wrapping_add(1));
+        self.screenshot_opening = false;
+        let overlays = std::mem::take(&mut self.screenshot_overlays);
+        for overlay in overlays {
+            let view = overlay.view.clone();
+            let _ = overlay.handle.update(cx, |_, window, cx| {
+                view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+                window.remove_window();
+            });
+            if let Some(native) = overlay.native {
+                self.runtime
+                    .platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::ScreenshotOverlay, Some(native));
+            }
+        }
+    }
+
+    /// Handles the terminal outcome from any per-display screenshot overlay.
+    pub(crate) fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, cx: &mut App) {
+        self.close_all_screenshot_overlays(cx);
+        match outcome {
+            ScreenshotOutcome::Cancelled => {}
+            ScreenshotOutcome::ColorPicked { text } => {
+                let payload = ClipboardPayload::Text {
+                    plain: text.clone(),
+                };
+                if let Err(err) = self.runtime.write_clipboard_payload_checked(&payload) {
+                    tracing::warn!(error = %err, "screenshot loupe color copy failed");
+                    self.runtime.push_toast(
+                        crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
+                    );
+                } else {
+                    self.runtime.push_toast(
+                        crate::t!("screenshot.color_copied_toast", color = text).into_owned(),
+                    );
+                }
+            }
+            ScreenshotOutcome::Commit {
+                action,
+                selection,
+                frame,
+            } => match action {
+                ScreenshotAction::Copy => {
+                    execute_copy_action(&self.runtime, frame, selection);
+                }
+                ScreenshotAction::Ocr => {
+                    execute_ocr_action(&self.runtime, frame, selection);
+                }
+                ScreenshotAction::Save => {
+                    execute_save_action(&self.runtime, frame, selection, cx);
+                }
+                ScreenshotAction::Pin => {
+                    execute_pin_action(&self.runtime, frame, selection, self.weak_self.clone(), cx);
+                }
+                ScreenshotAction::Cancel => {}
+            },
+        }
+    }
+
+    /// Pins the most recent clipboard history item as a desktop sticker using the existing
+    /// `open_pin_sticker` pipeline.
+    pub(crate) fn pin_latest_clipboard(&mut self, cx: &mut App) {
+        let snap = self.runtime.render_snapshot();
+        if let Some(latest) = snap.clips.first() {
+            self.open_pin_sticker(latest.id, cx);
+        } else {
+            self.runtime
+                .push_toast(crate::t!("screenshot.pin_latest_empty_toast").into_owned());
+        }
+    }
+
+    /// Toggles OS visibility for all open desktop pin-sticker windows via
+    /// [`cbx_platform::WindowFrameBackend::set_window_visible`].
+    pub(crate) fn toggle_all_stickers_hidden(&mut self, _cx: &mut App) {
+        if self.pin_stickers.is_empty() {
+            return;
+        }
+        self.stickers_hidden = !self.stickers_hidden;
+        let visible = !self.stickers_hidden;
+        for (_, _, native, _) in &self.pin_stickers {
+            if let Some(h) = *native {
+                let _ = self
+                    .runtime
+                    .platform
+                    .window_frame
+                    .set_window_visible(h, visible);
+            }
+        }
+    }
+}

@@ -555,6 +555,9 @@ pub(super) fn effective_ephemeral_worker_warm_standby_secs() -> u64 {
 /// Returns `true` when an ephemeral `--ui-worker` may safely hand standby back to the resident
 /// thin daemon and exit to reclaim 100% of GPU/font/allocator RAM back to the OS kernel.
 pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) -> bool {
+    if !shell.screenshot_overlays.is_empty() || shell.screenshot_opening {
+        return false;
+    }
     let warm_secs = effective_ephemeral_worker_warm_standby_secs();
     let in_quiet_capsule_standby = !shell.main_window_hidden
         && shell
@@ -742,6 +745,9 @@ pub(super) fn handle_worker_ui_events(
             UiEvent::WorkerAdvancePasteQueue => {
                 shell.trigger_advance_paste_queue(cx);
             }
+            UiEvent::WorkerStartScreenshot => shell.start_screenshot_session(cx),
+            UiEvent::WorkerPinLatestClipboard => shell.pin_latest_clipboard(cx),
+            UiEvent::WorkerToggleAllStickersHidden => shell.toggle_all_stickers_hidden(cx),
             UiEvent::WorkerQueueClipCaptured(id) => {
                 let _ = shell.runtime.engine.reload_from_storage_if_changed();
                 if shell.runtime.enqueue_captured_clip_for_queue(id) {

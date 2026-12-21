@@ -6,7 +6,8 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton, QuickPasteHotkeyPrefix,
+    AppConfig, CapabilityState, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton,
+    QuickPasteHotkeyPrefix,
 };
 use cbx_ui_primitives::{
     ThemePalette, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
@@ -76,6 +77,18 @@ impl SettingsView {
                 )
             };
 
+        let unbound_label = crate::t!("settings.hotkeys.unbound_placeholder");
+        let screenshot_combo = if cfg.portable.screenshot_hotkey.trim().is_empty() {
+            unbound_label.as_ref()
+        } else {
+            cfg.portable.screenshot_hotkey.as_str()
+        };
+        let pin_combo = if cfg.portable.pin_clipboard_hotkey.trim().is_empty() {
+            unbound_label.as_ref()
+        } else {
+            cfg.portable.pin_clipboard_hotkey.as_str()
+        };
+
         let cards_grid = div()
             .w_full()
             .flex()
@@ -116,6 +129,26 @@ impl SettingsView {
                     &cfg.portable.pause_hotkey,
                     false,
                     HotkeySlot::Pause,
+                    cx,
+                ),
+                8.0,
+                s,
+            ))
+            .child(two_col_row(
+                slot_card(
+                    "hotkey-row-screenshot",
+                    &crate::t!("settings.hotkeys.screenshot_card"),
+                    screenshot_combo,
+                    false,
+                    HotkeySlot::Screenshot,
+                    cx,
+                ),
+                slot_card(
+                    "hotkey-row-pin-clipboard",
+                    &crate::t!("settings.hotkeys.pin_clipboard_card"),
+                    pin_combo,
+                    false,
+                    HotkeySlot::PinClipboard,
                     cx,
                 ),
                 8.0,
@@ -449,6 +482,91 @@ impl SettingsView {
         }))
         .into_any_element();
 
+        let screen_capture_state = self.cached_capabilities.screen_capture_state();
+        let (sc_sub, sc_control): (String, AnyElement) = match screen_capture_state {
+            CapabilityState::Supported => (
+                crate::t!("settings.hotkeys.screen_capture_granted").into_owned(),
+                div()
+                    .px(px(spx(s, 8.0)))
+                    .py(px(spx(s, 3.0)))
+                    .rounded(px(spx(s, 6.0)))
+                    .bg(palette.accent_green_soft)
+                    .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_green)
+                    .child(crate::t!("settings.hotkeys.screen_capture_status_ok").into_owned())
+                    .into_any_element(),
+            ),
+            CapabilityState::Degraded { reason } => (
+                crate::t!(
+                    "settings.hotkeys.screen_capture_blocked",
+                    reason = crate::i18n::translate(reason.locale_key())
+                )
+                .into_owned(),
+                sec_pill_btn(
+                    "settings-request-screen-capture",
+                    &crate::t!("settings.hotkeys.screen_capture_request_btn"),
+                    palette.accent_amber_soft,
+                    palette.accent_amber_ink,
+                    None,
+                    s,
+                    cx.listener(|this, _, _, cx| {
+                        let _ = this
+                            .runtime
+                            .platform
+                            .display
+                            .request_screen_recording_permission();
+                        this.cached_capabilities = crate::platform_bridge::live_capabilities();
+                        cx.notify();
+                    }),
+                ),
+            ),
+            CapabilityState::Unsupported { reason } => (
+                crate::t!(
+                    "settings.hotkeys.screen_capture_unsupported",
+                    reason = crate::i18n::translate(reason.locale_key())
+                )
+                .into_owned(),
+                div()
+                    .px(px(spx(s, 8.0)))
+                    .py(px(spx(s, 3.0)))
+                    .rounded(px(spx(s, 6.0)))
+                    .bg(palette.bg_subcard)
+                    .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_tertiary)
+                    .child(
+                        crate::t!("settings.hotkeys.screen_capture_status_unavailable")
+                            .into_owned(),
+                    )
+                    .into_any_element(),
+            ),
+        };
+        let screen_capture_section = div()
+            .w_full()
+            .debug_selector(|| "screen-capture-permission-card".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 8.0)))
+            .child(sec_head(
+                &crate::t!("settings.hotkeys.screen_capture_section_title"),
+                None,
+                s,
+                palette,
+            ))
+            .child(bento_horizontal_card(
+                &crate::t!("settings.hotkeys.screen_capture_title"),
+                None,
+                Some(&sc_sub),
+                sc_control,
+                10.5,
+                13.0,
+                12.0,
+                s,
+                palette,
+            ))
+            .into_any_element();
+
         div()
             .w_full()
             .flex()
@@ -461,6 +579,7 @@ impl SettingsView {
                 palette,
             ))
             .child(cards_grid)
+            .child(screen_capture_section)
             .child(quick_paste_section)
             .when_some(self.hotkeys.error.clone(), |el, err| {
                 el.child(status_banner(

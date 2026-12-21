@@ -416,6 +416,8 @@ pub(crate) fn parse_required_hotkey_slot(
         "compact" => Some(cbx_model::HotkeyEventKind::ToggleCompactPressed),
         "pause" => Some(cbx_model::HotkeyEventKind::TogglePausePressed),
         "queue_advance" => Some(cbx_model::HotkeyEventKind::AdvancePasteQueuePressed),
+        "screenshot" => Some(cbx_model::HotkeyEventKind::ScreenshotPressed),
+        "pin_clipboard" => Some(cbx_model::HotkeyEventKind::PinClipboardPressed),
         _ => None,
     }
 }

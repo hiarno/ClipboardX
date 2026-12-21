@@ -5,6 +5,7 @@
 pub mod config_persister;
 pub(crate) mod external_editor;
 pub(crate) mod host_client;
+mod hotkeys;
 mod maintenance_worker;
 mod ocr_download_worker;
 pub(crate) mod paste_executor;
@@ -12,7 +13,7 @@ mod paste_queue_runtime;
 pub(crate) mod services;
 mod sync_worker;
 mod update_worker;
-mod worker_supervisor;
+pub(crate) mod worker_supervisor;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -30,15 +31,14 @@ use cbx_engine::{
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
-    NativeTrayLabels, PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab,
-    SingleInstanceWakeup, TrayAction, UpdateReleaseInfo,
+    NativeTrayLabels, PlatformCapabilities, SettingsTab, SingleInstanceWakeup, TrayAction,
+    UpdateReleaseInfo,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, GlobalHotkeySlots, HotkeyCaptureSubscription,
     HotkeyRegistrationIssueCallback, HotkeySubscription, HotkeyTriggerStateMachine, PlatformBundle,
     SelfWriteSuppressor, TrayController, TriggerOutcome, cleanup_stale_temp_drag_pngs,
-    is_reserved_system_hotkey, parse_hotkey,
 };
 use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
@@ -103,16 +103,21 @@ pub enum UiEvent {
     WorkerPausedChanged(bool),
     WorkerIgnoreNextCopyChanged(bool),
     WorkerVaultLocked,
+    WorkerStartScreenshot,
+    WorkerPinLatestClipboard,
+    WorkerToggleAllStickersHidden,
     WorkerShutdown,
 }
 
-/// Identifies one of the four configurable global shortcut bindings.
+/// Identifies one of the configurable global shortcut bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
     Toggle,
     Compact,
     Pause,
     QueueAdvance,
+    Screenshot,
+    PinClipboard,
 }
 
 /// Runtime state machine for zero-telemetry background and manual software updates.
@@ -228,7 +233,7 @@ pub struct AppRuntime {
     pub(super) sync_credentials: SyncCredentialsStore,
     snapshot: SnapshotReadHandle,
     pub ocr_plugins: OcrPluginManager,
-    pub(super) ocr_registry: Arc<OcrRuntimeRegistry>,
+    pub(crate) ocr_registry: Arc<OcrRuntimeRegistry>,
     pub(super) ocr_worker: LazyOcrWorker,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
@@ -464,6 +469,11 @@ impl AppRuntime {
                         UiEvent::WorkerIgnoreNextCopyChanged(a)
                     }
                     WorkerPushEvent::VaultLocked => UiEvent::WorkerVaultLocked,
+                    WorkerPushEvent::StartScreenshot => UiEvent::WorkerStartScreenshot,
+                    WorkerPushEvent::PinLatestClipboard => UiEvent::WorkerPinLatestClipboard,
+                    WorkerPushEvent::ToggleAllStickersHidden => {
+                        UiEvent::WorkerToggleAllStickersHidden
+                    }
                     WorkerPushEvent::Shutdown | WorkerPushEvent::ParentDisconnected => {
                         UiEvent::WorkerShutdown
                     }
@@ -1314,149 +1324,6 @@ impl AppRuntime {
             .ok()
             .and_then(|guard| guard.as_ref().map(|s| s.is_system_hook_active()))
             .unwrap_or(false)
-    }
-
-    /// Dynamically validates, re-registers, and persists a modified global hotkey binding,
-    /// rolling back to the previous OS registration if the target shortcut is already claimed.
-    pub fn update_hotkey(&self, slot: HotkeySlot, new_spec: String) -> Result<(), String> {
-        parse_hotkey(&new_spec).map_err(|err| err.to_string())?;
-        if is_reserved_system_hotkey(&new_spec) {
-            return Err(format!(
-                "reserved system security shortcut '{new_spec}' cannot be overridden"
-            ));
-        }
-        let prev = self.snapshot_config();
-        let mut next_cfg = (*prev).clone();
-        match slot {
-            HotkeySlot::Toggle => next_cfg.portable.toggle_hotkey = new_spec,
-            HotkeySlot::Compact => next_cfg.portable.compact_hotkey = new_spec,
-            HotkeySlot::Pause => next_cfg.portable.pause_hotkey = new_spec,
-            HotkeySlot::QueueAdvance => next_cfg.portable.queue_paste_hotkey = new_spec,
-        }
-        let next_slots = GlobalHotkeySlots::from_config(&next_cfg);
-        let prev_slots = GlobalHotkeySlots::from_config(&prev);
-
-        let slot_token = match slot {
-            HotkeySlot::Toggle => "toggle",
-            HotkeySlot::Compact => "compact",
-            HotkeySlot::Pause => "pause",
-            HotkeySlot::QueueAdvance => "queue_advance",
-        };
-        if !self.host.is_remote_daemon() {
-            let mut guard = self
-                .hotkey_sub
-                .lock()
-                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
-            let required_event = match slot {
-                HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
-                HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
-                HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
-                HotkeySlot::QueueAdvance => HotkeyEventKind::AdvancePasteQueuePressed,
-            };
-            *guard = None;
-            match self.register_hotkeys_with_slot(&next_slots, Some(required_event)) {
-                Ok(sub) => {
-                    *guard = Some(sub);
-                }
-                Err(err) => {
-                    *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
-                    return Err(err.to_string());
-                }
-            }
-            self.update_config(|c| {
-                c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey;
-                c.portable.compact_hotkey = next_cfg.portable.compact_hotkey;
-                c.portable.pause_hotkey = next_cfg.portable.pause_hotkey;
-                c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey;
-            });
-            return Ok(());
-        }
-
-        let _ = self.mutate_config_locked(|c| {
-            c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey.clone();
-            c.portable.compact_hotkey = next_cfg.portable.compact_hotkey.clone();
-            c.portable.pause_hotkey = next_cfg.portable.pause_hotkey.clone();
-            c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey.clone();
-        });
-        if let Err(err) = self.save_config_and_sync_daemon_checked(None, Some(slot_token)) {
-            let _ = self.mutate_config_locked(|c| {
-                c.portable.toggle_hotkey = prev.portable.toggle_hotkey.clone();
-                c.portable.compact_hotkey = prev.portable.compact_hotkey.clone();
-                c.portable.pause_hotkey = prev.portable.pause_hotkey.clone();
-                c.portable.queue_paste_hotkey = prev.portable.queue_paste_hotkey.clone();
-            });
-            self.notify_ui(UiEvent::ConfigUpdated);
-            return Err(err);
-        }
-        let _ = self.engine.update_config((*self.snapshot_config()).clone());
-        self.notify_ui(UiEvent::ConfigUpdated);
-        Ok(())
-    }
-
-    /// Updates the out-of-panel global quick-paste `1..=9` modifier prefix and re-registers OS
-    /// shortcuts immediately (rolling back if re-registration fails).
-    pub fn update_quick_paste_hotkey_prefix(
-        &self,
-        next_prefix: QuickPasteHotkeyPrefix,
-    ) -> Result<(), String> {
-        let prev = self.snapshot_config();
-        if prev.portable.quick_paste_hotkey_prefix == next_prefix {
-            return Ok(());
-        }
-        let mut next_cfg = (*prev).clone();
-        next_cfg.portable.quick_paste_hotkey_prefix = next_prefix;
-        let next_slots = GlobalHotkeySlots::from_config(&next_cfg);
-        let prev_slots = GlobalHotkeySlots::from_config(&prev);
-
-        if !self.host.is_remote_daemon() {
-            let mut guard = self
-                .hotkey_sub
-                .lock()
-                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
-            *guard = None;
-            match self.register_hotkeys_with_slot(&next_slots, None) {
-                Ok(sub) => *guard = Some(sub),
-                Err(err) => {
-                    *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
-                    return Err(err.to_string());
-                }
-            }
-        }
-
-        self.update_config(|c| {
-            c.portable.quick_paste_hotkey_prefix = next_prefix;
-        });
-        Ok(())
-    }
-
-    /// Resets all global hotkeys back to platform defaults and re-registers them.
-    pub fn reset_default_hotkeys(&self) -> Result<(), String> {
-        let defaults = AppConfig::default_for_capabilities(&self.capabilities());
-        let prev = self.snapshot_config();
-        let default_slots = GlobalHotkeySlots::from_config(&defaults);
-        let prev_slots = GlobalHotkeySlots::from_config(&prev);
-        if !self.host.is_remote_daemon() {
-            let mut guard = self
-                .hotkey_sub
-                .lock()
-                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
-            *guard = None;
-            match self.register_hotkeys_with_slot(&default_slots, None) {
-                Ok(sub) => *guard = Some(sub),
-                Err(err) => {
-                    *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
-                    return Err(err.to_string());
-                }
-            }
-        }
-        self.update_config(|c| {
-            c.portable.toggle_hotkey = defaults.portable.toggle_hotkey;
-            c.portable.compact_hotkey = defaults.portable.compact_hotkey;
-            c.portable.pause_hotkey = defaults.portable.pause_hotkey;
-            c.portable.queue_paste_hotkey = defaults.portable.queue_paste_hotkey;
-            c.portable.quick_paste_hotkey_prefix = defaults.portable.quick_paste_hotkey_prefix;
-        });
-        Ok(())
     }
 }
 

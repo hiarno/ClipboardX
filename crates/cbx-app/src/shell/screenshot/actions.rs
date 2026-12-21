@@ -1,0 +1,608 @@
+//! Off-UI-thread screenshot capture post-processing (BGRA crop, PNG encode, clipboard/history
+//! write, OCR recognition, atomic disk save, and pin-sticker handoff) plus pure overlay geometry
+//! and loupe sampling helpers.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cbx_model::{
+    CapturedClipboardEvent, CapturedDisplayFrame, ClipboardPayload, ResizeHandle, RgbColor,
+    ScreenPixelGrid, ScreenRect, SelectionRect,
+};
+use cbx_platform_shared::screenshot_ops::{crop_bgra_region, encode_bgra_to_png_bytes};
+use gpui_kit::App;
+
+use crate::runtime::worker_supervisor::spawn_tracked_task;
+use crate::runtime::{AppRuntime, UiEvent};
+use crate::shell::ShellController;
+
+/// Encoded PNG output produced from cropping a [`CapturedDisplayFrame`] selection.
+#[derive(Debug, Clone)]
+pub(crate) struct CroppedPngResult {
+    pub(crate) png_bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Crops `selection` (in virtual desktop physical coordinates) from `frame` and encodes PNG bytes.
+pub(crate) fn crop_and_encode_selection(
+    frame: &CapturedDisplayFrame,
+    selection: SelectionRect,
+) -> Result<CroppedPngResult, String> {
+    let local_rect = SelectionRect::new(
+        selection.x.saturating_sub(frame.bounds.0),
+        selection.y.saturating_sub(frame.bounds.1),
+        selection.width,
+        selection.height,
+    );
+    let (width, height, bgra) = crop_bgra_region(frame, local_rect)
+        .ok_or_else(|| "screenshot selection outside display frame".to_owned())?;
+    let png_bytes =
+        encode_bgra_to_png_bytes(width, height, &bgra).map_err(|err| err.to_string())?;
+    Ok(CroppedPngResult {
+        png_bytes,
+        width,
+        height,
+    })
+}
+
+/// Samples a `(2 * radius + 1)` square pixel grid around `(local_x, local_y)` (logical coordinates
+/// inside `frame`) directly from the frozen BGRA buffer.
+pub(crate) fn sample_loupe_grid(
+    frame: &CapturedDisplayFrame,
+    local_x: f32,
+    local_y: f32,
+    radius: u32,
+) -> Option<(ScreenPixelGrid, RgbColor)> {
+    if frame.width_px == 0 || frame.height_px == 0 {
+        return None;
+    }
+    let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
+        frame.scale_factor
+    } else {
+        1.0
+    };
+    let cx = (local_x * scale).round() as i32;
+    let cy = (local_y * scale).round() as i32;
+    let max_x = frame.width_px.saturating_sub(1) as i32;
+    let max_y = frame.height_px.saturating_sub(1) as i32;
+    let r_usize = radius as usize;
+    let side = r_usize.saturating_mul(2).saturating_add(1);
+    let mut pixels = Vec::with_capacity(side.saturating_mul(side));
+    let mut center_color = RgbColor::new(0, 0, 0);
+
+    for dy in -(radius as i32)..=(radius as i32) {
+        let py = cy.saturating_add(dy).clamp(0, max_y) as usize;
+        for dx in -(radius as i32)..=(radius as i32) {
+            let px = cx.saturating_add(dx).clamp(0, max_x) as usize;
+            let idx = py
+                .saturating_mul(frame.width_px as usize)
+                .saturating_add(px)
+                .saturating_mul(4);
+            let color = match frame.bgra_bytes.get(idx..idx.saturating_add(3)) {
+                Some([b, g, r]) => RgbColor::new(*r, *g, *b),
+                _ => RgbColor::new(0, 0, 0),
+            };
+            if dx == 0 && dy == 0 {
+                center_color = color;
+            }
+            pixels.push(color);
+        }
+    }
+
+    let grid = ScreenPixelGrid::new(cx, cy, radius, pixels)?;
+    Some((grid, center_color))
+}
+
+/// Formats `color` as `#RRGGBB` or `rgb(R, G, B)` according to `rgb_mode`.
+pub(crate) fn format_color_copy_text(color: RgbColor, rgb_mode: bool) -> String {
+    if rgb_mode {
+        format!("rgb({}, {}, {})", color.r, color.g, color.b)
+    } else {
+        color.to_hex_uppercase()
+    }
+}
+
+/// Hit-tests the 8 resize handles around `selection` in physical virtual-desktop coordinates.
+pub(crate) fn hit_test_resize_handle(
+    selection: SelectionRect,
+    pos: (i32, i32),
+    hit_radius: i32,
+) -> Option<ResizeHandle> {
+    let left = selection.x;
+    let top = selection.y;
+    let right = selection.right();
+    let bottom = selection.bottom();
+    let mid_x = left.saturating_add(right.saturating_sub(left) / 2);
+    let mid_y = top.saturating_add(bottom.saturating_sub(top) / 2);
+    let candidates = [
+        (ResizeHandle::TopLeft, (left, top)),
+        (ResizeHandle::TopRight, (right, top)),
+        (ResizeHandle::BottomRight, (right, bottom)),
+        (ResizeHandle::BottomLeft, (left, bottom)),
+        (ResizeHandle::Top, (mid_x, top)),
+        (ResizeHandle::Right, (right, mid_y)),
+        (ResizeHandle::Bottom, (mid_x, bottom)),
+        (ResizeHandle::Left, (left, mid_y)),
+    ];
+    let r = hit_radius.max(1);
+    for (handle, (hx, hy)) in candidates {
+        if (pos.0.saturating_sub(hx)).abs() <= r && (pos.1.saturating_sub(hy)).abs() <= r {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// Computes local logical `(x, y)` origin for the floating screenshot action toolbar, placing it
+/// below `selection` by default and flipping above when near the bottom edge of `display_bounds`.
+pub(crate) fn compute_toolbar_position(
+    selection: SelectionRect,
+    display_bounds: ScreenRect,
+    toolbar_w: f32,
+    toolbar_h: f32,
+    scale: f32,
+) -> (f32, f32) {
+    let safe_scale = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let disp_w = (display_bounds.2.saturating_sub(display_bounds.0) as f32 / safe_scale).max(1.0);
+    let disp_h = (display_bounds.3.saturating_sub(display_bounds.1) as f32 / safe_scale).max(1.0);
+    let sel_left = (selection.x.saturating_sub(display_bounds.0)) as f32 / safe_scale;
+    let sel_top = (selection.y.saturating_sub(display_bounds.1)) as f32 / safe_scale;
+    let sel_right = (selection.right().saturating_sub(display_bounds.0)) as f32 / safe_scale;
+    let sel_bottom = (selection.bottom().saturating_sub(display_bounds.1)) as f32 / safe_scale;
+
+    let margin = 8.0;
+    let desired_x = sel_right - toolbar_w;
+    let x = desired_x
+        .max(sel_left)
+        .clamp(margin, (disp_w - toolbar_w - margin).max(margin));
+
+    let below_y = sel_bottom + margin;
+    let above_y = sel_top - toolbar_h - margin;
+    let y = if below_y + toolbar_h + margin <= disp_h {
+        below_y
+    } else if above_y >= margin {
+        above_y
+    } else {
+        (disp_h - toolbar_h - margin).max(margin)
+    };
+    (x, y)
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Crops `selection`, encodes PNG off the UI thread via [`spawn_tracked_task`], writes the image
+/// to the system clipboard, and ingests it into clipboard history.
+pub(crate) fn execute_copy_action(
+    runtime: &Rc<AppRuntime>,
+    frame: Arc<CapturedDisplayFrame>,
+    selection: SelectionRect,
+) {
+    let host = Arc::clone(&runtime.host);
+    let engine = runtime.engine.clone();
+    let sink = runtime.event_sink();
+    let sink_spawn_err = sink.clone();
+
+    let _ = spawn_tracked_task(
+        "cbx-screenshot-copy",
+        move || {
+            let encoded = match crop_and_encode_selection(&frame, selection) {
+                Ok(res) => res,
+                Err(err) => {
+                    tracing::warn!(error = %err, "screenshot crop/encode failed");
+                    sink.push_toast(crate::t!("screenshot.copy_failed", error = err).into_owned());
+                    return;
+                }
+            };
+            let payload = ClipboardPayload::Image {
+                png_bytes: encoded.png_bytes,
+                width: encoded.width,
+                height: encoded.height,
+            };
+            if let Err(err) = host.write_clipboard_payload(&payload) {
+                tracing::warn!(error = %err, "screenshot clipboard write failed");
+                sink.push_toast(
+                    crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
+                );
+                return;
+            }
+            let event = CapturedClipboardEvent {
+                payload,
+                native_formats: Vec::new(),
+                source_app_name: Some("ClipboardX".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: now_epoch_ms(),
+            };
+            if let Err(err) = engine.ingest_event(event) {
+                tracing::warn!(error = %err, "screenshot history ingest failed");
+                sink.push_toast(
+                    crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
+                );
+                return;
+            }
+            sink.notify_ui(UiEvent::HistoryUpdated);
+            sink.push_toast(crate::t!("screenshot.copied_toast").into_owned());
+        },
+        move |err| {
+            tracing::error!(error = %err, "failed to spawn screenshot copy worker");
+            sink_spawn_err.push_toast(
+                crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
+            );
+        },
+    );
+}
+
+/// Crops `selection`, encodes PNG, runs `cbx-ocr` off the UI thread via [`spawn_tracked_task`],
+/// copies recognized text to the clipboard and history, and shows toast feedback.
+pub(crate) fn execute_ocr_action(
+    runtime: &Rc<AppRuntime>,
+    frame: Arc<CapturedDisplayFrame>,
+    selection: SelectionRect,
+) {
+    let host = Arc::clone(&runtime.host);
+    let engine = runtime.engine.clone();
+    let registry = Arc::clone(&runtime.ocr_registry);
+    let cfg = runtime.snapshot_config();
+    let lang_hint = cfg
+        .portable
+        .ocr_language_strategy
+        .ocr_lang_hint()
+        .map(str::to_owned);
+    let preferred_plugin = cfg.local.active_ocr_plugin.clone();
+    let sink = runtime.event_sink();
+    let sink_spawn_err = sink.clone();
+
+    let _ = spawn_tracked_task(
+        "cbx-screenshot-ocr",
+        move || {
+            let encoded = match crop_and_encode_selection(&frame, selection) {
+                Ok(res) => res,
+                Err(err) => {
+                    tracing::warn!(error = %err, "screenshot OCR crop/encode failed");
+                    sink.push_toast(crate::t!("screenshot.ocr_failed", error = err).into_owned());
+                    return;
+                }
+            };
+            let provider = registry.resolve_provider_for_worker(preferred_plugin.as_deref());
+            let output = match provider.recognize_png(&encoded.png_bytes, lang_hint.as_deref()) {
+                Ok(out) => out,
+                Err(err) => {
+                    tracing::warn!(error = %err, "screenshot OCR recognition failed");
+                    sink.push_toast(
+                        crate::t!("screenshot.ocr_failed", error = err.to_string()).into_owned(),
+                    );
+                    return;
+                }
+            };
+            let trimmed = output.full_text.trim().to_owned();
+            if trimmed.is_empty() {
+                sink.push_toast(crate::t!("screenshot.ocr_empty").into_owned());
+                return;
+            }
+            let payload = ClipboardPayload::Text { plain: trimmed };
+            if let Err(err) = host.write_clipboard_payload(&payload) {
+                tracing::warn!(error = %err, "screenshot OCR clipboard write failed");
+                sink.push_toast(
+                    crate::t!("screenshot.ocr_failed", error = err.to_string()).into_owned(),
+                );
+                return;
+            }
+            let event = CapturedClipboardEvent {
+                payload,
+                native_formats: Vec::new(),
+                source_app_name: Some("ClipboardX".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: now_epoch_ms(),
+            };
+            if let Err(err) = engine.ingest_event(event) {
+                tracing::warn!(error = %err, "screenshot OCR history ingest failed");
+            }
+            sink.notify_ui(UiEvent::HistoryUpdated);
+            sink.push_toast(crate::t!("screenshot.ocr_copied_toast").into_owned());
+        },
+        move |err| {
+            tracing::error!(error = %err, "failed to spawn screenshot OCR worker");
+            sink_spawn_err.push_toast(
+                crate::t!("screenshot.ocr_failed", error = err.to_string()).into_owned(),
+            );
+        },
+    );
+}
+
+/// Crops `selection` and saves PNG off the UI thread either directly into the configured
+/// `screenshot_save_dir` or via the native save-file dialog (`cx.prompt_for_new_path`).
+pub(crate) fn execute_save_action(
+    runtime: &Rc<AppRuntime>,
+    frame: Arc<CapturedDisplayFrame>,
+    selection: SelectionRect,
+    cx: &mut App,
+) {
+    let cfg = runtime.snapshot_config();
+    let configured_dir = cfg
+        .portable
+        .screenshot_save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let suggested = format!("clipboardx-screenshot-{}.png", now_epoch_ms());
+    let sink = runtime.event_sink();
+
+    if let Some(dir) = configured_dir {
+        let sink_err = sink.clone();
+        let _ = spawn_tracked_task(
+            "cbx-screenshot-save",
+            move || {
+                let encoded = match crop_and_encode_selection(&frame, selection) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        sink.push_toast(
+                            crate::t!("screenshot.save_failed", error = err).into_owned(),
+                        );
+                        return;
+                    }
+                };
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    sink.push_toast(
+                        crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
+                    );
+                    return;
+                }
+                let target = dir.join(&suggested);
+                match cbx_engine::write_bytes_atomic(&target, &encoded.png_bytes) {
+                    Ok(()) => {
+                        sink.push_toast(
+                            crate::t!("screenshot.saved_toast", name = suggested).into_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "screenshot direct save failed");
+                        sink.push_toast(
+                            crate::t!("screenshot.save_failed", error = err.to_string())
+                                .into_owned(),
+                        );
+                    }
+                }
+            },
+            move |err| {
+                sink_err.push_toast(
+                    crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
+                );
+            },
+        );
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<CroppedPngResult, String>>();
+    let sink_encode_err = sink.clone();
+    let _ = spawn_tracked_task(
+        "cbx-screenshot-save-encode",
+        move || {
+            let _ = tx.send(crop_and_encode_selection(&frame, selection));
+        },
+        move |err| {
+            sink_encode_err.push_toast(
+                crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
+            );
+        },
+    );
+
+    let default_dir = runtime.backup_dir();
+    let modal_guard = runtime.enter_modal_dialog();
+    let path_rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+    cx.spawn(async move |_cx| {
+        let _modal_guard = modal_guard;
+        let Ok(Ok(Some(path))) = path_rx.await else {
+            return;
+        };
+        let encoded = match rx.recv() {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                sink.push_toast(crate::t!("screenshot.save_failed", error = err).into_owned());
+                return;
+            }
+            Err(_) => return,
+        };
+        let sink_write_err = sink.clone();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&suggested)
+            .to_owned();
+        let _ = spawn_tracked_task(
+            "cbx-screenshot-save-write",
+            move || match cbx_engine::write_bytes_atomic(&path, &encoded.png_bytes) {
+                Ok(()) => {
+                    sink.push_toast(
+                        crate::t!("screenshot.saved_toast", name = file_name).into_owned(),
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "screenshot dialog save failed");
+                    sink.push_toast(
+                        crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
+                    );
+                }
+            },
+            move |err| {
+                sink_write_err.push_toast(
+                    crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
+                );
+            },
+        );
+    })
+    .detach();
+}
+
+/// Crops `selection` off the UI thread via [`spawn_tracked_task`], ingests the cropped PNG into
+/// history, and hands the physical [`ScreenRect`], logical size, and PNG bytes to the existing
+/// [`ShellController::open_pin_sticker_from_screenshot`] API.
+pub(crate) fn execute_pin_action(
+    runtime: &Rc<AppRuntime>,
+    frame: Arc<CapturedDisplayFrame>,
+    selection: SelectionRect,
+    weak_shell: Weak<RefCell<ShellController>>,
+    cx: &mut App,
+) {
+    let engine = runtime.engine.clone();
+    let sink = runtime.event_sink();
+    let sink_err = sink.clone();
+    let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
+        frame.scale_factor
+    } else {
+        1.0
+    };
+    let logical_w = (selection.width as f32 / scale).max(1.0);
+    let logical_h = (selection.height as f32 / scale).max(1.0);
+    let phys_rect = selection.to_screen_rect();
+
+    let (tx, rx) = mpsc::channel::<Result<(cbx_model::ClipItemId, Vec<u8>), String>>();
+    let _ = spawn_tracked_task(
+        "cbx-screenshot-pin",
+        move || {
+            let encoded = match crop_and_encode_selection(&frame, selection) {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+            };
+            let png_for_sticker = encoded.png_bytes.clone();
+            let event = CapturedClipboardEvent {
+                payload: ClipboardPayload::Image {
+                    png_bytes: encoded.png_bytes,
+                    width: encoded.width,
+                    height: encoded.height,
+                },
+                native_formats: Vec::new(),
+                source_app_name: Some("ClipboardX".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: now_epoch_ms(),
+            };
+            match engine.ingest_event(event) {
+                Ok(Some(item_id)) => {
+                    sink.notify_ui(UiEvent::HistoryUpdated);
+                    let _ = tx.send(Ok((item_id, png_for_sticker)));
+                }
+                Ok(None) => {
+                    let _ = tx.send(Err("screenshot clip was not persisted".to_owned()));
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err.to_string()));
+                }
+            }
+        },
+        move |err| {
+            sink_err.push_toast(
+                crate::t!("screenshot.pin_failed", error = err.to_string()).into_owned(),
+            );
+        },
+    );
+
+    let sink_ui = runtime.event_sink();
+    cx.spawn(async move |cx| {
+        loop {
+            match rx.try_recv() {
+                Ok(Ok((item_id, png_bytes))) => {
+                    cx.update(|cx| {
+                        if let Some(ctrl) = weak_shell.upgrade() {
+                            ctrl.borrow_mut().open_pin_sticker_from_screenshot(
+                                item_id, phys_rect, logical_w, logical_h, png_bytes, cx,
+                            );
+                        }
+                    });
+                    return;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "screenshot pin failed");
+                    sink_ui
+                        .push_toast(crate::t!("screenshot.pin_failed", error = err).into_owned());
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(8))
+                        .await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_flips_above_selection_when_near_bottom_edge() {
+        let display = (0, 0, 1920, 1080);
+        let near_bottom = SelectionRect::new(400, 900, 500, 160);
+        let (_x, y) = compute_toolbar_position(near_bottom, display, 280.0, 36.0, 1.0);
+        assert!(
+            y < 900.0,
+            "toolbar should flip above selection near bottom edge, got y={y}"
+        );
+
+        let middle = SelectionRect::new(400, 200, 500, 300);
+        let (_x2, y2) = compute_toolbar_position(middle, display, 280.0, 36.0, 1.0);
+        assert!(
+            y2 > 500.0,
+            "toolbar should sit below selection when room exists, got y={y2}"
+        );
+    }
+
+    #[test]
+    fn hit_test_resize_handle_detects_all_eight_handles() {
+        let sel = SelectionRect::new(100, 200, 400, 400);
+        assert_eq!(
+            hit_test_resize_handle(sel, (100, 200), 8),
+            Some(ResizeHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (300, 200), 8),
+            Some(ResizeHandle::Top)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (500, 200), 8),
+            Some(ResizeHandle::TopRight)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (500, 400), 8),
+            Some(ResizeHandle::Right)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (500, 600), 8),
+            Some(ResizeHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (300, 600), 8),
+            Some(ResizeHandle::Bottom)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (100, 600), 8),
+            Some(ResizeHandle::BottomLeft)
+        );
+        assert_eq!(
+            hit_test_resize_handle(sel, (100, 400), 8),
+            Some(ResizeHandle::Left)
+        );
+        assert_eq!(hit_test_resize_handle(sel, (300, 400), 8), None);
+    }
+}

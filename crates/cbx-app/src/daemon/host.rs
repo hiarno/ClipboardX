@@ -187,10 +187,23 @@ fn dispatch_or_spawn_worker(
         msg,
         DaemonToWorkerMsg::ShowPanel | DaemonToWorkerMsg::TogglePanel
     );
+    let pending_on_spawn = matches!(
+        msg,
+        DaemonToWorkerMsg::StartScreenshot
+            | DaemonToWorkerMsg::PinLatestClipboard
+            | DaemonToWorkerMsg::ToggleAllStickersHidden
+    )
+    .then(|| msg.clone());
     match decide_worker_dispatch(slot_state, is_panel_show_or_toggle) {
         WorkerDispatchPlan::SuppressDuplicateWhileStarting => false,
         WorkerDispatchPlan::ForwardToActive => {
             if let Some(worker) = active_worker.as_mut() {
+                if !worker.ready
+                    && let Some(queued) = pending_on_spawn
+                {
+                    worker.pending_initial_msg = Some(queued);
+                    return false;
+                }
                 if worker.send(msg) {
                     return is_panel_show_or_toggle;
                 }
@@ -198,8 +211,12 @@ fn dispatch_or_spawn_worker(
                     retiring_workers.push((failed.child, Instant::now()));
                 }
                 spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
-                *active_worker =
+                let mut spawned =
                     spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+                if let Some(w) = spawned.as_mut() {
+                    w.pending_initial_msg = pending_on_spawn;
+                }
+                *active_worker = spawned;
             }
             false
         }
@@ -212,7 +229,11 @@ fn dispatch_or_spawn_worker(
                 retiring_workers.push((stalled_worker.child, Instant::now()));
             }
             spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
-            *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            let mut spawned = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            if let Some(w) = spawned.as_mut() {
+                w.pending_initial_msg = pending_on_spawn;
+            }
+            *active_worker = spawned;
             false
         }
         WorkerDispatchPlan::RetireExitingAndSpawnNew => {
@@ -220,11 +241,19 @@ fn dispatch_or_spawn_worker(
                 retiring_workers.push((old_worker.child, Instant::now()));
             }
             spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
-            *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            let mut spawned = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            if let Some(w) = spawned.as_mut() {
+                w.pending_initial_msg = pending_on_spawn;
+            }
+            *active_worker = spawned;
             false
         }
         WorkerDispatchPlan::SpawnNew => {
-            *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            let mut spawned = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            if let Some(w) = spawned.as_mut() {
+                w.pending_initial_msg = pending_on_spawn;
+            }
+            *active_worker = spawned;
             false
         }
     }
@@ -997,7 +1026,27 @@ pub fn run_thin_daemon(
                 HotkeyEventKind::ScreenshotPressed
                 | HotkeyEventKind::PinClipboardPressed
                 | HotkeyEventKind::ToggleAllStickersHiddenPressed => {
-                    tracing::debug!(event = ?hk, "screenshot/sticker hotkey received by daemon");
+                    let msg = match hk {
+                        HotkeyEventKind::ScreenshotPressed => DaemonToWorkerMsg::StartScreenshot,
+                        HotkeyEventKind::PinClipboardPressed => {
+                            DaemonToWorkerMsg::PinLatestClipboard
+                        }
+                        _ => DaemonToWorkerMsg::ToggleAllStickersHidden,
+                    };
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
+                    dispatch_or_spawn_worker(
+                        &mut active_worker,
+                        &mut retiring_workers,
+                        &mut next_worker_id,
+                        &spawn_ctx,
+                        &msg,
+                        None,
+                    );
                 }
             }
         }

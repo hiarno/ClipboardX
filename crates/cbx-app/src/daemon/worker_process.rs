@@ -28,6 +28,7 @@ pub(crate) struct ActiveUiWorker {
     pub(crate) exiting: bool,
     pub(crate) used_gpu_affinity_overrides: bool,
     pub(crate) initial_settings_tab: Option<SettingsTab>,
+    pub(crate) pending_initial_msg: Option<DaemonToWorkerMsg>,
 }
 
 impl ActiveUiWorker {
@@ -170,6 +171,7 @@ where
         exiting: false,
         used_gpu_affinity_overrides: !env_overrides.is_empty(),
         initial_settings_tab,
+        pending_initial_msg: None,
     })
 }
 

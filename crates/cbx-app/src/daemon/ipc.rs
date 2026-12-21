@@ -109,12 +109,15 @@ pub enum DaemonToWorkerMsg {
     IgnoreNextCopyChanged {
         armed: bool,
     },
+    StartScreenshot,
+    PinLatestClipboard,
+    ToggleAllStickersHidden,
     Shutdown,
 }
 
 /// Wire protocol version exchanged in [`DaemonNotice::Ready`] so the resident thin daemon
 /// can verify version/protocol parity with the UI worker before reclaiming `.old` update backups.
-pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 2;
+pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 3;
 
 /// Returns whether a worker's `Ready` handshake matches the running daemon's application version
 /// and IPC protocol version. Empty versions (legacy peers) or mismatched binaries return `false`
@@ -632,5 +635,23 @@ mod tests {
             "0.8.23",
             WORKER_IPC_PROTOCOL_VERSION
         ));
+    }
+
+    #[test]
+    fn screenshot_and_sticker_daemon_messages_roundtrip_on_protocol_v3() {
+        assert_eq!(WORKER_IPC_PROTOCOL_VERSION, 3);
+        for msg in [
+            DaemonToWorkerMsg::StartScreenshot,
+            DaemonToWorkerMsg::PinLatestClipboard,
+            DaemonToWorkerMsg::ToggleAllStickersHidden,
+        ] {
+            let encoded = encode_ipc_frame(&msg).unwrap_or_default();
+            let mut cursor = std::io::Cursor::new(encoded.as_bytes().to_vec());
+            let mut scratch = Vec::new();
+            assert_eq!(
+                read_next_ipc_frame::<_, DaemonToWorkerMsg>(&mut cursor, &mut scratch).ok(),
+                Some(IpcFrameRead::Frame(msg))
+            );
+        }
     }
 }
