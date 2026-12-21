@@ -517,6 +517,13 @@ pub struct PortablePreferences {
     #[serde(default = "default_queue_paste_hotkey")]
     pub queue_paste_hotkey: String,
     #[serde(default)]
+    pub screenshot_hotkey: String,
+    #[serde(default)]
+    pub pin_clipboard_hotkey: String,
+    #[serde(default = "default_true")]
+    pub screenshot_auto_pin_frameless: bool,
+    pub screenshot_save_dir: Option<String>,
+    #[serde(default)]
     pub quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix,
     pub hotkey_trigger_mode: HotkeyTriggerMode,
     #[serde(default = "default_hold_threshold_ms")]
@@ -618,6 +625,10 @@ impl PortablePreferences {
             compact_hotkey: default_compact_hotkey(),
             pause_hotkey: default_pause_hotkey(),
             queue_paste_hotkey,
+            screenshot_hotkey: String::new(),
+            pin_clipboard_hotkey: String::new(),
+            screenshot_auto_pin_frameless: true,
+            screenshot_save_dir: None,
             quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix::Disabled,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
             hold_threshold_ms: AppConfig::DEFAULT_HOLD_THRESHOLD_MS,

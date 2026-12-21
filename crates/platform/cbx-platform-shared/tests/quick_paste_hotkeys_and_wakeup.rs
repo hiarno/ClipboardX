@@ -87,6 +87,7 @@ fn counterexample_quick_paste_slot_duplicate_or_os_occupation_never_blocks_prima
         pause: Some("Ctrl+Alt+1".to_owned()),
         queue_paste: Some("Ctrl+Shift+G".to_owned()),
         quick_paste_prefix: QuickPasteHotkeyPrefix::CtrlAlt,
+        ..Default::default()
     };
     let dup_plan = plan_and_register_global_hotkeys(
         &slots,
@@ -118,6 +119,7 @@ fn counterexample_quick_paste_slot_duplicate_or_os_occupation_never_blocks_prima
         pause: Some("Ctrl+Alt+P".to_owned()),
         queue_paste: Some("Ctrl+Shift+G".to_owned()),
         quick_paste_prefix: QuickPasteHotkeyPrefix::CtrlAlt,
+        ..Default::default()
     };
     let occ_plan = plan_and_register_global_hotkeys(
         &occ_slots,

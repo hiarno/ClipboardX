@@ -1257,6 +1257,11 @@ impl ShellController {
                 HotkeyEventKind::QuickPasteSlot(slot) => {
                     self.trigger_quick_paste_slot(slot, cx);
                 }
+                HotkeyEventKind::ScreenshotPressed
+                | HotkeyEventKind::PinClipboardPressed
+                | HotkeyEventKind::ToggleAllStickersHiddenPressed => {
+                    tracing::debug!(event = ?ev, "screenshot/sticker hotkey received by shell");
+                }
             }
         }
 

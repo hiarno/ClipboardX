@@ -531,6 +531,7 @@ mod tests {
                 pause: Some("Cmd+Alt+P".to_owned()),
                 queue_paste: Some("Cmd+Shift+G".to_owned()),
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,

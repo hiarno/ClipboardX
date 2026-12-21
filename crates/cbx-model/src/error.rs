@@ -90,6 +90,9 @@ pub enum PlatformError {
 
     #[error("operation unsupported in current desktop session: {0}")]
     Unsupported(String),
+
+    #[error("screenshot operation failed: {0}")]
+    Screenshot(String),
 }
 
 /// Native or sidecar OCR recognition and plugin installation errors.

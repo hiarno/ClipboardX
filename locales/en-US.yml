@@ -796,6 +796,7 @@ capabilities:
     rdp_or_virtual_session: "Remote desktop or virtual session detected; using compatibility timing for input and clipboard sync"
   block:
     missing_accessibility_permission: "OS Accessibility permission has not been granted (enable in System Settings → Privacy & Security → Accessibility)"
+    missing_screen_recording_permission: "OS Screen Recording permission has not been granted (enable in System Settings → Privacy & Security → Screen & System Audio Recording)"
     clipboard_access_denied: "OS denied programmatic clipboard access; enable in System Settings → Privacy & Security → Paste from Other Apps → Allow"
     compositor_protocol_missing: "Background clipboard monitoring is restricted by this compositor (install the GNOME Wayland Companion Bridge in Settings, or use a compositor supporting data-control)"
     wayland_focus_isolation: "Wayland focus isolation blocks synthetic input injection; safely degraded to copy-only"

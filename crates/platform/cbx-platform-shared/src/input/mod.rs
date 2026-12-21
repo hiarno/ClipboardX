@@ -77,6 +77,9 @@ pub struct GlobalHotkeySlots {
     pub compact: Option<String>,
     pub pause: Option<String>,
     pub queue_paste: Option<String>,
+    pub screenshot: Option<String>,
+    pub pin_clipboard: Option<String>,
+    pub toggle_stickers_hidden: Option<String>,
     pub quick_paste_prefix: QuickPasteHotkeyPrefix,
 }
 
@@ -92,13 +95,16 @@ impl GlobalHotkeySlots {
             compact: opt(&cfg.portable.compact_hotkey),
             pause: opt(&cfg.portable.pause_hotkey),
             queue_paste: opt(&cfg.portable.queue_paste_hotkey),
+            screenshot: opt(&cfg.portable.screenshot_hotkey),
+            pin_clipboard: opt(&cfg.portable.pin_clipboard_hotkey),
+            toggle_stickers_hidden: None,
             quick_paste_prefix: cfg.portable.quick_paste_hotkey_prefix,
         }
     }
 
     /// Returns the non-empty primary `(kind, spec)` entries excluding expanded `1..=9` slots.
     pub fn core_entries(&self) -> Vec<(HotkeyEventKind, &str)> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(7);
         if !self.toggle.trim().is_empty() {
             out.push((HotkeyEventKind::TogglePanelPressed, self.toggle.trim()));
         }
@@ -126,6 +132,30 @@ impl GlobalHotkeySlots {
         {
             out.push((HotkeyEventKind::AdvancePasteQueuePressed, spec));
         }
+        if let Some(spec) = self
+            .screenshot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::ScreenshotPressed, spec));
+        }
+        if let Some(spec) = self
+            .pin_clipboard
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::PinClipboardPressed, spec));
+        }
+        if let Some(spec) = self
+            .toggle_stickers_hidden
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::ToggleAllStickersHiddenPressed, spec));
+        }
         out
     }
 
@@ -133,7 +163,7 @@ impl GlobalHotkeySlots {
     /// expanded `QuickPasteSlot(1..=9)` bindings when [`Self::quick_paste_prefix`] is enabled.
     pub fn configured_entries(&self) -> Vec<(HotkeyEventKind, String)> {
         let quick_slots = self.quick_paste_prefix.expand_slot_specs();
-        let mut out = Vec::with_capacity(4 + quick_slots.len());
+        let mut out = Vec::with_capacity(7 + quick_slots.len());
         for (kind, spec) in self.core_entries() {
             out.push((kind, spec.to_owned()));
         }
@@ -778,6 +808,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: None,
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             true,
@@ -822,6 +853,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("   ".to_owned()),
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -839,6 +871,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("ctrl+alt+p".to_owned()),
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -856,6 +889,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -891,6 +925,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             false,
@@ -919,6 +954,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Win+Shift+G".to_owned()),
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             true,

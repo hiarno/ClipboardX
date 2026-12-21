@@ -17,6 +17,7 @@ struct RoleState {
     color_loupe: usize,
     freeze_curtain: usize,
     pin_stickers: Vec<usize>,
+    screenshot_overlays: Vec<usize>,
 }
 
 impl RoleState {
@@ -29,6 +30,7 @@ impl RoleState {
             color_loupe: 0,
             freeze_curtain: 0,
             pin_stickers: Vec::new(),
+            screenshot_overlays: Vec::new(),
         }
     }
 
@@ -50,6 +52,8 @@ impl RoleState {
             Some(WindowRole::FreezeCurtain)
         } else if self.pin_stickers.contains(&raw) {
             Some(WindowRole::PinSticker)
+        } else if self.screenshot_overlays.contains(&raw) {
+            Some(WindowRole::ScreenshotOverlay)
         } else {
             None
         }
@@ -75,6 +79,7 @@ impl RoleState {
             self.freeze_curtain = 0;
         }
         self.pin_stickers.retain(|&h| h != raw);
+        self.screenshot_overlays.retain(|&h| h != raw);
     }
 
     const fn active_transient_popup(&self) -> usize {
@@ -164,6 +169,9 @@ impl WindowRoleRegistry {
                 WindowRole::PinSticker => {
                     register_pin_sticker_in(&mut state.pin_stickers, raw, is_live);
                 }
+                WindowRole::ScreenshotOverlay => {
+                    register_pin_sticker_in(&mut state.screenshot_overlays, raw, is_live);
+                }
             }
             self.main_atomic.store(state.main, Ordering::Release);
         }
@@ -248,6 +256,18 @@ impl WindowRoleRegistry {
                     had
                 }
             },
+            WindowRole::ScreenshotOverlay => match expected {
+                Some(exp) => {
+                    let before = state.screenshot_overlays.len();
+                    state.screenshot_overlays.retain(|&h| h != exp);
+                    state.screenshot_overlays.len() != before
+                }
+                None => {
+                    let had = !state.screenshot_overlays.is_empty();
+                    state.screenshot_overlays.clear();
+                    had
+                }
+            },
         };
         self.main_atomic.store(state.main, Ordering::Release);
         removed
@@ -277,6 +297,9 @@ impl WindowRoleRegistry {
                 WindowRole::ColorLoupe => state.color_loupe,
                 WindowRole::FreezeCurtain => state.freeze_curtain,
                 WindowRole::PinSticker => state.pin_stickers.last().copied().unwrap_or(0),
+                WindowRole::ScreenshotOverlay => {
+                    state.screenshot_overlays.last().copied().unwrap_or(0)
+                }
             })
             .unwrap_or(0)
     }
@@ -297,14 +320,22 @@ impl WindowRoleRegistry {
             .unwrap_or_default()
     }
 
+    pub fn screenshot_overlays(&self) -> Vec<usize> {
+        self.state
+            .lock()
+            .map(|state| state.screenshot_overlays.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns all currently registered non-zero handles across every role (main panel,
-    /// hover preview, tray/context/loupe popup, freeze curtain, and every pin sticker),
+    /// hover preview, tray/context/loupe popup, freeze curtain, pin stickers, and screenshot overlays),
     /// deduplicated in deterministic role order.
     pub fn all_registered_handles(&self) -> Vec<usize> {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let mut out = Vec::with_capacity(6 + state.pin_stickers.len());
+        let mut out =
+            Vec::with_capacity(6 + state.pin_stickers.len() + state.screenshot_overlays.len());
         for h in [
             state.main,
             state.hover_preview,
@@ -315,6 +346,7 @@ impl WindowRoleRegistry {
         ]
         .into_iter()
         .chain(state.pin_stickers.iter().copied())
+        .chain(state.screenshot_overlays.iter().copied())
         {
             if h != 0 && !out.contains(&h) {
                 out.push(h);

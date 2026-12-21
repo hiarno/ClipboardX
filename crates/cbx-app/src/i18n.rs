@@ -260,6 +260,7 @@ mod tests {
         ];
         let block_reasons = [
             CapabilityBlockReason::MissingAccessibilityPermission,
+            CapabilityBlockReason::MissingScreenRecordingPermission,
             CapabilityBlockReason::ClipboardAccessDenied,
             CapabilityBlockReason::CompositorProtocolMissing,
             CapabilityBlockReason::WaylandFocusIsolation,

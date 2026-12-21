@@ -3,8 +3,8 @@
 //! quad parsing, and Wayland display environment detection.
 
 use cbx_model::{
-    MAX_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenPoint, ScreenRect,
-    WindowResizeEdge,
+    CapturedDisplayFrame, MAX_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenPoint,
+    ScreenRect, ScreenWindowRect, WindowResizeEdge,
 };
 
 /// Multi-monitor HiDPI display work areas, global pointer geometry queries, and native screen
@@ -61,6 +61,26 @@ pub trait DisplayBackend: Send + Sync {
     fn sample_cursor_pixel_grid(&self, radius: u32) -> Option<ScreenPixelGrid> {
         let (cx, cy) = self.cursor_screen_pos()?;
         self.sample_screen_pixel_grid(cx, cy, radius)
+    }
+
+    /// Returns `true` when the OS has granted screen-recording / display-capture permission.
+    fn screen_recording_permission_granted(&self) -> bool {
+        true
+    }
+
+    /// Requests OS screen-recording permission when supported, returning `true` if already granted.
+    fn request_screen_recording_permission(&self) -> bool {
+        false
+    }
+
+    /// Captures tightly packed BGRA framebuffers for all active physical displays.
+    fn capture_all_displays(&self, _exclude_own_windows: bool) -> Vec<CapturedDisplayFrame> {
+        Vec::new()
+    }
+
+    /// Enumerates visible external window rectangles in front-to-back Z-order for hover snapping.
+    fn visible_window_rects(&self, _exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        Vec::new()
     }
 }
 

@@ -994,6 +994,11 @@ pub fn run_thin_daemon(
                         );
                     }
                 }
+                HotkeyEventKind::ScreenshotPressed
+                | HotkeyEventKind::PinClipboardPressed
+                | HotkeyEventKind::ToggleAllStickersHiddenPressed => {
+                    tracing::debug!(event = ?hk, "screenshot/sticker hotkey received by daemon");
+                }
             }
         }
 

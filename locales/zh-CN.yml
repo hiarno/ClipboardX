@@ -796,6 +796,7 @@ capabilities:
     rdp_or_virtual_session: "检测到远程桌面或虚拟会话环境，按键时序与剪贴板同步已启用兼容模式"
   block:
     missing_accessibility_permission: "尚未授予系统辅助功能权限（请前往系统设置 → 隐私与安全性 → 辅助功能开启授权）"
+    missing_screen_recording_permission: "尚未授予屏幕录制权限（请前往系统设置 → 隐私与安全性 → 录屏与系统录音开启授权）"
     clipboard_access_denied: "系统已拒绝后台读取剪贴板；请前往「系统设置 → 隐私与安全性 → 从其他 App 粘贴 → 允许」开启授权"
     compositor_protocol_missing: "当前桌面合成器限制后台剪贴板监听（GNOME Wayland 请在设置中一键安装伴生桥接扩展；其他合成器需支持 data-control 协议）"
     wayland_focus_isolation: "当前 Wayland 合成器禁止跨窗口焦点控制与按键注入，已安全降级为仅写入剪贴板"

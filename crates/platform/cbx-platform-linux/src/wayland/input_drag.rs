@@ -111,6 +111,27 @@ fn shortcut_for_requested_slot(
             .filter(|s| !s.is_empty())
             .unwrap_or(&slots.toggle)
             .to_owned(),
+        Some(HotkeyEventKind::ScreenshotPressed) => slots
+            .screenshot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
+        Some(HotkeyEventKind::PinClipboardPressed) => slots
+            .pin_clipboard
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
+        Some(HotkeyEventKind::ToggleAllStickersHiddenPressed) => slots
+            .toggle_stickers_hidden
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
         Some(HotkeyEventKind::QuickPasteSlot(slot)) => slots
             .quick_paste_prefix
             .slot_hotkey_spec(slot)
@@ -358,6 +379,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: None,
                 quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::ToggleCompactPressed),
             cb,
@@ -378,6 +400,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("alt+v".to_owned()),
                 quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             Arc::new(|_| {}),
@@ -393,6 +416,7 @@ mod tests {
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
                 quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             Arc::new(move |issue| {
@@ -680,6 +704,7 @@ mod tests {
                     pause: Some(pause.to_owned()),
                     queue_paste: queue.map(str::to_owned),
                     quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                    ..Default::default()
                 },
                 Some(HotkeyEventKind::TogglePanelPressed),
                 make_cb(),
@@ -704,6 +729,7 @@ mod tests {
                 pause: Some("Ctrl+Shift+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+Q".to_owned()),
                 quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             make_cb(),
@@ -744,6 +770,7 @@ mod tests {
                 pause: Some(p.to_owned()),
                 queue_paste: q.map(str::to_owned),
                 quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
             };
             let shared_ok = validate_global_hotkey_slots(&slots).is_ok();
             let wayland_res = backend.register_global_hotkeys(

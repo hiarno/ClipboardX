@@ -268,6 +268,7 @@ impl CapabilityDegradeReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CapabilityBlockReason {
     MissingAccessibilityPermission,
+    MissingScreenRecordingPermission,
     ClipboardAccessDenied,
     CompositorProtocolMissing,
     WaylandFocusIsolation,
@@ -284,6 +285,9 @@ impl CapabilityBlockReason {
         match self {
             Self::MissingAccessibilityPermission => {
                 "capabilities.block.missing_accessibility_permission"
+            }
+            Self::MissingScreenRecordingPermission => {
+                "capabilities.block.missing_screen_recording_permission"
             }
             Self::ClipboardAccessDenied => "capabilities.block.clipboard_access_denied",
             Self::CompositorProtocolMissing => "capabilities.block.compositor_protocol_missing",
@@ -405,6 +409,8 @@ pub struct PlatformCapabilities {
     pub companion_bridge_status: DesktopCompanionBridgeStatus,
     pub portal_clipboard: bool,
     pub accessibility_granted: bool,
+    pub screen_recording_granted: bool,
+    pub screen_capture_supported: bool,
     pub auto_paste: bool,
     pub auto_paste_requires_portal: bool,
     pub foreground_window_capture: bool,
@@ -446,6 +452,8 @@ impl PlatformCapabilities {
             companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
             portal_clipboard: false,
             accessibility_granted: true,
+            screen_recording_granted: true,
+            screen_capture_supported: true,
             auto_paste: true,
             auto_paste_requires_portal: false,
             foreground_window_capture: true,
@@ -487,6 +495,8 @@ impl PlatformCapabilities {
             companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
             portal_clipboard: false,
             accessibility_granted,
+            screen_recording_granted: true,
+            screen_capture_supported: true,
             auto_paste: accessibility_granted,
             auto_paste_requires_portal: false,
             foreground_window_capture: true,
@@ -528,6 +538,8 @@ impl PlatformCapabilities {
             companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
             portal_clipboard: false,
             accessibility_granted: true,
+            screen_recording_granted: true,
+            screen_capture_supported: true,
             auto_paste: true,
             auto_paste_requires_portal: false,
             foreground_window_capture: true,
@@ -576,6 +588,8 @@ impl PlatformCapabilities {
             companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
             portal_clipboard: false,
             accessibility_granted: true,
+            screen_recording_granted: true,
+            screen_capture_supported: false,
             auto_paste: false,
             auto_paste_requires_portal: false,
             foreground_window_capture: matches!(
@@ -643,6 +657,16 @@ impl PlatformCapabilities {
 
     pub const fn with_portal_clipboard(mut self, supported: bool) -> Self {
         self.portal_clipboard = supported;
+        self
+    }
+
+    pub const fn with_screen_recording_granted(mut self, granted: bool) -> Self {
+        self.screen_recording_granted = granted;
+        self
+    }
+
+    pub const fn with_screen_capture_supported(mut self, supported: bool) -> Self {
+        self.screen_capture_supported = supported;
         self
     }
 
@@ -889,6 +913,30 @@ impl PlatformCapabilities {
         } else if self.session.is_x11() {
             CapabilityState::Degraded {
                 reason: CapabilityDegradeReason::RequiresCompositorSupport,
+            }
+        } else {
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::UnsupportedByDisplayServer,
+            }
+        }
+    }
+
+    pub const fn screen_capture_state(&self) -> CapabilityState {
+        if !self.screen_recording_granted {
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::MissingScreenRecordingPermission,
+            }
+        } else if self.screen_capture_supported {
+            if self.session.is_wayland() {
+                CapabilityState::Degraded {
+                    reason: CapabilityDegradeReason::RequiresPortalPermission,
+                }
+            } else {
+                CapabilityState::Supported
+            }
+        } else if self.session.is_wayland() {
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::CompositorProtocolMissing,
             }
         } else {
             CapabilityState::Unsupported {
@@ -1323,5 +1371,51 @@ mod tests {
         assert!(!PlatformCapabilities::windows_desktop().shows_companion_bridge_card());
         assert!(!PlatformCapabilities::macos_cocoa(true).shows_companion_bridge_card());
         assert!(!PlatformCapabilities::linux_x11().shows_companion_bridge_card());
+    }
+
+    #[test]
+    fn screen_capture_state_reflects_permission_and_display_session() {
+        assert_eq!(
+            PlatformCapabilities::windows_desktop().screen_capture_state(),
+            CapabilityState::Supported
+        );
+        assert_eq!(
+            PlatformCapabilities::linux_x11().screen_capture_state(),
+            CapabilityState::Supported
+        );
+        assert_eq!(
+            PlatformCapabilities::macos_cocoa(true).screen_capture_state(),
+            CapabilityState::Supported
+        );
+        let mac_denied =
+            PlatformCapabilities::macos_cocoa(true).with_screen_recording_granted(false);
+        assert_eq!(
+            mac_denied.screen_capture_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::MissingScreenRecordingPermission
+            }
+        );
+        assert_eq!(
+            mac_denied.screen_capture_state().reason_locale_key(),
+            Some("capabilities.block.missing_screen_recording_permission")
+        );
+
+        let wayland_unsupported = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandCompositorRestricted,
+        );
+        assert_eq!(
+            wayland_unsupported.screen_capture_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::CompositorProtocolMissing
+            }
+        );
+        let wayland_portal = wayland_unsupported.with_screen_capture_supported(true);
+        assert_eq!(
+            wayland_portal.screen_capture_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission
+            }
+        );
     }
 }

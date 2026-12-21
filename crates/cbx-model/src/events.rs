@@ -17,6 +17,9 @@ pub enum HotkeyEventKind {
     ToggleCompactPressed,
     TogglePausePressed,
     AdvancePasteQueuePressed,
+    ScreenshotPressed,
+    PinClipboardPressed,
+    ToggleAllStickersHiddenPressed,
     /// Out-of-panel global quick-paste shortcut targeting 1-based history slot `1..=9`.
     QuickPasteSlot(u8),
 }

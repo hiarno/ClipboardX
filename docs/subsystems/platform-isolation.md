@@ -9,15 +9,15 @@
 
 1. **领域模型层（`crates/cbx-model`）**
    - `#![forbid(unsafe_code)]`，零内部依赖。
-   - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`ClipboardSensitivity` / `ClipboardWriteBatch`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`SoundCue`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`CapabilityState`、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`CocoaMultiDisplaySpace`、进程级 `global_window_roles()`、`wayland_window_app_id()`、`TrayMenuAction` 与领域错误。
+   - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`ClipboardSensitivity` / `ClipboardWriteBatch`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`SoundCue`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`（含录屏权限与 `screen_capture_state()`）、`CapabilityState`、`CapabilityBlockReason`（含 `MissingScreenRecordingPermission`）、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`CocoaMultiDisplaySpace`、`WindowRole`（含 `ScreenshotOverlay`）、`CapturedDisplayFrame` / `ScreenWindowRect` / `ScreenshotAction` / `SelectionRect` / `ResizeHandle`、进程级 `global_window_roles()`、`wayland_window_app_id()`、`TrayMenuAction` 与领域错误。
    - `tests/architecture_axioms.rs` 作为全仓编译与测试期架构护栏。
 2. **跨端共性契约与共享算法层（`crates/platform/cbx-platform-shared`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `cbx-model`，统一承载 8 大正交能力契约与 100% 跨端无 OS API 共享算法：
-     - `window_frame`（无边框、圆角、跨端 `14pt` 透明自绘阴影 `CUSTOM_SHADOW_MARGIN_LOGICAL`、录屏保护、常驻显隐 `set_main_window_visible`、被动键焦点展示 `show_main_window_passive_key`、阶段感知动态最小追踪尺寸 `set_main_window_min_visual_size`、原子窗口过渡）
+     - `window_frame`（无边框、圆角、跨端 `14pt` 透明自绘阴影 `CUSTOM_SHADOW_MARGIN_LOGICAL`、录屏保护、常驻显隐 `set_main_window_visible`、被动键焦点展示 `show_main_window_passive_key`、阶段感知动态最小追踪尺寸 `set_main_window_min_visual_size`、原子窗口过渡、以及截图浮窗/贴图通用窗口控制 `configure_screenshot_overlay_window` / `set_window_click_through` / `move_window_visual_to` / `set_window_visible`）
      - `window_focus`（前景应用记录/还原、本进程焦点排空 `relinquish_own_window_focus`、辅助弹窗协调、失焦探测与光标悬停检测）
-     - `display`（多屏工作区、光标屏定位、目标屏硬件级 DPI 缩放 `monitor_scale_factor_at`、X11 工作区与 `WM_CLASS` 字节解析）
+     - `display` & `screenshot_ops`（多屏工作区、光标屏定位、目标屏硬件级 DPI 缩放 `monitor_scale_factor_at`、X11 工作区与 `WM_CLASS` 字节解析、录屏权限探针与全屏抓帧/窗口矩形枚举契约 `screen_recording_permission_granted` / `request_screen_recording_permission` / `capture_all_displays` / `visible_window_rects`，以及纯 Rust 截图裁剪 `crop_bgra_region`、Z-order 窗口吸附 `hit_test_snap_window` 与 `encode_bgra_to_png_bytes`）
      - `clipboard`（零黑盒原生剪贴板事件处理器 `NativeChangeProcessor`、多格式编解码、可配置有界文件管理器复制入库、纯 HTML 可见文本回填、UNC 网络路径零阻塞防护、读写同源三端隐私标记契约与 `ClipboardSensitivity::Confidential` 原子发射表、序列号防自回环与 RAII 还原守卫、`AutofillTargetDriver::write_confidential_text`）
-     - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、钩子流逻辑修饰键追踪 `HookStreamModifierTracker` + 显式绑定主窗口的被动覆盖层会话 `PassiveOverlaySession`、全局热键槽位规划与交互感知触发状态机）
+     - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、钩子流逻辑修饰键追踪 `HookStreamModifierTracker` + 显式绑定主窗口的被动覆盖层会话 `PassiveOverlaySession`、全局热键槽位规划 `GlobalHotkeySlots`（含截图 / 贴图 / 隐藏贴图槽位）与交互感知触发状态机）
      - `drag`（跨应用原生拖出编解码、临时文件托管与 RAII 拖拽状态守卫）
      - `desktop`（系统托盘契约、开机自启路径转义与防 AppTranslocation/AppImage 陷阱、单实例锁与唤醒 IPC）。托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（透明度蒙版）统一提供。macOS 菜单栏使用系统着色的模板，Windows、Linux 托盘和 macOS 小胶囊沿用彩色图标。
      - `system` & `audio_cue`（能力探测契约、工作集修剪、系统原生 OCR 契约、默认外置文本编辑器契约 `default_text_editor_command`、回滚安全原子目录交换、外部 URL 与文件定位安全校验、零依赖内存 RIFF/WAVE 微音效合成与 75ms 突发节流 `play_sound_cue`）
@@ -34,7 +34,7 @@
    - `#![forbid(unsafe_code)]`，全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接并装配当前宿主机后端实现、编排跨能力粘贴/自动填充流程并输出 `PlatformBundle` 的模块。
 5. **纯安全持久化、业务与桌面端层**
    - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化、统一 `PRAGMA journal_size_limit = 16 MiB` WAL 封顶、密码保险箱私有单点门禁 `VaultSessionGate`（严分主动操作续期与被动刷新不续期 + 后台定时主动擦除过期 DEK）与 Ditto 流式迁移）、`cbx-ocr`（含 `crates/cbx-ocr/src/archive_gate.rs` 解压前置 `7z l -slt` / `tar -tvf` 清单安全闸门拦截符号链接与炸弹）、`cbx-updater`（含 `ditto` 前置 ZIP 中央目录防穿越闸门、`0o0777` 去特权位掩码、`prune_stale_updates_dir` 暂存自清理及 `UpdateApplyOutcome::SwappedPendingExitRelaunch` 延后锁释放重启契约）、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
-   - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>` + `ConfigStore::load_existing_readonly_for_os` 零副作用只读配置门禁 + `storage_migration` 含 `.sync_credentials.enc` 数据集识别并自动清扫 `logs`/`updates` 等瞬态目录残留）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack` + 三态焦点模式 `PanelFocusMode`（`PassiveOverlay` / `ActiveInput` / `PinnedBystander`）+ 目标屏优先混合 DPI 物理几何求解器）；
+   - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>` + `ConfigStore::load_existing_readonly_for_os` 零副作用只读配置门禁 + `storage_migration` 含 `.sync_credentials.enc` 数据集识别并自动清扫 `logs`/`updates` 等瞬态目录残留）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `ScreenshotFsm` + `FocusStack` + 三态焦点模式 `PanelFocusMode`（`PassiveOverlay` / `ActiveInput` / `PinnedBystander`）+ 目标屏优先混合 DPI 物理几何求解器）；
    - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、32 MiB 有界抗非 UTF-8 驱动噪声双进程字节流 IPC `read_next_ipc_frame`、锁释放后统一 Clean-Room 重启出口、`--check-update-once` 零遥测 Fail-Closed、`DiskBoundedRollingLog` 全目录硬字节日志预算引擎、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控与完整磁盘回收闭环、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
 
 ---

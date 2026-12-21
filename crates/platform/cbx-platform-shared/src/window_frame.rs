@@ -173,6 +173,34 @@ pub trait WindowFrameBackend: Send + Sync {
             ops.finish_transition(wait_vsync);
         }
     }
+
+    /// Configures a native window as a borderless full-display screenshot overlay covering `phys_bounds`.
+    fn configure_screenshot_overlay_window(
+        &self,
+        _handle: NativeWindowHandle,
+        _phys_bounds: ScreenRect,
+    ) {
+    }
+
+    /// Toggles OS pointer click-through on an arbitrary native window handle (e.g. pinned stickers).
+    fn set_window_click_through(&self, _handle: NativeWindowHandle, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Moves an arbitrary native window handle's visual top-left corner to `(phys_x, phys_y)`.
+    fn move_window_visual_to(
+        &self,
+        _handle: NativeWindowHandle,
+        _phys_x: i32,
+        _phys_y: i32,
+    ) -> bool {
+        false
+    }
+
+    /// Shows or hides an arbitrary native window handle without destroying its surface.
+    fn set_window_visible(&self, _handle: NativeWindowHandle, _visible: bool) -> bool {
+        false
+    }
 }
 
 /// RAII guard guaranteeing that an active atomic window transition always uncloaks on drop.

@@ -13,6 +13,7 @@ pub mod paste_queue;
 pub mod policy;
 mod popup_geometry;
 pub mod reclaim;
+pub mod screenshot_fsm;
 
 pub use dock_geometry::*;
 pub use focus_stack::*;
@@ -23,3 +24,4 @@ pub use mouse_hold::*;
 pub use paste_queue::*;
 pub use policy::*;
 pub use reclaim::*;
+pub use screenshot_fsm::*;

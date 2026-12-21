@@ -17,6 +17,7 @@ pub enum WindowRole {
     ColorLoupe,
     PinSticker,
     FreezeCurtain,
+    ScreenshotOverlay,
 }
 
 impl WindowRole {
@@ -130,6 +131,7 @@ mod tests {
             WindowRole::ColorLoupe,
             WindowRole::PinSticker,
             WindowRole::FreezeCurtain,
+            WindowRole::ScreenshotOverlay,
         ] {
             assert_eq!(
                 wayland_window_app_id("Wayland", role),
@@ -143,6 +145,7 @@ mod tests {
         assert!(WindowRole::ColorLoupe.is_transient_popup());
         assert!(!WindowRole::Main.is_transient_popup());
         assert!(!WindowRole::HoverPreview.is_transient_popup());
+        assert!(!WindowRole::ScreenshotOverlay.is_transient_popup());
     }
 
     #[test]
