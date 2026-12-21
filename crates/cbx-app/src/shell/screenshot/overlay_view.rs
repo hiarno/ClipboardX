@@ -36,7 +36,7 @@ use crate::t;
 
 const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
-const TOOLBAR_ESTIMATED_W: f32 = 580.0;
+const TOOLBAR_ESTIMATED_W: f32 = 612.0;
 const TOOLBAR_ESTIMATED_H: f32 = 66.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
 const LOUPE_CARD_W: f32 = 152.0;
@@ -872,6 +872,12 @@ impl ScreenshotOverlayView {
                 cx,
             ))
             .child(tool_btn("ss-tool-arrow", "↗", AnnotationTool::Arrow, cx))
+            .child(tool_btn(
+                "ss-tool-num-arrow",
+                "①↗",
+                AnnotationTool::NumberedArrow,
+                cx,
+            ))
             .child(tool_btn("ss-tool-pen", "✎", AnnotationTool::Pen, cx))
             .child(tool_btn(
                 "ss-tool-hi",

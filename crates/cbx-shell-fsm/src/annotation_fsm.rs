@@ -37,7 +37,6 @@ pub struct AnnotationFsm {
     undo_stack: Vec<Vec<AnnotationItem>>,
     redo_stack: Vec<Vec<AnnotationItem>>,
     next_id: u64,
-    next_counter: u32,
     gesture: Option<ActiveGesture>,
 }
 
@@ -60,7 +59,6 @@ impl AnnotationFsm {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             next_id: 1,
-            next_counter: 1,
             gesture: None,
         }
     }
@@ -162,8 +160,7 @@ impl AnnotationFsm {
         match self.tool {
             AnnotationTool::CounterBubble => {
                 self.push_undo_snapshot();
-                let number = self.next_counter;
-                self.next_counter = self.next_counter.saturating_add(1);
+                let number = self.next_step_number();
                 let radius = (10.0 + self.stroke_width * 1.2).clamp(12.0, 28.0);
                 self.items.push(AnnotationItem {
                     id,
@@ -219,6 +216,22 @@ impl AnnotationFsm {
                         end: pos,
                         color: self.color,
                         stroke_width: self.stroke_width,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::NumberedArrow => {
+                let number = self.next_step_number();
+                let badge_radius = (11.0 + self.stroke_width * 1.4).clamp(13.0, 30.0);
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::NumberedArrow {
+                        start: pos,
+                        end: pos,
+                        number,
+                        color: self.color,
+                        stroke_width: self.stroke_width,
+                        badge_radius,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
@@ -289,7 +302,8 @@ impl AnnotationFsm {
                         | AnnotationKind::Spotlight { rect, .. } => {
                             *rect = AnnotationRect::from_points(anchor, pos);
                         }
-                        AnnotationKind::Arrow { end, .. } => {
+                        AnnotationKind::Arrow { end, .. }
+                        | AnnotationKind::NumberedArrow { end, .. } => {
                             *end = pos;
                         }
                         AnnotationKind::Freehand { points, .. } => {
@@ -431,6 +445,19 @@ impl AnnotationFsm {
         id
     }
 
+    fn next_step_number(&self) -> u32 {
+        self.items
+            .iter()
+            .filter_map(|it| match it.kind {
+                AnnotationKind::CounterBubble { number, .. }
+                | AnnotationKind::NumberedArrow { number, .. } => Some(number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
     fn push_undo_snapshot(&mut self) {
         self.undo_stack.push(self.items.clone());
         self.redo_stack.clear();
@@ -444,7 +471,8 @@ fn is_meaningful_draft(item: &AnnotationItem) -> bool {
         | AnnotationKind::Mosaic { rect, .. }
         | AnnotationKind::Blur { rect, .. }
         | AnnotationKind::Spotlight { rect, .. } => rect.width >= 2.0 || rect.height >= 2.0,
-        AnnotationKind::Arrow { start, end, .. } => {
+        AnnotationKind::Arrow { start, end, .. }
+        | AnnotationKind::NumberedArrow { start, end, .. } => {
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             dx * dx + dy * dy >= 9.0
@@ -540,5 +568,65 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(text, "Hi");
+    }
+
+    #[test]
+    fn numbered_arrow_increments_cancels_tiny_drag_and_restores_on_undo() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::NumberedArrow);
+
+        // Tiny accidental drag must not commit or consume step number 1.
+        fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+        fsm.pointer_move(AnnotationPoint::new(11.0, 11.0));
+        fsm.pointer_up();
+        assert!(fsm.items.is_empty());
+
+        // First real arrow gets ①, second gets ②.
+        fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+        fsm.pointer_move(AnnotationPoint::new(120.0, 60.0));
+        fsm.pointer_up();
+        fsm.pointer_down(AnnotationPoint::new(40.0, 100.0));
+        fsm.pointer_move(AnnotationPoint::new(160.0, 120.0));
+        fsm.pointer_up();
+        let nums: Vec<u32> = fsm
+            .items
+            .iter()
+            .filter_map(|it| match it.kind {
+                AnnotationKind::NumberedArrow { number, .. } => Some(number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nums, vec![1, 2]);
+
+        // Hit-test badge and shaft, then drag translates both endpoints.
+        assert!(
+            fsm.hit_test_item(AnnotationPoint::new(20.0, 20.0))
+                .is_some()
+        );
+        assert!(
+            fsm.hit_test_item(AnnotationPoint::new(70.0, 40.0))
+                .is_some()
+        );
+        fsm.set_tool(AnnotationTool::Select);
+        fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+        fsm.pointer_move(AnnotationPoint::new(30.0, 35.0));
+        fsm.pointer_up();
+        let (s, e) = match fsm.items[0].kind {
+            AnnotationKind::NumberedArrow { start, end, .. } => (start, end),
+            _ => unreachable!(),
+        };
+        assert!((s.x - 30.0).abs() < 0.01 && (s.y - 35.0).abs() < 0.01);
+        assert!((e.x - 130.0).abs() < 0.01 && (e.y - 75.0).abs() < 0.01);
+
+        // Undo removes drag, next undo removes ②, so next CounterBubble reuses ②.
+        assert!(fsm.undo());
+        assert!(fsm.undo());
+        fsm.set_tool(AnnotationTool::CounterBubble);
+        fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+        let last_num = match fsm.items.last().map(|it| &it.kind) {
+            Some(AnnotationKind::CounterBubble { number, .. }) => *number,
+            _ => unreachable!(),
+        };
+        assert_eq!(last_num, 2);
     }
 }

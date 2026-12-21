@@ -1049,6 +1049,7 @@ impl PinStickerView {
             ("pin-ann-rect", "□", AnnotationTool::Rect),
             ("pin-ann-oval", "○", AnnotationTool::Ellipse),
             ("pin-ann-arrow", "↗", AnnotationTool::Arrow),
+            ("pin-ann-num-arrow", "①↗", AnnotationTool::NumberedArrow),
             ("pin-ann-pen", "✎", AnnotationTool::Pen),
             ("pin-ann-hi", "HL", AnnotationTool::Highlighter),
             ("pin-ann-mosaic", "▦", AnnotationTool::Mosaic),

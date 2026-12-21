@@ -52,6 +52,7 @@ pub enum AnnotationTool {
     Rect,
     Ellipse,
     Arrow,
+    NumberedArrow,
     Pen,
     Highlighter,
     Mosaic,
@@ -160,6 +161,14 @@ pub enum AnnotationKind {
         color: AnnotationColor,
         stroke_width: f32,
     },
+    NumberedArrow {
+        start: AnnotationPoint,
+        end: AnnotationPoint,
+        number: u32,
+        color: AnnotationColor,
+        stroke_width: f32,
+        badge_radius: f32,
+    },
     Freehand {
         points: Vec<AnnotationPoint>,
         color: AnnotationColor,
@@ -209,7 +218,8 @@ impl AnnotationItem {
             | AnnotationKind::Spotlight { rect, .. } => {
                 *rect = rect.translated(dx, dy);
             }
-            AnnotationKind::Arrow { start, end, .. } => {
+            AnnotationKind::Arrow { start, end, .. }
+            | AnnotationKind::NumberedArrow { start, end, .. } => {
                 *start = start.translated(dx, dy);
                 *end = end.translated(dx, dy);
             }
@@ -234,6 +244,18 @@ impl AnnotationItem {
             | AnnotationKind::Spotlight { rect, .. } => rect.contains_with_padding(p, PAD),
             AnnotationKind::Arrow { start, end, .. } => {
                 point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2)
+            }
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                badge_radius,
+                ..
+            } => {
+                let on_shaft = point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2);
+                let dx = p.x - start.x;
+                let dy = p.y - start.y;
+                let on_badge = dx * dx + dy * dy <= (*badge_radius + PAD).powi(2);
+                on_shaft || on_badge
             }
             AnnotationKind::Freehand {
                 points,

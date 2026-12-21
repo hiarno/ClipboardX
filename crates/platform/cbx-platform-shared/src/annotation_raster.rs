@@ -3,8 +3,8 @@
 //! Composition order:
 //! 1. Spotlight dims all pixels outside the spotlight rect(s).
 //! 2. Mosaic and Blur irreversibly destroy underlying source pixels.
-//! 3. `tiny-skia` renders vector shapes (`Rect`, `Ellipse`, `Arrow`, `Freehand`, `CounterBubble`)
-//!    and `ab_glyph` rasterizes `Text` and counter bubble numerals.
+//! 3. `tiny-skia` renders vector shapes (`Rect`, `Ellipse`, `Arrow`, `NumberedArrow`, `Freehand`,
+//!    `CounterBubble`) and `ab_glyph` rasterizes `Text` and step badge numerals.
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use cbx_model::{AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect};
@@ -326,6 +326,27 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
         } => {
             draw_arrow(pixmap, *start, *end, *color, *stroke_width);
         }
+        AnnotationKind::NumberedArrow {
+            start,
+            end,
+            number,
+            color,
+            stroke_width,
+            badge_radius,
+        } => {
+            let rad = badge_radius.max(10.0);
+            let dx = end.x - start.x;
+            let dy = end.y - start.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > rad + 2.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let shaft_start =
+                    AnnotationPoint::new(start.x + ux * (rad - 1.0), start.y + uy * (rad - 1.0));
+                draw_arrow(pixmap, shaft_start, *end, *color, *stroke_width);
+            }
+            draw_step_badge(pixmap, font, *start, *number, *color, rad);
+        }
         AnnotationKind::Freehand {
             points,
             color,
@@ -362,24 +383,7 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             color,
             radius,
         } => {
-            let rad = radius.max(8.0);
-            if let Some(path) = PathBuilder::from_circle(pos.x, pos.y, rad) {
-                let fill = make_paint(*color, None);
-                pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
-                let border = make_paint(AnnotationColor::WHITE, None);
-                let stroke = Stroke {
-                    width: 2.0,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
-            }
-            if let Some(f) = font {
-                let label = number.to_string();
-                let font_px = rad * 1.25;
-                let tx = pos.x - (label.len() as f32 * font_px * 0.30);
-                let ty = pos.y - font_px * 0.52;
-                draw_text_ab_glyph(pixmap, f, &label, tx, ty, font_px, AnnotationColor::WHITE);
-            }
+            draw_step_badge(pixmap, font, *pos, *number, *color, radius.max(8.0));
         }
         AnnotationKind::Text {
             pos,
@@ -394,6 +398,38 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
         AnnotationKind::Mosaic { .. }
         | AnnotationKind::Blur { .. }
         | AnnotationKind::Spotlight { .. } => {}
+    }
+}
+
+fn draw_step_badge(
+    pixmap: &mut Pixmap,
+    font: Option<&FontRef<'_>>,
+    pos: AnnotationPoint,
+    number: u32,
+    color: AnnotationColor,
+    rad: f32,
+) {
+    let contrast = if color == AnnotationColor::WHITE {
+        AnnotationColor::BLACK
+    } else {
+        AnnotationColor::WHITE
+    };
+    if let Some(path) = PathBuilder::from_circle(pos.x, pos.y, rad) {
+        let fill = make_paint(color, None);
+        pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+        let border = make_paint(contrast, None);
+        let stroke = Stroke {
+            width: 2.0,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+    }
+    if let Some(f) = font {
+        let label = number.to_string();
+        let font_px = rad * if label.len() > 1 { 0.98 } else { 1.25 };
+        let tx = pos.x - (label.len() as f32 * font_px * 0.30);
+        let ty = pos.y - font_px * 0.52;
+        draw_text_ab_glyph(pixmap, f, &label, tx, ty, font_px, contrast);
     }
 }
 
@@ -635,5 +671,48 @@ mod tests {
         assert_eq!(out[inside_idx], 200);
         // Outside (0,0) dimmed
         assert!(out[0] < 120);
+    }
+
+    #[test]
+    fn numbered_arrow_renders_badge_and_shaft_safely() {
+        let src = vec![240u8; 120 * 80 * 4];
+        let marks = vec![
+            AnnotationItem {
+                id: 1,
+                kind: AnnotationKind::NumberedArrow {
+                    start: AnnotationPoint::new(24.0, 40.0),
+                    end: AnnotationPoint::new(100.0, 40.0),
+                    number: 1,
+                    color: AnnotationColor::RED,
+                    stroke_width: 3.0,
+                    badge_radius: 15.0,
+                },
+            },
+            AnnotationItem {
+                id: 2,
+                kind: AnnotationKind::NumberedArrow {
+                    start: AnnotationPoint::new(20.0, 20.0),
+                    end: AnnotationPoint::new(28.0, 20.0),
+                    number: 12,
+                    color: AnnotationColor::WHITE,
+                    stroke_width: 3.0,
+                    badge_radius: 15.0,
+                },
+            },
+        ];
+        let out = composite_annotations_onto_bgra(120, 80, &src, &marks);
+        assert_eq!(out.len(), src.len());
+        // Red badge perimeter/fill alters source pixels near (16, 40)
+        let badge_idx = (40 * 120 + 16) * 4;
+        assert_ne!(
+            &out[badge_idx..badge_idx + 3],
+            &src[badge_idx..badge_idx + 3]
+        );
+        // Arrow shaft alters source pixels near (70, 40)
+        let shaft_idx = (40 * 120 + 70) * 4;
+        assert_ne!(
+            &out[shaft_idx..shaft_idx + 3],
+            &src[shaft_idx..shaft_idx + 3]
+        );
     }
 }
