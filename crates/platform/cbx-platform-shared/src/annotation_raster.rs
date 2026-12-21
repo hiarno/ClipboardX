@@ -285,7 +285,10 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             stroke_width,
         } => {
             let r = rect.normalized();
-            if let Some(sk_rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.width, r.height) {
+            if r.width >= 0.5
+                && r.height >= 0.5
+                && let Some(sk_rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.width, r.height)
+            {
                 let path = PathBuilder::from_rect(sk_rect);
                 let paint = make_paint(*color, None);
                 let stroke = Stroke {
@@ -302,7 +305,9 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             stroke_width,
         } => {
             let r = rect.normalized();
-            if let Some(sk_rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.width, r.height)
+            if r.width >= 0.5
+                && r.height >= 0.5
+                && let Some(sk_rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.width, r.height)
                 && let Some(path) = PathBuilder::from_oval(sk_rect)
             {
                 let paint = make_paint(*color, None);
@@ -412,17 +417,19 @@ fn draw_arrow(
     let base_x = end.x - ux * head_len;
     let base_y = end.y - uy * head_len;
 
-    let mut shaft_pb = PathBuilder::new();
-    shaft_pb.move_to(start.x, start.y);
-    shaft_pb.line_to(base_x, base_y);
     let paint = make_paint(color, None);
-    if let Some(shaft) = shaft_pb.finish() {
-        let stroke = Stroke {
-            width: stroke_width.max(1.5),
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&shaft, &paint, &stroke, Transform::identity(), None);
+    if len > head_len + 0.5 {
+        let mut shaft_pb = PathBuilder::new();
+        shaft_pb.move_to(start.x, start.y);
+        shaft_pb.line_to(base_x, base_y);
+        if let Some(shaft) = shaft_pb.finish() {
+            let stroke = Stroke {
+                width: stroke_width.max(1.5),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&shaft, &paint, &stroke, Transform::identity(), None);
+        }
     }
 
     let perp_x = -uy * head_w;

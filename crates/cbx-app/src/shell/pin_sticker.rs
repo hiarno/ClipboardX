@@ -1089,35 +1089,48 @@ impl PinStickerView {
         let key = ev.keystroke.key.as_str();
         let secondary = ev.keystroke.modifiers.secondary(cx);
         let cmd_or_ctrl = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
+        if self.editing_annotations
+            && self.annotations.is_selected_text()
+            && !cmd_or_ctrl
+            && !matches!(key, "escape" | "enter" | "tab")
+        {
+            let edited = if key == "backspace" {
+                self.annotations.pop_char_from_selected_text() || self.annotations.delete_selected()
+            } else {
+                ev.keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .is_some_and(|s| self.annotations.append_text_to_selected(s))
+            };
+            if edited {
+                self.rebuild_transformed_gpu_image(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let mut handled = true;
         match key {
-            "space" if !secondary => {
-                self.enter_or_toggle_annotation_editor(window, cx);
-                cx.stop_propagation();
-            }
-            "enter" if self.editing_annotations => {
-                self.commit_annotations_and_copy(window, cx);
-                cx.stop_propagation();
-            }
+            "space" if !secondary => self.enter_or_toggle_annotation_editor(window, cx),
+            "enter" if self.editing_annotations => self.commit_annotations_and_copy(window, cx),
             "z" | "Z" if self.editing_annotations && secondary && ev.keystroke.modifiers.shift => {
                 if self.annotations.redo() {
                     self.rebuild_transformed_gpu_image(window, cx);
                     cx.notify();
                 }
-                cx.stop_propagation();
             }
             "z" | "Z" if self.editing_annotations && secondary => {
                 if self.annotations.undo() {
                     self.rebuild_transformed_gpu_image(window, cx);
                     cx.notify();
                 }
-                cx.stop_propagation();
             }
             "backspace" | "delete" if self.editing_annotations => {
                 if self.annotations.delete_selected() {
                     self.rebuild_transformed_gpu_image(window, cx);
                     cx.notify();
                 }
-                cx.stop_propagation();
             }
             "escape" => {
                 if self.editing_annotations {
@@ -1128,37 +1141,18 @@ impl PinStickerView {
                 } else {
                     self.close_self(window, cx);
                 }
-                cx.stop_propagation();
             }
-            "c" if secondary => {
-                self.copy_primary_content(cx);
-                cx.stop_propagation();
-            }
-            "0" if cmd_or_ctrl => {
-                self.reset_view(window, cx);
-                cx.stop_propagation();
-            }
-            "r" | "R" if !secondary => {
-                self.rotate_90_cw(window, cx);
-                cx.stop_propagation();
-            }
-            "h" | "H" if !secondary => {
-                self.toggle_flip_h(window, cx);
-                cx.stop_propagation();
-            }
-            "v" | "V" if !secondary => {
-                self.toggle_flip_v(window, cx);
-                cx.stop_propagation();
-            }
-            "=" | "+" if secondary => {
-                self.adjust_scale(1.0, window, cx);
-                cx.stop_propagation();
-            }
-            "-" if secondary => {
-                self.adjust_scale(-1.0, window, cx);
-                cx.stop_propagation();
-            }
-            _ => {}
+            "c" if secondary => self.copy_primary_content(cx),
+            "0" if cmd_or_ctrl => self.reset_view(window, cx),
+            "r" | "R" if !secondary => self.rotate_90_cw(window, cx),
+            "h" | "H" if !secondary => self.toggle_flip_h(window, cx),
+            "v" | "V" if !secondary => self.toggle_flip_v(window, cx),
+            "=" | "+" if secondary => self.adjust_scale(1.0, window, cx),
+            "-" if secondary => self.adjust_scale(-1.0, window, cx),
+            _ => handled = false,
+        }
+        if handled {
+            cx.stop_propagation();
         }
     }
 

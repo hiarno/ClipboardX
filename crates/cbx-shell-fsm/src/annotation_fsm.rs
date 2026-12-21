@@ -343,6 +343,63 @@ impl AnnotationFsm {
         self.gesture = None;
     }
 
+    /// Returns the topmost annotation ID under `pos`, if any.
+    pub fn hit_test_item(&self, pos: AnnotationPoint) -> Option<u64> {
+        self.items
+            .iter()
+            .rev()
+            .find(|it| it.hit_test(pos))
+            .map(|it| it.id)
+    }
+
+    /// Returns `true` when the currently selected annotation is a `Text` item.
+    pub fn is_selected_text(&self) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        self.items
+            .iter()
+            .any(|it| it.id == sel && matches!(it.kind, AnnotationKind::Text { .. }))
+    }
+
+    /// Appends `s` to the currently selected `Text` annotation, replacing the initial `"Text"`
+    /// placeholder on the first edit.
+    pub fn append_text_to_selected(&mut self, s: &str) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        if s.is_empty() {
+            return false;
+        }
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel)
+            && let AnnotationKind::Text {
+                text: ref mut t, ..
+            } = item.kind
+        {
+            if t == "Text" {
+                t.clear();
+            }
+            t.push_str(s);
+            return true;
+        }
+        false
+    }
+
+    /// Removes the trailing Unicode scalar value from the currently selected `Text` annotation.
+    pub fn pop_char_from_selected_text(&mut self) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel)
+            && let AnnotationKind::Text {
+                text: ref mut t, ..
+            } = item.kind
+        {
+            return t.pop().is_some();
+        }
+        false
+    }
+
     /// Updates the text string of the currently selected `Text` annotation.
     pub fn set_selected_text(&mut self, text: String) -> bool {
         let Some(sel) = self.selected_id else {
@@ -463,5 +520,25 @@ mod tests {
             })
             .collect();
         assert_eq!(nums, vec![1, 2]);
+    }
+
+    #[test]
+    fn hit_test_and_text_editing_helpers_work() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::Text);
+        fsm.pointer_down(AnnotationPoint::new(50.0, 60.0));
+        assert!(fsm.is_selected_text());
+        assert!(
+            fsm.hit_test_item(AnnotationPoint::new(55.0, 65.0))
+                .is_some()
+        );
+        assert!(fsm.append_text_to_selected("H"));
+        assert!(fsm.append_text_to_selected("i!"));
+        assert!(fsm.pop_char_from_selected_text());
+        let text = match &fsm.items[0].kind {
+            AnnotationKind::Text { text, .. } => text.as_str(),
+            _ => unreachable!(),
+        };
+        assert_eq!(text, "Hi");
     }
 }

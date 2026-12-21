@@ -39,7 +39,7 @@ const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
 const TOOLBAR_ESTIMATED_W: f32 = 580.0;
 const TOOLBAR_ESTIMATED_H: f32 = 66.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
-const LOUPE_CARD_W: f32 = 122.0;
+const LOUPE_CARD_W: f32 = 152.0;
 const LOUPE_CARD_H: f32 = 148.0;
 
 /// Terminal outcome emitted by a [`ScreenshotOverlayView`] back to `ShellController`.
@@ -241,6 +241,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if !self.focus_handle.is_focused(window) {
+            focus_raw_handle(&self.focus_handle, window, cx);
+        }
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
@@ -273,18 +276,21 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
-        if self.annotations.tool != AnnotationTool::Select
-            && matches!(
-                self.fsm.state(),
-                ScreenshotState::Selected { drag: None, .. }
-            )
-            && let Some(pt) = self.local_to_annotation_point(lx, ly)
+        if matches!(
+            self.fsm.state(),
+            ScreenshotState::Selected { drag: None, .. }
+        ) && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
-            self.annotating_active = true;
-            self.annotations.pointer_down(pt);
-            self.refresh_annotated_preview(window, cx);
-            cx.notify();
-            return;
+            let wants_annotation = self.annotations.tool != AnnotationTool::Select
+                || (!self.annotations.items.is_empty()
+                    && self.annotations.hit_test_item(pt).is_some());
+            if wants_annotation {
+                self.annotating_active = true;
+                self.annotations.pointer_down(pt);
+                self.refresh_annotated_preview(window, cx);
+                cx.notify();
+                return;
+            }
         }
         let pos = self.local_to_physical(lx, ly);
         if ev.click_count >= 2 {
@@ -384,7 +390,17 @@ impl ScreenshotOverlayView {
                 return;
             }
             "backspace" | "delete" if self.annotations.selected_id.is_some() => {
-                if self.annotations.delete_selected() {
+                let changed =
+                    if key == "backspace" && self.annotations.is_selected_text() && !primary_mod {
+                        if self.annotations.pop_char_from_selected_text() {
+                            true
+                        } else {
+                            self.annotations.delete_selected()
+                        }
+                    } else {
+                        self.annotations.delete_selected()
+                    };
+                if changed {
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }
@@ -392,6 +408,26 @@ impl ScreenshotOverlayView {
                 return;
             }
             _ => {}
+        }
+
+        if self.annotations.is_selected_text()
+            && !primary_mod
+            && !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.platform
+            && !matches!(
+                key,
+                "escape" | "enter" | "tab" | "up" | "down" | "left" | "right"
+            )
+            && let Some(ref ch) = ev.keystroke.key_char
+            && !ch.is_empty()
+            && !ch.chars().any(char::is_control)
+        {
+            if self.annotations.append_text_to_selected(ch) {
+                self.refresh_annotated_preview(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
         }
 
         match key {
@@ -700,6 +736,7 @@ impl ScreenshotOverlayView {
                     div()
                         .font_family(ui_font_family())
                         .text_size(px(9.0))
+                        .whitespace_nowrap()
                         .text_color(hsla(0.0, 0.0, 0.82, 0.85))
                         .child(t!("screenshot.loupe_copy_hint").into_owned()),
                 )
@@ -893,10 +930,11 @@ impl ScreenshotOverlayView {
                     .font_family(mono_font_family())
                     .text_size(px(9.5))
                     .text_color(palette.text_secondary)
-                    .child(format!(
-                        "{}px",
-                        self.annotations.stroke_width.round() as u32
-                    )),
+                    .child(if self.annotations.tool == AnnotationTool::Text {
+                        format!("{}pt", self.annotations.font_size.round() as u32)
+                    } else {
+                        format!("{}px", self.annotations.stroke_width.round() as u32)
+                    }),
             )
             .child(
                 div()
@@ -921,7 +959,7 @@ impl ScreenshotOverlayView {
                         }
                         cx.stop_propagation();
                     }))
-                    .child("↶"),
+                    .child("↩"),
             )
             .child(
                 div()
@@ -946,7 +984,7 @@ impl ScreenshotOverlayView {
                         }
                         cx.stop_propagation();
                     }))
-                    .child("↷"),
+                    .child("↪"),
             );
 
         let action_row = div()
