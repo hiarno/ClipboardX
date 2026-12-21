@@ -19,12 +19,15 @@ mod win_impl {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use cbx_model::{ScreenPixelGrid, ScreenRect};
+    use cbx_model::{CapturedDisplayFrame, ScreenPixelGrid, ScreenRect, ScreenWindowRect};
     use cbx_platform_shared::{
         clamp_color_picker_grid_radius, compute_virtual_desktop_clipped_grid_region,
         decode_bgra32_grid_to_rgb,
     };
-    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
         CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush,
@@ -32,12 +35,15 @@ mod win_impl {
         SRCCOPY, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN,
     };
     use windows::core::BOOL;
 
-    use crate::ffi::win32_hwnd::{monitor_work_area_for_window, resolve_registered_main_hwnd};
+    use crate::ffi::win32_hwnd::{
+        monitor_scale_factor_at_point, monitor_work_area_for_window, resolve_registered_main_hwnd,
+    };
 
     #[cfg(test)]
     thread_local! {
@@ -419,6 +425,192 @@ mod win_impl {
         };
         areas
     }
+
+    pub(super) fn capture_all_displays() -> Result<Vec<CapturedDisplayFrame>, String> {
+        unsafe extern "system" fn enum_monitor_rects_cb(
+            hmonitor: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            // SAFETY: `lparam` points to the stack-pinned `Vec` for the duration of `EnumDisplayMonitors`.
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<(u32, ScreenRect)>) };
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Read-only `GetMonitorInfoW` query on the enumerated `hmonitor`.
+            if unsafe { GetMonitorInfoW(hmonitor, &mut info).as_bool() } {
+                let m = info.rcMonitor;
+                if m.right > m.left && m.bottom > m.top {
+                    let id = (hmonitor.0 as usize) as u32;
+                    out.push((id, (m.left, m.top, m.right, m.bottom)));
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut monitors: Vec<(u32, ScreenRect)> = Vec::new();
+        // SAFETY: `enum_monitor_rects_cb` runs synchronously while `monitors` stays pinned on stack.
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_monitor_rects_cb),
+                LPARAM(&mut monitors as *mut Vec<(u32, ScreenRect)> as isize),
+            )
+        };
+        if monitors.is_empty() {
+            return Err(String::from(
+                "no active Win32 displays found for BitBlt capture".to_owned(),
+            ));
+        }
+
+        let screen_dc = ScreenDcGuard::acquire().ok_or_else(|| {
+            String::from("GetDC(None) failed for BitBlt screen capture".to_owned())
+        })?;
+        let mem_dc = MemoryDcGuard::create_compatible(Some(screen_dc.raw())).ok_or_else(|| {
+            String::from("CreateCompatibleDC failed for BitBlt screen capture".to_owned())
+        })?;
+
+        let mut frames = Vec::with_capacity(monitors.len());
+        for (idx, (display_id, bounds)) in monitors.into_iter().enumerate() {
+            let w = (bounds.2 - bounds.0).max(0) as u32;
+            let h = (bounds.3 - bounds.1).max(0) as u32;
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let dib =
+                DibSectionGuard::create(mem_dc.raw(), w as i32, h as i32).ok_or_else(|| {
+                    String::from("CreateDIBSection failed for BitBlt capture".to_owned())
+                })?;
+            let _selected = SelectedObjectGuard::select(mem_dc.raw(), dib.raw_gdi_obj())
+                .ok_or_else(|| String::from("SelectObject failed for BitBlt capture".to_owned()))?;
+            // SAFETY: Both `screen_dc` and `mem_dc` with `dib` selected are valid for the call.
+            let blitted = unsafe {
+                BitBlt(
+                    mem_dc.raw(),
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    Some(screen_dc.raw()),
+                    bounds.0,
+                    bounds.1,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .is_ok()
+            };
+            if !blitted {
+                continue;
+            }
+            // SAFETY: Flushes GDI batch before reading `dib.as_bytes()`.
+            unsafe {
+                let _ = GdiFlush();
+            }
+            let mut bgra_bytes = dib.as_bytes().to_vec();
+            let (pixels, _) = bgra_bytes.as_chunks_mut::<4>();
+            for px in pixels {
+                px[3] = 255;
+            }
+            let cx = bounds.0 + (bounds.2 - bounds.0) / 2;
+            let cy = bounds.1 + (bounds.3 - bounds.1) / 2;
+            let scale_factor = monitor_scale_factor_at_point(cx, cy).unwrap_or(1.0);
+            frames.push(CapturedDisplayFrame {
+                display_id: if display_id == 0 {
+                    idx as u32 + 1
+                } else {
+                    display_id
+                },
+                bounds,
+                scale_factor,
+                logical_width: (w as f32 / scale_factor.max(0.5)).max(1.0),
+                logical_height: (h as f32 / scale_factor.max(0.5)).max(1.0),
+                width_px: w,
+                height_px: h,
+                bgra_bytes,
+            });
+        }
+        if frames.is_empty() {
+            return Err("Win32 BitBlt capture produced zero display frames".to_owned());
+        }
+        Ok(frames)
+    }
+
+    pub(super) fn list_visible_windows() -> Vec<ScreenWindowRect> {
+        struct EnumCtx {
+            own_pid: u32,
+            out: Vec<ScreenWindowRect>,
+        }
+
+        unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to the stack-pinned `EnumCtx` for the duration of `EnumWindows`.
+            let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+            // SAFETY: Read-only Win32 window state checks.
+            let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            if !visible {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            // SAFETY: Queries owning PID for `hwnd`.
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid == ctx.own_pid {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            // SAFETY: Queries DWM cloaked attribute into stack `u32`.
+            let dwm_cloaked = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok()
+            };
+            if dwm_cloaked && cloaked != 0 {
+                return BOOL(1);
+            }
+
+            let mut rect = RECT::default();
+            // SAFETY: Queries extended DWM frame bounds with `GetWindowRect` fallback.
+            let has_rect = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut rect as *mut RECT).cast::<c_void>(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok()
+                    || GetWindowRect(hwnd, &mut rect).is_ok()
+            };
+            if has_rect && rect.right - rect.left >= 24 && rect.bottom - rect.top >= 24 {
+                let z = ctx.out.len() as u32;
+                ctx.out.push(ScreenWindowRect {
+                    window_id: (hwnd.0 as usize) as u64,
+                    bounds: (rect.left, rect.top, rect.right, rect.bottom),
+                    z_order: z,
+                    owner_app: None,
+                });
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = EnumCtx {
+            own_pid: std::process::id(),
+            out: Vec::new(),
+        };
+        // SAFETY: `enum_windows_cb` runs synchronously while `ctx` stays pinned on stack.
+        let _ = unsafe {
+            EnumWindows(
+                Some(enum_windows_cb),
+                LPARAM(&mut ctx as *mut EnumCtx as isize),
+            )
+        };
+        ctx.out
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -454,6 +646,18 @@ impl DisplayBackend for WinDisplayBackend {
         radius: u32,
     ) -> Option<ScreenPixelGrid> {
         win_impl::sample_screen_pixel_grid(center_x, center_y, radius)
+    }
+
+    fn capture_all_displays(
+        &self,
+        _exclude_own_windows: bool,
+    ) -> Vec<cbx_model::CapturedDisplayFrame> {
+        win_impl::capture_all_displays().unwrap_or_default()
+    }
+
+    fn visible_window_rects(&self, exclude_own_windows: bool) -> Vec<cbx_model::ScreenWindowRect> {
+        let _ = exclude_own_windows;
+        win_impl::list_visible_windows()
     }
 }
 

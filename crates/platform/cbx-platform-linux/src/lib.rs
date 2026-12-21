@@ -47,6 +47,11 @@ pub use common::system::{
     sanitize_portal_clipboard_mimes, scan_drm_gpus_in, scan_vulkan_icds_in,
     scan_vulkan_implicit_layers_in, vulkan_search_dirs_from_env, write_portal_clipboard_token_at,
 };
+pub use ffi::portal_screenshot::{
+    PORTAL_SCREENSHOT_IFACE, decode_portal_png_to_frame, is_portal_screenshot_supported,
+    parse_portal_file_uri,
+};
+pub use ffi::x11_capture::{reverse_ewmh_stacking_to_z_order, ximage_pixels_to_bgra};
 pub use ffi::x11_incr::{
     X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
     X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrStartEffects,

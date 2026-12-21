@@ -5,7 +5,7 @@
 //! global root pointer coordinates via `XQueryPointer`, and samples clipped root-window pixel
 //! grids via `XGetImage` when an X11 connection is available.
 
-use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect};
+use cbx_model::{CapturedDisplayFrame, ScreenPixelGrid, ScreenPoint, ScreenRect, ScreenWindowRect};
 use cbx_platform_shared::DisplayBackend;
 
 pub use crate::ffi::resolve_linux_monitor_work_areas;
@@ -78,6 +78,21 @@ mod imp {
             return None;
         }
         sample_x11_root_pixel_grid(center_x, center_y, radius)
+    }
+
+    pub(super) fn capture_all_displays() -> Result<Vec<cbx_model::CapturedDisplayFrame>, String> {
+        // Strict Wayland isolation: NEVER call XGetImage / XShmGetImage under Wayland.
+        if cbx_platform_shared::should_use_linux_wayland_backends_from_process() {
+            return crate::ffi::portal_screenshot::linux_impl::capture_via_xdg_portal_screenshot();
+        }
+        crate::ffi::x11_capture::linux_impl::capture_all_x11_displays()
+    }
+
+    pub(super) fn list_visible_windows() -> Vec<cbx_model::ScreenWindowRect> {
+        if cbx_platform_shared::should_use_linux_wayland_backends_from_process() {
+            return Vec::new();
+        }
+        crate::ffi::x11_capture::linux_impl::list_x11_visible_windows()
     }
 }
 
@@ -152,6 +167,28 @@ impl DisplayBackend for LinuxDisplayBackend {
         {
             let _ = (center_x, center_y, radius);
             None
+        }
+    }
+
+    fn capture_all_displays(&self, _exclude_own_windows: bool) -> Vec<CapturedDisplayFrame> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::capture_all_displays().unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn visible_window_rects(&self, _exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::list_visible_windows()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
         }
     }
 }

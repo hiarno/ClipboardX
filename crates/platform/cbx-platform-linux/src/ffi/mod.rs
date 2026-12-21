@@ -20,6 +20,7 @@ pub(crate) mod portal;
 pub(crate) mod portal_clipboard;
 pub(crate) mod portal_desktop;
 pub(crate) mod portal_remote_desktop;
+pub(crate) mod portal_screenshot;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod portal_watchdog;
 #[cfg(any(target_os = "linux", test))]
@@ -32,6 +33,7 @@ pub(crate) mod wayland_wire;
 pub(crate) mod wl_cli;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
+pub(crate) mod x11_capture;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11_clipboard;
 #[cfg(target_os = "linux")]

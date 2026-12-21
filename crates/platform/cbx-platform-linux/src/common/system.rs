@@ -699,7 +699,7 @@ impl SystemBackend for LinuxSystemBackend {
             )
         };
 
-        classify_linux_capabilities_full(
+        let caps = classify_linux_capabilities_full(
             is_wayland,
             has_wayland_display,
             has_x11_bridge,
@@ -709,7 +709,13 @@ impl SystemBackend for LinuxSystemBackend {
             portal_remote_desktop,
             portal_clipboard,
             companion_bridge_status,
-        )
+        );
+        #[cfg(target_os = "linux")]
+        if use_wayland_backends {
+            let portal_ss = crate::ffi::portal_screenshot::linux_impl::probe_portal_screenshot();
+            return caps.with_screen_capture_supported(portal_ss);
+        }
+        caps
     }
 
     fn local_utc_offset_seconds(&self) -> i32 {

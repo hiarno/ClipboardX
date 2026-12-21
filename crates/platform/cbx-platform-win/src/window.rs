@@ -93,14 +93,16 @@ mod frame {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
-        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
-        LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
+        GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
+        HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
+        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
     use windows::core::PCWSTR;
 
@@ -246,7 +248,109 @@ mod frame {
                     }
                 }
             }
+            WindowRole::ScreenshotOverlay => {
+                global_window_roles().register_with_liveness(
+                    WindowRole::ScreenshotOverlay,
+                    raw,
+                    is_hwnd_live,
+                );
+                if is_hwnd_live(raw) {
+                    let hwnd = HWND(raw as *mut core::ffi::c_void);
+                    // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+                    unsafe {
+                        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        let next_ex =
+                            ex | (WS_EX_TOPMOST.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
+                        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    pub(super) fn set_window_click_through(handle: NativeWindowHandle, enabled: bool) -> bool {
+        let NativeWindowHandle::Win32Hwnd(nz) = handle else {
+            return false;
+        };
+        let raw = nz.get() as usize;
+        if !is_hwnd_live(raw) {
+            return false;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let flags = (WS_EX_TRANSPARENT.0 as isize) | (WS_EX_LAYERED.0 as isize);
+            let next_ex = if enabled {
+                ex | flags
+            } else {
+                ex & !(WS_EX_TRANSPARENT.0 as isize)
+            };
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .is_ok()
+        }
+    }
+
+    pub(super) fn set_window_visible(handle: NativeWindowHandle, visible: bool) -> bool {
+        let NativeWindowHandle::Win32Hwnd(nz) = handle else {
+            return false;
+        };
+        let raw = nz.get() as usize;
+        if !is_hwnd_live(raw) {
+            return false;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        true
+    }
+
+    pub(super) fn move_window_visual_to(
+        handle: NativeWindowHandle,
+        phys_x: i32,
+        phys_y: i32,
+    ) -> bool {
+        let NativeWindowHandle::Win32Hwnd(nz) = handle else {
+            return false;
+        };
+        let raw = nz.get() as usize;
+        if !is_hwnd_live(raw) {
+            return false;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                phys_x,
+                phys_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .is_ok()
         }
     }
 
@@ -1032,13 +1136,33 @@ impl WindowFrameBackend for WinWindowFrameBackend {
     fn finish_atomic_window_transition(&self, wait_vsync: bool) {
         crate::ffi::layered_curtain::finish_atomic_window_transition(wait_vsync);
     }
+
+    fn set_window_click_through(&self, handle: NativeWindowHandle, enabled: bool) -> bool {
+        frame::set_window_click_through(handle, enabled)
+    }
+
+    fn set_window_visible(&self, handle: NativeWindowHandle, visible: bool) -> bool {
+        frame::set_window_visible(handle, visible)
+    }
+
+    fn move_window_visual_to(
+        &self,
+        handle: NativeWindowHandle,
+        phys_visual_x: i32,
+        phys_visual_y: i32,
+    ) -> bool {
+        frame::move_window_visual_to(handle, phys_visual_x, phys_visual_y)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 impl WindowFrameBackend for WinWindowFrameBackend {
     fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
         if let NativeWindowHandle::Win32Hwnd(nz) = handle
-            && matches!(role, WindowRole::Main | WindowRole::PinSticker)
+            && matches!(
+                role,
+                WindowRole::Main | WindowRole::PinSticker | WindowRole::ScreenshotOverlay
+            )
         {
             cbx_platform_shared::global_window_roles().register(role, nz.get() as usize);
         }

@@ -15,7 +15,7 @@
    - `#![forbid(unsafe_code)]`，仅依赖 `cbx-model`，统一承载 8 大正交能力契约与 100% 跨端无 OS API 共享算法：
      - `window_frame`（无边框、圆角、跨端 `14pt` 透明自绘阴影 `CUSTOM_SHADOW_MARGIN_LOGICAL`、录屏保护、常驻显隐 `set_main_window_visible`、被动键焦点展示 `show_main_window_passive_key`、阶段感知动态最小追踪尺寸 `set_main_window_min_visual_size`、原子窗口过渡、以及截图浮窗/贴图通用窗口控制 `configure_screenshot_overlay_window` / `set_window_click_through` / `move_window_visual_to` / `set_window_visible`）
      - `window_focus`（前景应用记录/还原、本进程焦点排空 `relinquish_own_window_focus`、辅助弹窗协调、失焦探测与光标悬停检测）
-     - `display` & `screenshot_ops`（多屏工作区、光标屏定位、目标屏硬件级 DPI 缩放 `monitor_scale_factor_at`、X11 工作区与 `WM_CLASS` 字节解析、录屏权限探针与全屏抓帧/窗口矩形枚举契约 `screen_recording_permission_granted` / `request_screen_recording_permission` / `capture_all_displays` / `visible_window_rects`，以及纯 Rust 截图裁剪 `crop_bgra_region`、Z-order 窗口吸附 `hit_test_snap_window` 与 `encode_bgra_to_png_bytes`）
+     - `display` & `screenshot_ops` & `annotation_raster`（多屏工作区、光标屏定位、目标屏硬件级 DPI 缩放 `monitor_scale_factor_at`、X11 工作区与 `WM_CLASS` 字节解析、录屏权限探针与全屏抓帧/窗口矩形枚举契约 `screen_recording_permission_granted` / `request_screen_recording_permission` / `capture_all_displays` / `visible_window_rects`，纯 Rust 截图裁剪 `crop_bgra_region`、Z-order 窗口吸附 `hit_test_snap_window`、`encode_bgra_to_png_bytes`，以及基于 `tiny-skia` + `ab_glyph` 的纯离屏标注合成 `composite_annotations_onto_bgra`）
      - `clipboard`（零黑盒原生剪贴板事件处理器 `NativeChangeProcessor`、多格式编解码、可配置有界文件管理器复制入库、纯 HTML 可见文本回填、UNC 网络路径零阻塞防护、读写同源三端隐私标记契约与 `ClipboardSensitivity::Confidential` 原子发射表、序列号防自回环与 RAII 还原守卫、`AutofillTargetDriver::write_confidential_text`）
      - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、钩子流逻辑修饰键追踪 `HookStreamModifierTracker` + 显式绑定主窗口的被动覆盖层会话 `PassiveOverlaySession`、全局热键槽位规划 `GlobalHotkeySlots`（含截图 / 贴图 / 隐藏贴图槽位）与交互感知触发状态机）
      - `drag`（跨应用原生拖出编解码、临时文件托管与 RAII 拖拽状态守卫）
@@ -43,11 +43,11 @@
 
 | 故障现象 | 唯一落刀文件 |
 | :--- | :--- |
-| Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐 | `crates/platform/cbx-platform-win/src/window.rs` |
+| Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐、全屏截图 `WS_EX_TOPMOST` 浮窗、贴图 `WS_EX_TRANSPARENT` 幽灵鼠标穿透与按句柄定位/显隐 | `crates/platform/cbx-platform-win/src/window.rs` |
 | Windows 系统路径定位（`explorer.exe /select,"<path>"` 剥离 `\\?\` / `\\?\UNC\`、解码 `file://` URI 与相对路径绝对化）、确认弹窗、默认编辑器、WinMM `waveOut` 15s 租约音效与 WinRT OCR | `crates/platform/cbx-platform-win/src/system.rs` + `src/ffi/audio.rs` |
 | Windows `Win+V` 无锁环形缓冲钩子（15s 静默卸钩自愈看门狗）或 `SendInput` 粘贴 | `crates/platform/cbx-platform-win/src/input.rs` + `src/ffi/kbd_hook.rs` |
 | Windows 剪贴板非空 `HWND_MESSAGE` 监听、90ms 突发合并、锁外 `CF_HDROP` 本地卷探盘、挂起延迟渲染 owner 防死锁、双格式图片写入与单锁原子 4 项隐私标记发射 | `crates/platform/cbx-platform-win/src/clipboard.rs` |
-| Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护） | `crates/platform/cbx-platform-win/src/display.rs` |
+| Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护）、全屏多显示器 `BitBlt`（复用 `ScreenDcGuard` / `MemoryDcGuard` / `DibSectionGuard` / `SelectedObjectGuard`）与 `EnumWindows` + DWM `DWMWA_EXTENDED_FRAME_BOUNDS` 窗口吸附枚举 | `crates/platform/cbx-platform-win/src/display.rs` |
 | Windows 拖出文本/图片/文件及 `28×28` 浮动圆角徽章到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
 | macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略、盲拖仅走原生门禁（`performWindowDragWithEvent:` 校验 `LeftMouseDown` 与 `windowNumber` + `NSEventTrackingRunLoopMode` 回退），以及全屏截图透明无阴影浮窗（`NSScreenSaverWindowLevel` 跨所有 Space 无动画覆盖）、`setIgnoresMouseEvents:` 鼠标穿透与按 `NativeWindowHandle` 定位/显隐 | `crates/platform/cbx-platform-macos/src/window.rs` + `src/ffi/overlay_window.rs` |
@@ -58,7 +58,7 @@
 | macOS 托盘（左键切换面板 + 零 GPU 原生 `NSMenu` 右键菜单）、零 GPU 常驻主线程 `NSApplication` Accessory 事件泵、纯原生零 Metal `NSPanel + NSVisualEffectView + CAGradientLayer` 侧边小胶囊、双进程热分离（20s 热驻留后无闪烁原地交接退出 `ClipboardX-ui`），以及默认零 Metal 纯 2D `IOSurface + CALayer` 软件光栅呈现（`gpui-pre-apple`/`gpui-pre-macos` 共享 `gpui-pre-swrast` 内核，空闲 100ms/2s 与遮挡期自动 `IOSurfaceSetPurgeable` 回收，支持 `GPUI_MACOS_RENDERER=metal` 回退） | `crates/platform/cbx-platform-macos/src/desktop.rs` + `src/ffi/{daemon_host,capsule}.rs` + `GXSZone/gpui-pre-patches` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 / 统一系统分配器内存回收（全进程使用 `std::alloc::System` 共享 Apple `libsystem_malloc` 避免 `IOAccelerator` 内存池滞留，经 Darwin `RTLD_DEFAULT = -2` 动态解析调用 `malloc_zone_pressure_relief(NULL, 0)` 立即归还空闲杂志页） | `crates/platform/cbx-platform-macos/src/system.rs` + `src/ffi/memory.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
-| Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |
+| Linux X11 `XShmGetImage`（`dlopen` `libXext.so.6` + RAII SysV SHM 守卫）自动回退 `XGetImage` 多屏抓帧、EWMH `_NET_CLIENT_LIST_STACKING` 窗口吸附枚举、屏幕放大镜像素采样，以及纯 Wayland 仅经 `zbus` `org.freedesktop.portal.Screenshot` 抓帧（能力态 `Degraded { RequiresPortalPermission }`，严禁在 Wayland 下调用 `XGetImage`） | `crates/platform/cbx-platform-linux/src/common/display.rs` + `src/ffi/{x11_capture,portal_screenshot}.rs` |
 | Linux X11 自有 `Display*` 错误隔离（外部连接与 `BadLength` 原样透传）、`bytes_after` 有界多块窗口属性读取、剪贴板读写与 `INCR` 增量分片（写侧引用计数退订外部 `PropertyChangeMask`、同槽位非 `INCR` 复用取消与零窗口拦截；读侧 600ms 块间刷新 + 5s 总上限、`bytes_after` 显式删属性、按目标隔离属性、非文本超限 Fail-Closed 与读后 owner 防撕裂） | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `src/ffi/{x11,x11_conn,x11_clipboard,x11_incr}.rs` |
 | Linux X11 粘贴注入或 XDND 拖拽（原生 X11 与强制 XWayland 启动） | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
 | Linux Wayland 原生零子进程 Data-Control 协议（纯 Rust 直连 `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`、事务式 `SCM_RIGHTS` `MSG_CTRUNC` 零泄漏回滚与确定性 FIFO `BoundedOfferRing`）、GNOME Shell 45–50 伴生桥接扩展（Mutter 内核侧 `transferCap` 限流、UTF-8 码点边界安全裁剪与常驻复用连接 D-Bus 工作线程）、按需 XDG `org.freedesktop.portal.Clipboard`（`Start()` 前预订阅信号 + `EINTR` 抗中断管道 I/O）与极端受限回退 | `crates/platform/cbx-platform-linux/src/wayland/{clipboard,window}.rs` + `src/ffi/{wayland_wire,wayland_data_control,unix_ancillary,gnome_extension,gnome_bridge,portal_clipboard,wl_cli}.rs` |
