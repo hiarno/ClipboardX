@@ -885,7 +885,6 @@ impl Render for PinStickerView {
             .h(px(h))
             .rounded(px(card_radius))
             .shadow(pin_sticker_shadows(palette.is_dark))
-            .opacity(self.opacity)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.card_hovered != *hovered {
                     this.card_hovered = *hovered;
@@ -905,10 +904,11 @@ impl Render for PinStickerView {
                     .size_full()
                     .rounded(px(card_radius))
                     .overflow_hidden()
+                    .opacity(self.opacity)
                     .child(card),
             );
         if self.editing_annotations {
-            shell = shell.child(self.render_annotation_toolbar(&palette, cx));
+            shell = shell.child(self.render_annotation_toolbar(w, &palette, cx));
         }
         if let Some((mx, my)) = self.context_menu_pos {
             shell = shell.child(self.render_context_menu(mx, my, w, h, &palette, cx));
@@ -979,6 +979,7 @@ impl PinStickerView {
     /// Renders the compact inline annotation toolbar when `Space` enters sticker edit mode.
     fn render_annotation_toolbar(
         &self,
+        card_w: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -1008,11 +1009,22 @@ impl PinStickerView {
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.annotations.set_tool(tool);
+                    let next = if this.annotations.tool == tool {
+                        AnnotationTool::Select
+                    } else {
+                        tool
+                    };
+                    this.annotations.set_tool(next);
                     cx.notify();
                     cx.stop_propagation();
                 }))
                 .child(label)
+        };
+
+        let size_badge = if self.annotations.tool == AnnotationTool::Text {
+            format!("{}pt", self.annotations.font_size.round() as u32)
+        } else {
+            format!("{}px", self.annotations.stroke_width.round() as u32)
         };
 
         let mut bar = div()
@@ -1021,6 +1033,7 @@ impl PinStickerView {
             .absolute()
             .left(px(6.0))
             .bottom(px(6.0))
+            .max_w(px((card_w - 12.0).max(120.0)))
             .p(px(4.0))
             .rounded(px(7.0))
             .bg(palette.bg_window)
@@ -1028,24 +1041,27 @@ impl PinStickerView {
             .border_color(palette.divider_subtle)
             .shadow(pin_sticker_shadows(palette.is_dark))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(2.5))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(tool_btn("pin-ann-rect", "□", AnnotationTool::Rect, cx))
-            .child(tool_btn("pin-ann-oval", "○", AnnotationTool::Ellipse, cx))
-            .child(tool_btn("pin-ann-arrow", "↗", AnnotationTool::Arrow, cx))
-            .child(tool_btn("pin-ann-pen", "✎", AnnotationTool::Pen, cx))
-            .child(tool_btn("pin-ann-mosaic", "▦", AnnotationTool::Mosaic, cx))
-            .child(tool_btn("pin-ann-text", "T", AnnotationTool::Text, cx))
-            .child(tool_btn(
-                "pin-ann-num",
-                "①",
-                AnnotationTool::CounterBubble,
-                cx,
-            ))
-            .child(tool_btn("pin-ann-spot", "◎", AnnotationTool::Spotlight, cx));
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (id, label, tool) in [
+            ("pin-ann-rect", "□", AnnotationTool::Rect),
+            ("pin-ann-oval", "○", AnnotationTool::Ellipse),
+            ("pin-ann-arrow", "↗", AnnotationTool::Arrow),
+            ("pin-ann-pen", "✎", AnnotationTool::Pen),
+            ("pin-ann-hi", "HL", AnnotationTool::Highlighter),
+            ("pin-ann-mosaic", "▦", AnnotationTool::Mosaic),
+            ("pin-ann-blur", "◌", AnnotationTool::Blur),
+            ("pin-ann-text", "T", AnnotationTool::Text),
+            ("pin-ann-num", "①", AnnotationTool::CounterBubble),
+            ("pin-ann-spot", "◎", AnnotationTool::Spotlight),
+        ] {
+            bar = bar.child(tool_btn(id, label, tool, cx));
+        }
 
-        for (idx, color) in AnnotationColor::PALETTE.iter().copied().take(5).enumerate() {
+        for (idx, color) in AnnotationColor::PALETTE.iter().copied().enumerate() {
+            let is_cur = self.annotations.color == color;
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("pin-ann-color-{idx}")))
@@ -1054,6 +1070,12 @@ impl PinStickerView {
                     .size(px(11.0))
                     .rounded(px(999.0))
                     .bg(gpui_kit::rgb(color.to_hex_u32()))
+                    .border_1()
+                    .border_color(if is_cur {
+                        palette.accent_blue
+                    } else {
+                        palette.divider_subtle
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.annotations.set_color(color);
@@ -1064,6 +1086,67 @@ impl PinStickerView {
         }
 
         bar.child(
+            div()
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(palette.bg_surface)
+                .font_family(mono_font_family())
+                .text_size(px(9.0))
+                .text_color(palette.text_secondary)
+                .child(size_badge),
+        )
+        .child(
+            div()
+                .id("pin-ann-undo")
+                .occlude()
+                .cursor_pointer()
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(palette.bg_surface)
+                .text_size(px(9.5))
+                .text_color(if self.annotations.can_undo() {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, win, cx| {
+                    if this.annotations.undo() {
+                        this.rebuild_transformed_gpu_image(win, cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .child("↩"),
+        )
+        .child(
+            div()
+                .id("pin-ann-redo")
+                .occlude()
+                .cursor_pointer()
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(palette.bg_surface)
+                .text_size(px(9.5))
+                .text_color(if self.annotations.can_redo() {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, win, cx| {
+                    if this.annotations.redo() {
+                        this.rebuild_transformed_gpu_image(win, cx);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .child("↪"),
+        )
+        .child(
             div()
                 .id("pin-ann-commit")
                 .occlude()
@@ -1095,11 +1178,14 @@ impl PinStickerView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let menu_w = 152.0_f32;
-        let menu_h = 216.0_f32;
+        let is_image = self.payload.item.summary.kind == ClipKind::Image;
+        let row_count = if is_image { 8.0_f32 } else { 5.0_f32 };
+        let menu_w = 152.0_f32.min((card_w - 8.0).max(116.0));
+        let natural_h = row_count * 22.0 + (row_count - 1.0) * 1.0 + 8.0;
+        let max_h = (card_h - 8.0).max(96.0);
+        let menu_h = natural_h.min(max_h);
         let left = mx.min((card_w - menu_w - 4.0).max(4.0)).max(4.0);
         let top = my.min((card_h - menu_h - 4.0).max(4.0)).max(4.0);
-        let is_image = self.payload.item.summary.kind == ClipKind::Image;
 
         let mut menu = div()
             .id("pin-sticker-context-menu")
@@ -1108,6 +1194,8 @@ impl PinStickerView {
             .left(px(left))
             .top(px(top))
             .w(px(menu_w))
+            .max_h(px(max_h))
+            .overflow_y_scroll()
             .p(px(4.0))
             .rounded(px(8.0))
             .bg(palette.bg_window)
@@ -1116,7 +1204,7 @@ impl PinStickerView {
             .shadow(pin_sticker_shadows(palette.is_dark))
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(pin_menu_row(
                 "pin-ctx-copy",
@@ -1230,12 +1318,12 @@ fn pin_menu_row(
     div()
         .id(id)
         .cursor_pointer()
-        .h(px(24.0))
-        .px(px(8.0))
+        .h(px(22.0))
+        .px(px(7.0))
         .rounded(px(5.0))
         .flex()
         .items_center()
-        .text_size(px(11.0))
+        .text_size(px(10.5))
         .text_color(fg)
         .hover(|s| {
             if danger {

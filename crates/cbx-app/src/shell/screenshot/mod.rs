@@ -389,4 +389,172 @@ impl ShellController {
             });
         }
     }
+
+    /// Opens the existing `PinStickerView` window directly from a cropped screenshot region,
+    /// anchoring the inner 1:1 image rectangle at the captured physical [`cbx_model::ScreenRect`]
+    /// (compensating for `PIN_WINDOW_MARGIN` shadow padding).
+    pub(crate) fn open_pin_sticker_from_screenshot(
+        &mut self,
+        item_id: cbx_model::ClipItemId,
+        selection: cbx_model::ScreenRect,
+        logical_w: f32,
+        logical_h: f32,
+        png_bytes: Vec<u8>,
+        cx: &mut App,
+    ) {
+        use crate::history::preview::PreparedPreview;
+        use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
+        use crate::shell::pin_sticker::{
+            PIN_WINDOW_MARGIN, PinStickerMode, PinStickerPayload, PinStickerView,
+            decode_png_to_bgra, pin_window_total_size,
+        };
+
+        self.close_hover_preview(cx);
+        let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
+            return;
+        };
+        let prepared = PreparedPreview::from_item(&item);
+        let source_bgra = decode_png_to_bgra(&png_bytes);
+        let image = self
+            .runtime
+            .get_or_load_image_full(item_id)
+            .map(|full| full.image)
+            .or_else(|| {
+                Some(crate::image_registry::CachedGpuImage::Encoded(Arc::new(
+                    gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png_bytes),
+                )))
+            });
+
+        let base_w = logical_w.max(24.0);
+        let base_h = logical_h.max(24.0);
+        let (total_w, total_h) = pin_window_total_size(base_w, base_h);
+        let scale = if logical_w > 0.5 {
+            (selection.2.saturating_sub(selection.0) as f32 / logical_w).clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let origin_x = (selection.0 as f32 / scale) - PIN_WINDOW_MARGIN;
+        let origin_y = (selection.1 as f32 / scale) - PIN_WINDOW_MARGIN;
+        let bounds = WindowBounds::Windowed(Bounds::new(
+            point(px(origin_x), px(origin_y)),
+            size(total_w, total_h),
+        ));
+
+        let sticker_id = self.pin_sticker_seq;
+        self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
+
+        let mut payload = PinStickerPayload {
+            sticker_id,
+            item: Rc::new(item),
+            prepared: Rc::new(prepared),
+            image,
+            source_bgra,
+            mode: PinStickerMode::FramelessCapture,
+            native_handle: None,
+            base_w,
+            base_h,
+        };
+
+        let runtime = Rc::clone(&self.runtime);
+        let platform = Arc::clone(&self.runtime.platform);
+        let close_tx = self.pin_close_tx.clone();
+        let close_all_tx = self.pin_close_tx.clone();
+        let wake = Rc::clone(&self.wake_drain);
+        let wake_all = Rc::clone(&self.wake_drain);
+        let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
+
+        ensure_embedded_fonts_registered(cx);
+        let open_task = cx.open_window(options, move |window, cx| {
+            let native = extract_native_window_handle(window);
+            opened_native_writer.set(native);
+            payload.native_handle = native;
+            schedule_pin_sticker_window_bind(native, cx);
+            let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
+                let _ = close_tx.send(sid);
+                wake();
+            });
+            let on_close_all = Rc::new(move |_cx: &mut App| {
+                let _ = close_all_tx.send(u64::MAX);
+                wake_all();
+            });
+            let view = cx.new(|cx| {
+                PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx)
+            });
+            *built_view_capture.borrow_mut() = Some(view.clone());
+            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
+        });
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| window.remove_window());
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::PinSticker, Some(h));
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        if let Some(h) = opened_native {
+                            let margin_phys = (PIN_WINDOW_MARGIN * scale).round() as i32;
+                            let _ = platform.window_frame.move_window_visual_to(
+                                h,
+                                selection.0.saturating_sub(margin_phys),
+                                selection.1.saturating_sub(margin_phys),
+                            );
+                        }
+                        shell
+                            .pin_stickers
+                            .push((sticker_id, handle.into(), opened_native, view));
+                        schedule_pin_sticker_window_bind(opened_native, cx);
+                    }
+                    (Err(err), _) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                        tracing::warn!(error = %err, "failed to open pinned screenshot sticker");
+                    }
+                    (Ok(_), None) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 }

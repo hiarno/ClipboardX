@@ -926,9 +926,20 @@ impl PinStickerView {
 
     pub(super) fn save_png_to_disk(&mut self, cx: &mut Context<'_, Self>) {
         let item_id = self.payload.item.summary.id;
-        let png_bytes = match self.runtime.engine.load_paste_payload(item_id, false) {
-            Ok(ClipboardPayload::Image { png_bytes, .. }) => png_bytes,
-            _ => return,
+        let source_bgra = self.payload.source_bgra.clone();
+        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
+        let pending_marks = if self.editing_annotations {
+            self.annotations.all_items()
+        } else {
+            Vec::new()
+        };
+        let fallback_png = if source_bgra.is_none() {
+            match self.runtime.engine.load_paste_payload(item_id, false) {
+                Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
+                _ => return,
+            }
+        } else {
+            None
         };
         let default_dir = self.runtime.backup_dir();
         let suggested = format!("clipboardx-sticker-{}.png", item_id.0);
@@ -948,18 +959,46 @@ impl PinStickerView {
                 .to_owned();
             let _ = crate::runtime::worker_supervisor::spawn_tracked_task(
                 "cbx-sticker-save-png",
-                move || match cbx_engine::write_bytes_atomic(&path, &png_bytes) {
-                    Ok(()) => {
-                        sink.push_toast(
-                            crate::t!("screenshot.saved_toast", name = file_name).into_owned(),
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "pin sticker save PNG failed");
-                        sink.push_toast(
-                            crate::t!("screenshot.save_failed", error = err.to_string())
-                                .into_owned(),
-                        );
+                move || {
+                    let png_bytes = if let Some((sw, sh, bgra)) = source_bgra {
+                        let Some((ow, oh, transformed)) =
+                            transform_bgra_pixels(sw, sh, &bgra, rot, fh, fv)
+                        else {
+                            return;
+                        };
+                        let final_bgra = if pending_marks.is_empty() {
+                            transformed
+                        } else {
+                            composite_annotations_onto_bgra(ow, oh, &transformed, &pending_marks)
+                        };
+                        match encode_bgra_to_png_bytes(ow, oh, &final_bgra) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                sink.push_toast(
+                                    crate::t!("screenshot.save_failed", error = err.to_string())
+                                        .into_owned(),
+                                );
+                                return;
+                            }
+                        }
+                    } else if let Some(raw) = fallback_png {
+                        raw
+                    } else {
+                        return;
+                    };
+                    match cbx_engine::write_bytes_atomic(&path, &png_bytes) {
+                        Ok(()) => {
+                            sink.push_toast(
+                                crate::t!("screenshot.saved_toast", name = file_name).into_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "pin sticker save PNG failed");
+                            sink.push_toast(
+                                crate::t!("screenshot.save_failed", error = err.to_string())
+                                    .into_owned(),
+                            );
+                        }
                     }
                 },
                 move |err| {
@@ -1049,6 +1088,7 @@ impl PinStickerView {
     ) {
         let key = ev.keystroke.key.as_str();
         let secondary = ev.keystroke.modifiers.secondary(cx);
+        let cmd_or_ctrl = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
         match key {
             "space" if !secondary => {
                 self.enter_or_toggle_annotation_editor(window, cx);
@@ -1094,7 +1134,7 @@ impl PinStickerView {
                 self.copy_primary_content(cx);
                 cx.stop_propagation();
             }
-            "0" if secondary => {
+            "0" if cmd_or_ctrl => {
                 self.reset_view(window, cx);
                 cx.stop_propagation();
             }
@@ -1169,6 +1209,7 @@ impl PinStickerView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        focus_raw_handle(&self.focus_handle, window, cx);
         if self.editing_annotations {
             if let Some(pt) = self
                 .event_pos_to_annotation_point(f32::from(ev.position.x), f32::from(ev.position.y))
@@ -1236,9 +1277,10 @@ impl PinStickerView {
     pub(super) fn handle_card_right_click(
         &mut self,
         ev: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        focus_raw_handle(&self.focus_handle, window, cx);
         let lx = (f32::from(ev.position.x) - PIN_WINDOW_MARGIN).max(4.0);
         let ly = (f32::from(ev.position.y) - PIN_WINDOW_MARGIN).max(4.0);
         self.context_menu_pos = Some((lx, ly));
