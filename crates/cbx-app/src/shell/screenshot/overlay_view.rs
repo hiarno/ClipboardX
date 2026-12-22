@@ -10,35 +10,29 @@ use std::sync::Arc;
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
-    DEFAULT_COLOR_PICKER_GRID_RADIUS, ResizeHandle, RgbColor, ScreenWindowRect, ScreenshotAction,
-    SelectionRect,
+    ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
 use cbx_platform_shared::annotation_raster::composite_annotations_for_preview_excluding;
-use cbx_platform_shared::screenshot_ops::{crop_bgra_region, hit_test_snap_window};
+use cbx_platform_shared::screenshot_ops::crop_bgra_region;
 use cbx_shell_fsm::{
-    AnnotationFsm, NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput,
-    ScreenshotState, SelectionDragOp,
+    AnnotationFsm, ScreenshotEffect, ScreenshotFsm, ScreenshotInput, ScreenshotState,
+    SelectionDragOp,
 };
-use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use cbx_ui_primitives::ThemePalette;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render,
-    ScrollDelta, ScrollEvent, Subscription, Window, div, hsla, img, px, rgb,
+    App, Context, Entity, FocusHandle, Focusable, Global, KeyBinding, MouseButton, ObjectFit,
+    Render, Subscription, Window, div, img, px,
 };
 
 use crate::focus_driver::{focus_raw_handle, focus_textarea};
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
-use crate::platform_bridge::primary_modifier_is_command;
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    ScreenshotCursorContext, accumulate_wheel_steps, compute_loupe_card_origin,
-    compute_virtual_text_box_metrics, format_color_copy_text, hit_test_resize_handle,
-    render_dim_mask_quads, resize_handle_cursor, resolve_screenshot_cursor, sample_loupe_grid,
+    ScreenshotCursorContext, hit_test_resize_handle, resolve_screenshot_cursor,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
-use crate::t;
 
 gpui_kit::actions!(cbx_screenshot_overlay, [ToggleLoupeColorFormat]);
 
@@ -66,14 +60,7 @@ fn ensure_screenshot_overlay_key_bindings(cx: &mut App) {
     ]);
 }
 
-const HANDLE_VISUAL_SIZE: f32 = 7.0;
-const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
-const LOUPE_GRID_CELL_PX: f32 = 10.0;
-const LOUPE_CARD_W: f32 = 152.0;
-const LOUPE_CARD_H: f32 = 148.0;
-const VIRTUAL_TEXT_BOX_MIN_W: f32 = 124.0;
-const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
-const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 3.0;
+pub(super) const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShapeSubTool {
@@ -120,18 +107,18 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) shape_mode: ShapeSubTool,
     pub(super) arrow_mode: ArrowSubTool,
     pub(super) mosaic_mode: MosaicSubTool,
-    annotating_active: bool,
-    text_input: Entity<TextareaState>,
-    editing_text_id: Option<u64>,
-    wheel_pixel_accum: f32,
+    pub(super) annotating_active: bool,
+    pub(super) text_input: Entity<TextareaState>,
+    pub(super) editing_text_id: Option<u64>,
+    pub(super) wheel_pixel_accum: f32,
     _text_input_sub: Subscription,
     pub(super) ocr_panel: OcrPanelState,
-    window_rects: Vec<ScreenWindowRect>,
-    fsm: ScreenshotFsm,
-    cursor_local: Option<(f32, f32)>,
-    rgb_mode: bool,
+    pub(super) window_rects: Vec<ScreenWindowRect>,
+    pub(super) fsm: ScreenshotFsm,
+    pub(super) cursor_local: Option<(f32, f32)>,
+    pub(super) rgb_mode: bool,
     emitted: bool,
-    focus_handle: FocusHandle,
+    pub(super) focus_handle: FocusHandle,
     on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
 }
 
@@ -228,7 +215,11 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn refresh_annotated_preview(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn refresh_annotated_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let Some(sel) = self.fsm.active_selection() else {
             return;
         };
@@ -264,7 +255,7 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn begin_text_editing(
+    pub(super) fn begin_text_editing(
         &mut self,
         id: u64,
         initial_text: &str,
@@ -528,7 +519,7 @@ impl ScreenshotOverlayView {
         self.apply_fsm_input(ScreenshotInput::CommitAction(action), window, cx);
     }
 
-    fn local_to_annotation_point(&self, lx: f32, ly: f32) -> Option<AnnotationPoint> {
+    pub(super) fn local_to_annotation_point(&self, lx: f32, ly: f32) -> Option<AnnotationPoint> {
         let sel = self.fsm.active_selection()?;
         let (sx, sy, _, _) = self.selection_to_local(sel);
         let scale = self.safe_scale();
@@ -664,7 +655,7 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn local_to_physical(&self, local_x: f32, local_y: f32) -> (i32, i32) {
+    pub(super) fn local_to_physical(&self, local_x: f32, local_y: f32) -> (i32, i32) {
         let scale = self.safe_scale();
         let px_x = self
             .frame
@@ -679,7 +670,7 @@ impl ScreenshotOverlayView {
         (px_x, px_y)
     }
 
-    fn selection_to_local(&self, rect: SelectionRect) -> (f32, f32, f32, f32) {
+    pub(super) fn selection_to_local(&self, rect: SelectionRect) -> (f32, f32, f32, f32) {
         let scale = self.safe_scale();
         let x = (rect.x.saturating_sub(self.frame.bounds.0)) as f32 / scale;
         let y = (rect.y.saturating_sub(self.frame.bounds.1)) as f32 / scale;
@@ -688,7 +679,7 @@ impl ScreenshotOverlayView {
         (x, y, w, h)
     }
 
-    fn emit_outcome(&mut self, outcome: ScreenshotOutcome) {
+    pub(super) fn emit_outcome(&mut self, outcome: ScreenshotOutcome) {
         if self.emitted {
             return;
         }
@@ -708,7 +699,7 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn apply_fsm_input(
+    pub(super) fn apply_fsm_input(
         &mut self,
         input: ScreenshotInput,
         window: &mut Window,
@@ -749,619 +740,6 @@ impl ScreenshotOverlayView {
             }
         }
         cx.notify();
-    }
-
-    fn handle_mouse_move(
-        &mut self,
-        ev: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.editing_text_id.is_none()
-            && !self.ocr_panel.is_open()
-            && !self.focus_handle.is_focused(window)
-        {
-            focus_raw_handle(&self.focus_handle, window, cx);
-        }
-        let lx = f32::from(ev.position.x);
-        let ly = f32::from(ev.position.y);
-        self.cursor_local = Some((lx, ly));
-        if self.annotating_active
-            && let Some(pt) = self.local_to_annotation_point(lx, ly)
-        {
-            self.annotations.pointer_move(pt);
-            self.refresh_annotated_preview(window, cx);
-            cx.notify();
-            return;
-        }
-        let pos = self.local_to_physical(lx, ly);
-        let snapped_window = hit_test_snap_window(&self.window_rects, pos, self.frame.bounds);
-        self.apply_fsm_input(
-            ScreenshotInput::PointerMove {
-                pos,
-                snapped_window,
-                shift_held: ev.modifiers.shift,
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn handle_mouse_down(
-        &mut self,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let lx = f32::from(ev.position.x);
-        let ly = f32::from(ev.position.y);
-        self.cursor_local = Some((lx, ly));
-
-        if self.editing_text_id.is_some() {
-            self.finish_text_editing(window, cx);
-        }
-
-        let pos = self.local_to_physical(lx, ly);
-        let hit_radius_phys = (HANDLE_HIT_RADIUS_LOGICAL * self.safe_scale()).round() as i32;
-        let hit_handle = matches!(
-            self.fsm.state(),
-            ScreenshotState::Selected { drag: None, .. }
-        )
-        .then(|| {
-            self.fsm
-                .active_selection()
-                .and_then(|sel| hit_test_resize_handle(sel, pos, hit_radius_phys))
-        })
-        .flatten();
-        let resize_takes_priority = hit_handle.is_some();
-
-        if !resize_takes_priority
-            && matches!(
-                self.fsm.state(),
-                ScreenshotState::Selected { drag: None, .. }
-            )
-            && let Some(pt) = self.local_to_annotation_point(lx, ly)
-        {
-            // Text tool opens an empty virtual text input box (or re-edits an existing text mark).
-            // `window.prevent_default()` + `cx.stop_propagation()` stop the outer root element's
-            // `.track_focus(&self.focus_handle)` mouse handler from stealing focus back from Input.
-            if self.annotations.tool == AnnotationTool::Text {
-                if let Some(existing_id) = self.annotations.hit_test_text_item(pt)
-                    && let Some((_, existing_text, existing_color, existing_fs)) =
-                        self.annotations.text_item_by_id(existing_id)
-                {
-                    let copied = existing_text.to_owned();
-                    self.annotations.selected_id = Some(existing_id);
-                    self.annotations.color = existing_color;
-                    self.annotations.font_size = existing_fs;
-                    self.begin_text_editing(existing_id, &copied, window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
-                }
-                self.annotations.pointer_down(pt);
-                if let Some(new_id) = self.annotations.selected_id {
-                    self.begin_text_editing(new_id, "", window, cx);
-                }
-                window.prevent_default();
-                cx.stop_propagation();
-                return;
-            }
-
-            let wants_annotation = self.annotations.tool != AnnotationTool::Select
-                || (!self.annotations.items.is_empty()
-                    && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
-                        || self.annotations.hit_test_item(pt).is_some()));
-            if wants_annotation {
-                self.annotating_active = true;
-                self.annotations.pointer_down(pt);
-                self.refresh_annotated_preview(window, cx);
-                cx.notify();
-                return;
-            }
-        }
-        if ev.click_count >= 2 {
-            self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, window, cx);
-            return;
-        }
-        self.apply_fsm_input(
-            ScreenshotInput::PointerDown {
-                pos,
-                hit_handle,
-                shift_held: ev.modifiers.shift,
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn handle_mouse_up(
-        &mut self,
-        ev: &MouseUpEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let lx = f32::from(ev.position.x);
-        let ly = f32::from(ev.position.y);
-        self.cursor_local = Some((lx, ly));
-        if self.annotating_active {
-            self.annotating_active = false;
-            self.annotations.pointer_up();
-            self.refresh_annotated_preview(window, cx);
-            cx.notify();
-            return;
-        }
-        let pos = self.local_to_physical(lx, ly);
-        self.apply_fsm_input(
-            ScreenshotInput::PointerUp {
-                pos,
-                shift_held: ev.modifiers.shift,
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn handle_right_mouse_down(
-        &mut self,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let lx = f32::from(ev.position.x);
-        let ly = f32::from(ev.position.y);
-        self.cursor_local = Some((lx, ly));
-        let pos = self.local_to_physical(lx, ly);
-
-        let inside_selection = matches!(self.fsm.state(), ScreenshotState::Selected { .. })
-            && self
-                .fsm
-                .active_selection()
-                .is_some_and(|sel| sel.contains_point(pos.0, pos.1));
-
-        if !inside_selection {
-            self.trigger_cancel(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        if self.annotations.draft.is_some() && self.annotations.cancel_draft() {
-            self.refresh_annotated_preview(window, cx);
-            cx.notify();
-            cx.stop_propagation();
-        }
-    }
-
-    fn consume_scroll_wheel(
-        &mut self,
-        ev: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        let editing = self.editing_text_id.is_some();
-        if !editing
-            && self.annotations.tool == AnnotationTool::Select
-            && !self.annotations.has_scalable_selection()
-        {
-            return false;
-        }
-        let (lines_y, pixels_y) = match ev.delta {
-            ScrollDelta::Lines(d) => (Some(d.y), None),
-            ScrollDelta::Pixels(d) => (None, Some(f32::from(d.y))),
-        };
-        let steps = accumulate_wheel_steps(&mut self.wheel_pixel_accum, lines_y, pixels_y);
-        if steps.abs() >= 1.0 {
-            self.step_tool_size(steps, window, cx);
-        }
-        editing || steps.abs() >= 1.0
-    }
-
-    fn handle_key_down(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let key = ev.keystroke.key.as_str();
-        let primary_mod = if primary_modifier_is_command() {
-            ev.keystroke.modifiers.platform
-        } else {
-            ev.keystroke.modifiers.control
-        };
-
-        // While the virtual text input box is active, only intercept Escape to commit & exit;
-        // `TextareaState::submit_on_enter(true)` routes plain Enter to commit and Shift+Enter to newline.
-        if self.editing_text_id.is_some() {
-            if key == "escape" {
-                self.finish_text_editing(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
-
-        if self.handle_ocr_panel_key_down(key, primary_mod, window, cx) {
-            return;
-        }
-
-        match key {
-            "z" | "Z" if primary_mod && ev.keystroke.modifiers.shift => {
-                self.trigger_redo(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            "z" | "Z" if primary_mod => {
-                self.trigger_undo(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            "backspace" | "delete" if self.annotations.selected_id.is_some() => {
-                if self.annotations.delete_selected() {
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-                return;
-            }
-            _ => {}
-        }
-
-        match key {
-            "escape" => {
-                self.apply_fsm_input(ScreenshotInput::EscapePressed, window, cx);
-                cx.stop_propagation();
-            }
-            "enter" => {
-                self.trigger_commit(ScreenshotAction::Copy, window, cx);
-                cx.stop_propagation();
-            }
-            "t" | "T" => {
-                self.trigger_commit(ScreenshotAction::Pin, window, cx);
-                cx.stop_propagation();
-            }
-            "o" | "O" => {
-                self.start_inline_ocr(window, cx);
-                cx.stop_propagation();
-            }
-            "s" | "S" if primary_mod => {
-                self.trigger_commit(ScreenshotAction::Save, window, cx);
-                cx.stop_propagation();
-            }
-            "c" | "C" if !primary_mod => {
-                if let Some((lx, ly)) = self.cursor_local
-                    && let Some((_, center)) =
-                        sample_loupe_grid(&self.frame, lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)
-                {
-                    let text = format_color_copy_text(center, self.rgb_mode);
-                    self.emit_outcome(ScreenshotOutcome::ColorPicked { text });
-                    cx.stop_propagation();
-                }
-            }
-            "=" | "+"
-                if !primary_mod
-                    && !ev.keystroke.modifiers.control
-                    && self.annotations.has_scalable_selection() =>
-            {
-                if self.annotations.scale_selected_item(1.0) {
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            "-" if !primary_mod
-                && !ev.keystroke.modifiers.control
-                && self.annotations.has_scalable_selection() =>
-            {
-                if self.annotations.scale_selected_item(-1.0) {
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            "up" | "down" | "left" | "right" => {
-                let direction = match key {
-                    "up" => NudgeDirection::Up,
-                    "down" => NudgeDirection::Down,
-                    "left" => NudgeDirection::Left,
-                    _ => NudgeDirection::Right,
-                };
-                self.apply_fsm_input(
-                    ScreenshotInput::ArrowNudge {
-                        direction,
-                        shift_held: ev.keystroke.modifiers.shift,
-                    },
-                    window,
-                    cx,
-                );
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
-    }
-
-    fn render_dim_mask(
-        &self,
-        disp_w: f32,
-        disp_h: f32,
-        active_rect: Option<SelectionRect>,
-    ) -> Vec<AnyElement> {
-        render_dim_mask_quads(
-            disp_w,
-            disp_h,
-            active_rect.map(|r| self.selection_to_local(r)),
-        )
-    }
-
-    fn render_selection_chrome(
-        &self,
-        rect: SelectionRect,
-        show_handles: bool,
-        palette: &ThemePalette,
-    ) -> Vec<AnyElement> {
-        let (x, y, w, h) = self.selection_to_local(rect);
-        let mut els: Vec<AnyElement> = Vec::with_capacity(11);
-
-        els.push(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .border_1()
-                .border_color(palette.accent_blue)
-                .into_any_element(),
-        );
-
-        let badge_y = if y >= 26.0 { y - 24.0 } else { y + 6.0 };
-        let badge_x = x.max(6.0);
-        els.push(
-            div()
-                .absolute()
-                .left(px(badge_x))
-                .top(px(badge_y))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .bg(hsla(0.0, 0.0, 0.08, 0.86))
-                .font_family(mono_font_family())
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xF8FAFC))
-                .child(format!("{} × {}", rect.width, rect.height))
-                .into_any_element(),
-        );
-
-        if show_handles {
-            let half = HANDLE_VISUAL_SIZE * 0.5;
-            let mid_x = x + w * 0.5;
-            let mid_y = y + h * 0.5;
-            let coords = [
-                (x, y),
-                (mid_x, y),
-                (x + w, y),
-                (x + w, mid_y),
-                (x + w, y + h),
-                (mid_x, y + h),
-                (x, y + h),
-                (x, mid_y),
-            ];
-            for (handle, (hx, hy)) in ResizeHandle::ALL.iter().copied().zip(coords) {
-                els.push(
-                    div()
-                        .absolute()
-                        .left(px(hx - half))
-                        .top(px(hy - half))
-                        .w(px(HANDLE_VISUAL_SIZE))
-                        .h(px(HANDLE_VISUAL_SIZE))
-                        .rounded(px(1.5))
-                        .bg(rgb(0xFFFFFF))
-                        .border_1()
-                        .border_color(palette.accent_blue)
-                        .cursor(resize_handle_cursor(handle))
-                        .into_any_element(),
-                );
-            }
-        }
-
-        els
-    }
-
-    fn render_virtual_text_input_box(
-        &self,
-        selection: SelectionRect,
-        palette: &ThemePalette,
-        cx: &Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        let id = self.editing_text_id?;
-        let (pos, _, color, font_size) = self.annotations.text_item_by_id(id)?;
-        let (sx, sy, sw, _sh) = self.selection_to_local(selection);
-        let scale = self.safe_scale();
-        let font_px = (font_size / scale).clamp(10.0, 72.0);
-        let line_px = (font_px * 1.35).max(font_px + 4.0);
-        let box_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
-        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y).max(sy);
-        let max_w = ((sx + sw) - box_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
-
-        let (box_w, text_h, box_h) = compute_virtual_text_box_metrics(
-            &self.text_input.read(cx).value(),
-            font_px,
-            line_px,
-            VIRTUAL_TEXT_BOX_MIN_W,
-            max_w,
-            VIRTUAL_TEXT_BOX_PAD_Y,
-        );
-        let text_ink = rgb(color.to_hex_u32());
-        let box_bg = if color == AnnotationColor::WHITE {
-            hsla(0.0, 0.0, 0.06, 0.28)
-        } else {
-            hsla(0.0, 0.0, 1.0, 0.14)
-        };
-
-        let view_weak = cx.entity().downgrade();
-        Some(
-            div()
-                .id("screenshot-text-input-box")
-                .debug_selector(|| "screenshot-text-input-box".to_owned())
-                .occlude()
-                .absolute()
-                .left(px(box_x))
-                .top(px(box_y))
-                .w(px(box_w))
-                .min_h(px(box_h))
-                .px(px(VIRTUAL_TEXT_BOX_PAD_X))
-                .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
-                .rounded(px(4.0))
-                .bg(box_bg)
-                .border_1()
-                .border_color(palette.accent_blue)
-                .shadow(palette.popover_shadows())
-                .cursor_text()
-                .flex()
-                .items_start()
-                .font_family(ui_font_family())
-                .text_size(px(font_px))
-                .line_height(px(line_px))
-                .text_color(text_ink)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(
-                    gpui_kit::canvas(
-                        |_, _, _| {},
-                        move |_, _, window, _| {
-                            let view = view_weak.clone();
-                            window.on_mouse_event(move |ev: &ScrollEvent, phase, win, cx| {
-                                if phase == gpui_kit::DispatchPhase::Capture
-                                    && view.upgrade().is_some_and(|e| {
-                                        e.update(cx, |this, cx| {
-                                            this.consume_scroll_wheel(ev, win, cx)
-                                        })
-                                    })
-                                {
-                                    cx.stop_propagation();
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .size_0(),
-                )
-                .child(
-                    div().w_full().min_w_0().child(textarea_shield(
-                        "screenshot-text-input-shield",
-                        Textarea::new(&self.text_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(px(text_h))
-                            .p_0()
-                            .font_family(ui_font_family())
-                            .text_size(px(font_px))
-                            .line_height(px(line_px))
-                            .text_color(text_ink)
-                            .into_any_element(),
-                    )),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_loupe(&self, disp_w: f32, disp_h: f32) -> Option<AnyElement> {
-        let (lx, ly) = self.cursor_local?;
-        let (grid, center) =
-            sample_loupe_grid(&self.frame, lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)?;
-        let side = grid.side_len as usize;
-        let center_idx = side / 2;
-
-        let (card_x, card_y) =
-            compute_loupe_card_origin(lx, ly, disp_w, disp_h, LOUPE_CARD_W, LOUPE_CARD_H);
-
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .rounded(px(6.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(hsla(0.0, 0.0, 1.0, 0.25));
-
-        for row in 0..side {
-            let mut row_el = div().flex().flex_row();
-            for col in 0..side {
-                let c = grid
-                    .pixels
-                    .get(row.saturating_mul(side).saturating_add(col))
-                    .copied()
-                    .unwrap_or_else(|| RgbColor::new(0, 0, 0));
-                let packed = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-                let is_center = row == center_idx && col == center_idx;
-                let mut cell = div()
-                    .w(px(LOUPE_GRID_CELL_PX))
-                    .h(px(LOUPE_GRID_CELL_PX))
-                    .bg(rgb(packed));
-                if is_center {
-                    cell = cell.border_1().border_color(rgb(0xFFFFFF));
-                }
-                row_el = row_el.child(cell);
-            }
-            rows = rows.child(row_el);
-        }
-
-        let color_text = format_color_copy_text(center, self.rgb_mode);
-        let swatch_rgb =
-            (u32::from(center.r) << 16) | (u32::from(center.g) << 8) | u32::from(center.b);
-
-        Some(
-            div()
-                .id("screenshot-loupe")
-                .absolute()
-                .left(px(card_x))
-                .top(px(card_y))
-                .w(px(LOUPE_CARD_W))
-                .p(px(6.0))
-                .rounded(px(10.0))
-                .bg(hsla(0.0, 0.0, 0.08, 0.88))
-                .border_1()
-                .border_color(hsla(0.0, 0.0, 1.0, 0.14))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(5.0))
-                .child(rows)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .w(px(10.0))
-                                .h(px(10.0))
-                                .rounded(px(3.0))
-                                .bg(rgb(swatch_rgb))
-                                .border_1()
-                                .border_color(hsla(0.0, 0.0, 1.0, 0.35)),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xF8FAFC))
-                                .child(color_text),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(ui_font_family())
-                        .text_size(px(9.0))
-                        .whitespace_nowrap()
-                        .text_color(hsla(0.0, 0.0, 0.82, 0.85))
-                        .child(t!("screenshot.loupe_copy_hint").into_owned()),
-                )
-                .debug_selector(|| "screenshot-loupe".to_owned())
-                .into_any_element(),
-        )
     }
 }
 

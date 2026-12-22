@@ -3,6 +3,8 @@
 pub mod actions;
 mod ocr_overlay;
 mod ocr_panel;
+mod overlay_input;
+mod overlay_render;
 pub mod overlay_view;
 #[cfg(test)]
 mod tests;

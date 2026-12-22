@@ -1,0 +1,313 @@
+//! Overlay chrome, virtual text input box, and pixel magnifier loupe render helpers for
+//! [`ScreenshotOverlayView`].
+
+use cbx_model::{
+    AnnotationColor, DEFAULT_COLOR_PICKER_GRID_RADIUS, ResizeHandle, RgbColor, SelectionRect,
+};
+use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
+use gpui_kit::component::input::Textarea;
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, ScrollEvent, div, hsla, px, rgb};
+
+use crate::shell::screenshot::actions::{
+    compute_loupe_card_origin, compute_virtual_text_box_metrics, format_color_copy_text,
+    render_dim_mask_quads, resize_handle_cursor, sample_loupe_grid,
+};
+use crate::shell::screenshot::overlay_view::ScreenshotOverlayView;
+use crate::t;
+
+const HANDLE_VISUAL_SIZE: f32 = 7.0;
+const LOUPE_GRID_CELL_PX: f32 = 10.0;
+const LOUPE_CARD_W: f32 = 152.0;
+const LOUPE_CARD_H: f32 = 148.0;
+const VIRTUAL_TEXT_BOX_MIN_W: f32 = 124.0;
+const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
+const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 3.0;
+
+impl ScreenshotOverlayView {
+    pub(super) fn render_dim_mask(
+        &self,
+        disp_w: f32,
+        disp_h: f32,
+        active_rect: Option<SelectionRect>,
+    ) -> Vec<AnyElement> {
+        render_dim_mask_quads(
+            disp_w,
+            disp_h,
+            active_rect.map(|r| self.selection_to_local(r)),
+        )
+    }
+
+    pub(super) fn render_selection_chrome(
+        &self,
+        rect: SelectionRect,
+        show_handles: bool,
+        palette: &ThemePalette,
+    ) -> Vec<AnyElement> {
+        let (x, y, w, h) = self.selection_to_local(rect);
+        let mut els: Vec<AnyElement> = Vec::with_capacity(11);
+
+        els.push(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .border_1()
+                .border_color(palette.accent_blue)
+                .into_any_element(),
+        );
+
+        let badge_y = if y >= 26.0 { y - 24.0 } else { y + 6.0 };
+        let badge_x = x.max(6.0);
+        els.push(
+            div()
+                .absolute()
+                .left(px(badge_x))
+                .top(px(badge_y))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(hsla(0.0, 0.0, 0.08, 0.86))
+                .font_family(mono_font_family())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xF8FAFC))
+                .child(format!("{} × {}", rect.width, rect.height))
+                .into_any_element(),
+        );
+
+        if show_handles {
+            let half = HANDLE_VISUAL_SIZE * 0.5;
+            let mid_x = x + w * 0.5;
+            let mid_y = y + h * 0.5;
+            let coords = [
+                (x, y),
+                (mid_x, y),
+                (x + w, y),
+                (x + w, mid_y),
+                (x + w, y + h),
+                (mid_x, y + h),
+                (x, y + h),
+                (x, mid_y),
+            ];
+            for (handle, (hx, hy)) in ResizeHandle::ALL.iter().copied().zip(coords) {
+                els.push(
+                    div()
+                        .absolute()
+                        .left(px(hx - half))
+                        .top(px(hy - half))
+                        .w(px(HANDLE_VISUAL_SIZE))
+                        .h(px(HANDLE_VISUAL_SIZE))
+                        .rounded(px(1.5))
+                        .bg(rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(palette.accent_blue)
+                        .cursor(resize_handle_cursor(handle))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        els
+    }
+
+    pub(super) fn render_virtual_text_input_box(
+        &self,
+        selection: SelectionRect,
+        palette: &ThemePalette,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let id = self.editing_text_id?;
+        let (pos, _, color, font_size) = self.annotations.text_item_by_id(id)?;
+        let (sx, sy, sw, _sh) = self.selection_to_local(selection);
+        let scale = self.safe_scale();
+        let font_px = (font_size / scale).clamp(10.0, 72.0);
+        let line_px = (font_px * 1.35).max(font_px + 4.0);
+        let box_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
+        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y).max(sy);
+        let max_w = ((sx + sw) - box_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
+
+        let (box_w, text_h, box_h) = compute_virtual_text_box_metrics(
+            &self.text_input.read(cx).value(),
+            font_px,
+            line_px,
+            VIRTUAL_TEXT_BOX_MIN_W,
+            max_w,
+            VIRTUAL_TEXT_BOX_PAD_Y,
+        );
+        let text_ink = rgb(color.to_hex_u32());
+        let box_bg = if color == AnnotationColor::WHITE {
+            hsla(0.0, 0.0, 0.06, 0.28)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.14)
+        };
+
+        let view_weak = cx.entity().downgrade();
+        Some(
+            div()
+                .id("screenshot-text-input-box")
+                .debug_selector(|| "screenshot-text-input-box".to_owned())
+                .occlude()
+                .absolute()
+                .left(px(box_x))
+                .top(px(box_y))
+                .w(px(box_w))
+                .min_h(px(box_h))
+                .px(px(VIRTUAL_TEXT_BOX_PAD_X))
+                .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
+                .rounded(px(4.0))
+                .bg(box_bg)
+                .border_1()
+                .border_color(palette.accent_blue)
+                .shadow(palette.popover_shadows())
+                .cursor_text()
+                .flex()
+                .items_start()
+                .font_family(ui_font_family())
+                .text_size(px(font_px))
+                .line_height(px(line_px))
+                .text_color(text_ink)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    gpui_kit::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let view = view_weak.clone();
+                            window.on_mouse_event(move |ev: &ScrollEvent, phase, win, cx| {
+                                if phase == gpui_kit::DispatchPhase::Capture
+                                    && view.upgrade().is_some_and(|e| {
+                                        e.update(cx, |this, cx| {
+                                            this.consume_scroll_wheel(ev, win, cx)
+                                        })
+                                    })
+                                {
+                                    cx.stop_propagation();
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+                .child(
+                    div().w_full().min_w_0().child(textarea_shield(
+                        "screenshot-text-input-shield",
+                        Textarea::new(&self.text_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(text_h))
+                            .p_0()
+                            .font_family(ui_font_family())
+                            .text_size(px(font_px))
+                            .line_height(px(line_px))
+                            .text_color(text_ink)
+                            .into_any_element(),
+                    )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_loupe(&self, disp_w: f32, disp_h: f32) -> Option<AnyElement> {
+        let (lx, ly) = self.cursor_local?;
+        let (grid, center) =
+            sample_loupe_grid(&self.frame, lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)?;
+        let side = grid.side_len as usize;
+        let center_idx = side / 2;
+
+        let (card_x, card_y) =
+            compute_loupe_card_origin(lx, ly, disp_w, disp_h, LOUPE_CARD_W, LOUPE_CARD_H);
+
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(0.0, 0.0, 1.0, 0.25));
+
+        for row in 0..side {
+            let mut row_el = div().flex().flex_row();
+            for col in 0..side {
+                let c = grid
+                    .pixels
+                    .get(row.saturating_mul(side).saturating_add(col))
+                    .copied()
+                    .unwrap_or_else(|| RgbColor::new(0, 0, 0));
+                let packed = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                let is_center = row == center_idx && col == center_idx;
+                let mut cell = div()
+                    .w(px(LOUPE_GRID_CELL_PX))
+                    .h(px(LOUPE_GRID_CELL_PX))
+                    .bg(rgb(packed));
+                if is_center {
+                    cell = cell.border_1().border_color(rgb(0xFFFFFF));
+                }
+                row_el = row_el.child(cell);
+            }
+            rows = rows.child(row_el);
+        }
+
+        let color_text = format_color_copy_text(center, self.rgb_mode);
+        let swatch_rgb =
+            (u32::from(center.r) << 16) | (u32::from(center.g) << 8) | u32::from(center.b);
+
+        Some(
+            div()
+                .id("screenshot-loupe")
+                .absolute()
+                .left(px(card_x))
+                .top(px(card_y))
+                .w(px(LOUPE_CARD_W))
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(hsla(0.0, 0.0, 0.08, 0.88))
+                .border_1()
+                .border_color(hsla(0.0, 0.0, 1.0, 0.14))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(5.0))
+                .child(rows)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(swatch_rgb))
+                                .border_1()
+                                .border_color(hsla(0.0, 0.0, 1.0, 0.35)),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xF8FAFC))
+                                .child(color_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(ui_font_family())
+                        .text_size(px(9.0))
+                        .whitespace_nowrap()
+                        .text_color(hsla(0.0, 0.0, 0.82, 0.85))
+                        .child(t!("screenshot.loupe_copy_hint").into_owned()),
+                )
+                .debug_selector(|| "screenshot-loupe".to_owned())
+                .into_any_element(),
+        )
+    }
+}
