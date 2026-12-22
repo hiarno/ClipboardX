@@ -200,6 +200,55 @@ pub(crate) fn hit_test_resize_handle(
     None
 }
 
+/// Computes local logical `(x, y)` origin for the floating color loupe card beside `(lx, ly)`,
+/// flipping to the opposite side when near the right or bottom edge of `(disp_w, disp_h)`.
+pub(crate) fn compute_loupe_card_origin(
+    lx: f32,
+    ly: f32,
+    disp_w: f32,
+    disp_h: f32,
+    card_w: f32,
+    card_h: f32,
+) -> (f32, f32) {
+    let offset = 18.0;
+    let card_x = if lx + offset + card_w + 8.0 <= disp_w {
+        lx + offset
+    } else {
+        (lx - offset - card_w).max(8.0)
+    };
+    let card_y = if ly + offset + card_h + 8.0 <= disp_h {
+        ly + offset
+    } else {
+        (ly - offset - card_h).max(8.0)
+    };
+    (card_x, card_y)
+}
+
+/// Computes logical `(width, text_height, box_height)` for the multi-line virtual text input box.
+pub(crate) fn compute_virtual_text_box_metrics(
+    live_text: &str,
+    font_px: f32,
+    line_px: f32,
+    min_w: f32,
+    max_w: f32,
+    pad_y: f32,
+) -> (f32, f32, f32) {
+    let mut max_line_units = 0.0_f32;
+    let mut line_count = 0usize;
+    for line in live_text.split('\n') {
+        line_count += 1;
+        let units: f32 = line
+            .chars()
+            .map(|c| if c.is_ascii() { 0.65 } else { 1.15 })
+            .sum();
+        max_line_units = max_line_units.max(units);
+    }
+    let box_w = (max_line_units * font_px + 36.0).max(min_w).min(max_w);
+    let text_h = line_count.max(1) as f32 * line_px;
+    let box_h = text_h + pad_y * 2.0 + 4.0;
+    (box_w, text_h, box_h)
+}
+
 /// Computes local logical `(x, y)` origin for the floating screenshot action toolbar, placing it
 /// below `selection` by default and flipping above when near the bottom edge of `display_bounds`.
 pub(crate) fn compute_toolbar_position(

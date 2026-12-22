@@ -243,8 +243,17 @@ impl ShellController {
     }
 
     pub(super) fn handle_tray_action(&mut self, action: TrayAction, cx: &mut App) {
-        match action {
-            TrayAction::ShowOrHide => {
+        let resolved = match action {
+            TrayAction::PrimaryClick => {
+                match self.runtime.snapshot_config().portable.tray_click_action {
+                    cbx_model::TrayClickAction::StartScreenshot => TrayAction::StartScreenshot,
+                    cbx_model::TrayClickAction::ShowPanel => TrayAction::ShowOrHide,
+                }
+            }
+            other => other,
+        };
+        match resolved {
+            TrayAction::PrimaryClick | TrayAction::ShowOrHide => {
                 self.close_tray_menu(cx);
                 let is_full_visible_and_active = !self.main_window_hidden
                     && (self.last_window_focused || self.awaiting_initial_focus)

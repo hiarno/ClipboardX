@@ -117,7 +117,7 @@ impl TrayController for MacosTrayController {
                 && matches!(button_state, MouseButtonState::Up)
                 && matches!(button, MouseButton::Left)
             {
-                return Some(TrayAction::ShowOrHide);
+                return Some(TrayAction::PrimaryClick);
             }
         }
         None

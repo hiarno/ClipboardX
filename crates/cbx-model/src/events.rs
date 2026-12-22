@@ -34,6 +34,7 @@ pub enum SimulatedKey {
 /// Actions triggered from the system tray icon, native OS tray menu, or custom GPUI tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    PrimaryClick,
     ShowOrHide,
     OpenMenu { x: i32, y: i32 },
     StartScreenshot,

@@ -334,7 +334,7 @@ mod win_impl {
             return None;
         }
         match button {
-            MouseButton::Left => Some(TrayAction::ShowOrHide),
+            MouseButton::Left => Some(TrayAction::PrimaryClick),
             MouseButton::Right => Some(TrayAction::OpenMenu {
                 x: phys_x.round() as i32,
                 y: phys_y.round() as i32,
@@ -1127,7 +1127,7 @@ mod tests {
         );
         assert_eq!(
             win_impl::map_tray_click_event(MouseButton::Left, MouseButtonState::Up, 10.0, 20.0),
-            Some(TrayAction::ShowOrHide)
+            Some(TrayAction::PrimaryClick)
         );
         assert_eq!(
             win_impl::map_tray_click_event(MouseButton::Right, MouseButtonState::Up, 120.6, 879.4),

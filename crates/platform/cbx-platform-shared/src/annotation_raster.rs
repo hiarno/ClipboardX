@@ -1017,13 +1017,22 @@ fn draw_text_ab_glyph(
     let scale = PxScale::from(font_size.clamp(8.0, 120.0));
     let scaled_primary = font.as_scaled(scale);
     let scaled_fallback = fallback_font.map(|f| f.as_scaled(scale));
-    let baseline = origin_y + scaled_primary.ascent();
+    let line_height = (font_size.clamp(8.0, 120.0) * 1.35).max(font_size.clamp(8.0, 120.0) + 4.0);
+    let mut baseline = origin_y + scaled_primary.ascent();
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
 
     let mut cursor_x = origin_x;
     for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            cursor_x = origin_x;
+            baseline += line_height;
+            continue;
+        }
         let primary_id = scaled_primary.glyph_id(ch);
         let (use_font, glyph_id, advance) = if primary_id.0 != 0 {
             (font, primary_id, scaled_primary.h_advance(primary_id))
@@ -1431,5 +1440,53 @@ mod tests {
         let without_text =
             composite_annotations_for_preview_excluding(100, 60, &src, &[mark], Some(42), Some(42));
         assert_eq!(without_text, src);
+    }
+
+    #[test]
+    fn multiline_text_annotation_renders_second_line_below_first_line() {
+        let w = 140u32;
+        let h = 100u32;
+        let src = vec![240u8; (w * h * 4) as usize];
+        let single = AnnotationItem {
+            id: 1,
+            kind: AnnotationKind::Text {
+                pos: AnnotationPoint::new(10.0, 10.0),
+                text: "Hello".to_owned(),
+                color: AnnotationColor::RED,
+                font_size: 20.0,
+            },
+        };
+        let multi = AnnotationItem {
+            id: 2,
+            kind: AnnotationKind::Text {
+                pos: AnnotationPoint::new(10.0, 10.0),
+                text: "Hello\nWorld".to_owned(),
+                color: AnnotationColor::RED,
+                font_size: 20.0,
+            },
+        };
+        let out_single = composite_annotations_onto_bgra(w, h, &src, &[single]);
+        let out_multi = composite_annotations_onto_bgra(w, h, &src, &[multi]);
+
+        // Second line starts at y = 10 + 27 = 37; rows 38..62 must stay untouched in single-line
+        // output and contain painted pixels in multi-line output.
+        let mut second_line_diff = 0usize;
+        for y in 38..62 {
+            for x in 10..100 {
+                let idx = (y * w as usize + x) * 4;
+                assert_eq!(
+                    &out_single[idx..idx + 3],
+                    &src[idx..idx + 3],
+                    "single-line text must not paint second-line band"
+                );
+                if out_multi[idx..idx + 3] != src[idx..idx + 3] {
+                    second_line_diff += 1;
+                }
+            }
+        }
+        assert!(
+            second_line_diff > 20,
+            "multi-line text must paint glyphs on the second line, diff={second_line_diff}"
+        );
     }
 }

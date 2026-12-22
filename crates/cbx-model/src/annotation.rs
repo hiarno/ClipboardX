@@ -524,8 +524,15 @@ impl AnnotationItem {
                 font_size,
                 ..
             } => {
-                let w = (text.chars().count().max(2) as f32 * font_size * 0.65).max(48.0);
-                let h = (*font_size * 1.45).max(22.0);
+                let mut max_cols = 2usize;
+                let mut line_count = 0usize;
+                for line in text.split('\n') {
+                    line_count += 1;
+                    max_cols = max_cols.max(line.chars().count());
+                }
+                let line_height = (*font_size * 1.35).max(*font_size + 4.0);
+                let w = (max_cols as f32 * font_size * 0.65).max(48.0);
+                let h = (line_count.max(1) as f32 * line_height).max(22.0);
                 AnnotationRect {
                     x: pos.x,
                     y: pos.y,

@@ -1081,3 +1081,144 @@ fn headless_screenshot_selection_shows_loupe_and_moves_with_drag(cx: &mut TestAp
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_text_shift_enter_newline_and_wheel_font_zoom(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_text_multiline_zoom");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(640, 480);
+    let snap_rect = SelectionRect::new(40, 30, 460, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 77,
+        owner_app: Some("TextApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let win = cx.open_window(size(px(640.0), px(480.0)), move |window, cx| {
+        ScreenshotOverlayView::new(runtime, frame, window_rects, Rc::new(|_| {}), window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("headless screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(220.0), px(150.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(220.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(220.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let text_btn = vcx
+        .debug_bounds("ss-tool-text")
+        .expect("missing ss-tool-text button");
+    let text_btn_center = point(
+        text_btn.origin.x + text_btn.size.width * 0.5,
+        text_btn.origin.y + text_btn.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(text_btn_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(text_btn_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let click_pt = point(px(160.0), px(120.0));
+    vcx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    assert!(vcx.read_entity(&view, |v, _| v.editing_text_id().is_some()));
+
+    let read_font_size = |vcx: &gpui_kit::VisualTestContext| -> f32 {
+        vcx.read_entity(&view, |v, _| {
+            v.annotation_items()
+                .iter()
+                .find_map(|it| match it.kind {
+                    AnnotationKind::Text { font_size, .. } => Some(font_size),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
+        })
+    };
+    let initial_fs = read_font_size(&vcx);
+    assert!(initial_fs > 0.0);
+
+    // Type line 1, press Shift+Enter to insert a newline, then type line 2.
+    vcx.simulate_keystrokes("A B");
+    vcx.simulate_keystrokes("shift-enter");
+    vcx.simulate_keystrokes("C D");
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.read_entity(&view, |v, _| v.editing_text_id().is_some()),
+        "Shift+Enter must keep editing active instead of committing"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, cx| v.text_input_value(cx)),
+        "AB\nCD",
+        "Shift+Enter must insert a newline inside the screenshot text editor"
+    );
+
+    // Scroll wheel up over the active text input box -> increases font size while staying focused.
+    let box_bounds = vcx
+        .debug_bounds("screenshot-text-input-box")
+        .expect("missing active text input box");
+    let box_center = point(
+        box_bounds.origin.x + box_bounds.size.width * 0.5,
+        box_bounds.origin.y + box_bounds.size.height * 0.5,
+    );
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: box_center,
+        delta: gpui_kit::ScrollDelta::Lines(point(0.0, 2.0)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    vcx.run_until_parked();
+    let larger_fs = read_font_size(&vcx);
+    assert!(
+        larger_fs > initial_fs,
+        "scrolling wheel up while typing must increase font size ({initial_fs} -> {larger_fs})"
+    );
+
+    // Scroll wheel down -> shrinks font size.
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: box_center,
+        delta: gpui_kit::ScrollDelta::Lines(point(0.0, -2.0)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    vcx.run_until_parked();
+    let shrunk_fs = read_font_size(&vcx);
+    assert!(
+        shrunk_fs < larger_fs,
+        "scrolling wheel down while typing must decrease font size ({larger_fs} -> {shrunk_fs})"
+    );
+
+    // Plain Enter commits the multi-line text annotation.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.editing_text_id().is_none()));
+    let committed = vcx.read_entity(&view, |v, _| {
+        v.annotation_items().iter().find_map(|it| match &it.kind {
+            AnnotationKind::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(committed.as_deref(), Some("AB\nCD"));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

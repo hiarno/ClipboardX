@@ -82,6 +82,16 @@ pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
         && (0.0..=200.0).contains(&width_pts)
 }
 
+/// Filters fallback `AXFocusedUIElement` frame rectangles (for Electron/Web/custom text fields
+/// that omit `AXBoundsForRange`) so compact input fields are accepted while giant containers are rejected.
+pub fn is_valid_ax_input_fallback_size(width_pts: f64, height_pts: f64) -> bool {
+    width_pts.is_finite()
+        && height_pts.is_finite()
+        && width_pts > 0.0
+        && width_pts <= 2000.0
+        && (8.0..=160.0).contains(&height_pts)
+}
+
 static COMPANION_UI_PID: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(any(target_os = "macos", test))]
@@ -207,8 +217,8 @@ mod macos_impl {
         COMPANION_UI_PID, MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
         compute_hover_popup_outer_frame_phys, current_companion_ui_pid, is_clipboardx_family_pid,
         is_macos_target_ready_for_paste_with_companion, is_valid_ax_caret_size,
-        macos_popup_uses_native_window_shadow, popup_collection_behavior,
-        validate_macos_restore_outcome,
+        is_valid_ax_input_fallback_size, macos_popup_uses_native_window_shadow,
+        popup_collection_behavior, validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
         NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
@@ -644,9 +654,12 @@ mod macos_impl {
             let attr_focused = cf_str("AXFocusedUIElement")?;
             let attr_range = cf_str("AXSelectedTextRange")?;
             let attr_bounds = cf_str("AXBoundsForRange")?;
+            let attr_pos = cf_str("AXPosition")?;
+            let attr_size = cf_str("AXSize")?;
 
-            // SAFETY: Queries the system-wide focused AX element's caret bounds; every returned
-            // CoreFoundation object is owned and released via `CfGuard`.
+            // SAFETY: Queries the system-wide focused AX element's caret bounds (falling back to
+            // the focused input element's frame for compact inputs when `AXBoundsForRange` is
+            // unavailable); every returned CoreFoundation object is owned and released via `CfGuard`.
             let rect = unsafe {
                 let sys = AXUIElementCreateSystemWide();
                 let sys_guard = CfGuard::from_owned(sys.cast())?;
@@ -662,43 +675,78 @@ mod macos_impl {
                 }
                 let focused_guard = CfGuard::from_owned(focused.cast())?;
 
+                let mut caret_rect: Option<CgRect> = None;
                 let mut range_val: *mut c_void = null_mut();
                 if AXUIElementCopyAttributeValue(
                     focused_guard.as_ptr().cast_mut(),
                     attr_range.as_ptr(),
                     &mut range_val,
-                ) != 0
+                ) == 0
+                    && let Some(range_guard) = CfGuard::from_owned(range_val.cast())
                 {
-                    return None;
+                    let mut bounds_val: *mut c_void = null_mut();
+                    if AXUIElementCopyParameterizedAttributeValue(
+                        focused_guard.as_ptr().cast_mut(),
+                        attr_bounds.as_ptr(),
+                        range_guard.as_ptr(),
+                        &mut bounds_val,
+                    ) == 0
+                        && let Some(bounds_guard) = CfGuard::from_owned(bounds_val.cast())
+                    {
+                        let mut candidate = CgRect::default();
+                        if ax_value_get_value(
+                            bounds_guard.as_ptr(),
+                            K_AX_VALUE_TYPE_CGRECT,
+                            (&mut candidate as *mut CgRect).cast(),
+                        ) && is_valid_ax_caret_size(candidate.size.width, candidate.size.height)
+                        {
+                            caret_rect = Some(candidate);
+                        }
+                    }
                 }
-                let range_guard = CfGuard::from_owned(range_val.cast())?;
 
-                let mut bounds_val: *mut c_void = null_mut();
-                if AXUIElementCopyParameterizedAttributeValue(
-                    focused_guard.as_ptr().cast_mut(),
-                    attr_bounds.as_ptr(),
-                    range_guard.as_ptr(),
-                    &mut bounds_val,
-                ) != 0
-                {
-                    return None;
+                if let Some(valid) = caret_rect {
+                    valid
+                } else {
+                    let mut pos_raw: *mut c_void = null_mut();
+                    let mut size_raw: *mut c_void = null_mut();
+                    if AXUIElementCopyAttributeValue(
+                        focused_guard.as_ptr().cast_mut(),
+                        attr_pos.as_ptr(),
+                        &mut pos_raw,
+                    ) != 0
+                        || AXUIElementCopyAttributeValue(
+                            focused_guard.as_ptr().cast_mut(),
+                            attr_size.as_ptr(),
+                            &mut size_raw,
+                        ) != 0
+                    {
+                        return None;
+                    }
+                    let (Some(pos_guard), Some(size_guard)) = (
+                        CfGuard::from_owned(pos_raw.cast()),
+                        CfGuard::from_owned(size_raw.cast()),
+                    ) else {
+                        return None;
+                    };
+                    let mut pos = CgPoint::default();
+                    let mut size = CgSize::default();
+                    if !ax_value_get_value(
+                        pos_guard.as_ptr(),
+                        K_AX_VALUE_TYPE_CGPOINT,
+                        (&mut pos as *mut CgPoint).cast(),
+                    ) || !ax_value_get_value(
+                        size_guard.as_ptr(),
+                        K_AX_VALUE_TYPE_CGSIZE,
+                        (&mut size as *mut CgSize).cast(),
+                    ) || !is_valid_ax_input_fallback_size(size.width, size.height)
+                    {
+                        return None;
+                    }
+                    CgRect { origin: pos, size }
                 }
-                let bounds_guard = CfGuard::from_owned(bounds_val.cast())?;
-
-                let mut rect = CgRect::default();
-                if !ax_value_get_value(
-                    bounds_guard.as_ptr(),
-                    K_AX_VALUE_TYPE_CGRECT,
-                    (&mut rect as *mut CgRect).cast(),
-                ) {
-                    return None;
-                }
-                rect
             };
 
-            if !is_valid_ax_caret_size(rect.size.width, rect.size.height) {
-                return None;
-            }
             let (_, space) = snapshot_display_space();
             space
                 .top_left_float_rect_to_phys(
@@ -1109,6 +1157,12 @@ mod tests {
         assert!(!is_valid_ax_caret_size(250.0, 18.0));
         assert!(!is_valid_ax_caret_size(2.0, 500.0));
         assert!(!is_valid_ax_caret_size(f64::NAN, 18.0));
+
+        assert!(is_valid_ax_input_fallback_size(420.0, 32.0));
+        assert!(!is_valid_ax_input_fallback_size(0.0, 32.0));
+        assert!(!is_valid_ax_input_fallback_size(420.0, 4.0));
+        assert!(!is_valid_ax_input_fallback_size(420.0, 300.0));
+        assert!(!is_valid_ax_input_fallback_size(f64::NAN, 32.0));
     }
 
     #[test]

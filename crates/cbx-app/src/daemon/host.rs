@@ -921,8 +921,15 @@ pub fn run_thin_daemon(
         // Drain OS tray actions, global hotkeys, and (only when no native wakeup socket is active)
         // fallback file wakeup signals.
         while let Some(action) = tray.as_ref().and_then(|t| t.poll_action()) {
-            match action {
-                TrayAction::ShowOrHide => {
+            let resolved = match action {
+                TrayAction::PrimaryClick => match shared_config.load().portable.tray_click_action {
+                    cbx_model::TrayClickAction::StartScreenshot => TrayAction::StartScreenshot,
+                    cbx_model::TrayClickAction::ShowPanel => TrayAction::ShowOrHide,
+                },
+                other => other,
+            };
+            match resolved {
+                TrayAction::PrimaryClick | TrayAction::ShowOrHide => {
                     let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
                 }
                 TrayAction::StartScreenshot => {

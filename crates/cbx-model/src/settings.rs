@@ -62,6 +62,26 @@ pub enum WindowBlurBehavior {
     AutoHide,
 }
 
+/// Action triggered by left-clicking the system tray / menu bar icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayClickAction {
+    #[default]
+    StartScreenshot,
+    ShowPanel,
+}
+
+impl TrayClickAction {
+    pub const ALL: &'static [Self] = &[Self::StartScreenshot, Self::ShowPanel];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::StartScreenshot => "settings.general.tray_click_screenshot",
+            Self::ShowPanel => "settings.general.tray_click_show_panel",
+        }
+    }
+}
+
 /// Positioning strategy when the main floating panel is invoked via hotkey or tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -539,6 +559,8 @@ pub struct PortablePreferences {
     pub dual_channel_image_paste: bool,
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
+    #[serde(default)]
+    pub tray_click_action: TrayClickAction,
     #[serde(default = "default_true")]
     pub hide_capsule_in_fullscreen: bool,
     #[serde(default = "default_true")]
@@ -640,6 +662,7 @@ impl PortablePreferences {
             sound_on_paste: false,
             dual_channel_image_paste: true,
             show_tray_icon: true,
+            tray_click_action: TrayClickAction::StartScreenshot,
             hide_capsule_in_fullscreen: true,
             move_to_top_on_use: true,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,

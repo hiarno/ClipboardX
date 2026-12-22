@@ -404,6 +404,115 @@ fn map_remembered_origin_to_target_work_area(
     )
 }
 
+fn rect_overlap_area(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> i64 {
+    let ox = (a.2.min(b.2) - a.0.max(b.0)).max(0);
+    let oy = (a.3.min(b.3) - a.1.max(b.1)).max(0);
+    ox.saturating_mul(oy)
+}
+
+/// Resolves a non-occluding popup origin near `caret_rect` inside `cwork`.
+///
+/// Placement priority:
+/// 1. Below the caret (`cb + gap`) when it fits inside the work area.
+/// 2. Above the caret (`ct - gap - phys_h`) when it fits inside the work area.
+/// 3. To the right of the caret (`cr + gap`) when neither below nor above fits vertically
+///    (common on laptop displays where the input box sits near vertical center).
+/// 4. To the left of the caret (`cl - gap - phys_w`).
+/// 5. Fallback on tiny displays: picks the clamped candidate with minimum overlap area with
+///    `caret_rect`.
+fn resolve_caret_popup_origin(
+    caret_rect: (i32, i32, i32, i32),
+    phys_w: i32,
+    phys_h: i32,
+    cwork: (i32, i32, i32, i32),
+    margin: i32,
+) -> (i32, i32) {
+    let (cl, ct, cr, cb) = caret_rect;
+    let (cwl, cwt, cwr, cwb) = cwork;
+    let (cmin_x, cmax_x) = work_span_bounds(cwl, cwr, phys_w, margin);
+    let (cmin_y, cmax_y) = work_span_bounds(cwt, cwb, phys_h, margin);
+    let gap = (margin.max(0) / 2).clamp(6, 14);
+    let eff_m = i64::from(margin.max(0));
+    let pw = i64::from(phys_w.max(0));
+    let ph = i64::from(phys_h.max(0));
+
+    let x_aligned = cl.clamp(cmin_x, cmax_x);
+    let below_y = i64::from(cb) + i64::from(gap);
+    if below_y + ph <= i64::from(cwb) - eff_m {
+        return (
+            x_aligned,
+            below_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
+        );
+    }
+
+    let above_y = i64::from(ct) - i64::from(gap) - ph;
+    if above_y >= i64::from(cwt) + eff_m {
+        return (
+            x_aligned,
+            above_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
+        );
+    }
+
+    let caret_mid_y = i64::from(ct) + (i64::from(cb) - i64::from(ct)) / 2;
+    let side_y = (caret_mid_y - ph / 2).clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32;
+
+    let right_x = i64::from(cr) + i64::from(gap);
+    if right_x + pw <= i64::from(cwr) - eff_m {
+        return (
+            right_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
+            side_y,
+        );
+    }
+
+    let left_x = i64::from(cl) - i64::from(gap) - pw;
+    if left_x >= i64::from(cwl) + eff_m {
+        return (
+            left_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
+            side_y,
+        );
+    }
+
+    let caret_box = (
+        i64::from(cl),
+        i64::from(ct),
+        i64::from(cr.max(cl.saturating_add(1))),
+        i64::from(cb.max(ct.saturating_add(1))),
+    );
+    let candidates = [
+        (
+            x_aligned,
+            below_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
+        ),
+        (
+            x_aligned,
+            above_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
+        ),
+        (
+            right_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
+            side_y,
+        ),
+        (
+            left_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
+            side_y,
+        ),
+    ];
+
+    candidates
+        .into_iter()
+        .min_by_key(|&(cx, cy)| {
+            rect_overlap_area(
+                (
+                    i64::from(cx),
+                    i64::from(cy),
+                    i64::from(cx) + pw,
+                    i64::from(cy) + ph,
+                ),
+                caret_box,
+            )
+        })
+        .unwrap_or(candidates[0])
+}
+
 /// Computes target physical visual `(x, y)` origin for invoking the main panel according to
 /// `WindowPopupPosition` (`AutoEdge` / `ScreenCenter` / `FollowCursor` / `FollowCaret` /
 /// `RememberLast`) and `follow_cursor_monitor`, always clamped strictly inside an active online
@@ -471,8 +580,30 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
     let follow_cursor_or_center = || {
         if let Some((cx, cy)) = cursor_pos {
             let offset = margin.clamp(8, 18) + 6;
-            let x = cx.saturating_add(offset).clamp(min_x, max_x);
-            let y = cy.saturating_add(offset).clamp(min_y, max_y);
+            let eff_m = i64::from(margin.max(0));
+            let pw = i64::from(phys_w.max(0));
+            let ph = i64::from(phys_h.max(0));
+            let right_x = i64::from(cx) + i64::from(offset);
+            let left_x = i64::from(cx) - i64::from(offset) - pw;
+            let x = if right_x + pw <= i64::from(wr) - eff_m {
+                right_x
+            } else if left_x >= i64::from(wl) + eff_m {
+                left_x
+            } else {
+                right_x
+            }
+            .clamp(i64::from(min_x), i64::from(max_x)) as i32;
+
+            let below_y = i64::from(cy) + i64::from(offset);
+            let above_y = i64::from(cy) - i64::from(offset) - ph;
+            let y = if below_y + ph <= i64::from(wb) - eff_m {
+                below_y
+            } else if above_y >= i64::from(wt) + eff_m {
+                above_y
+            } else {
+                below_y
+            }
+            .clamp(i64::from(min_y), i64::from(max_y)) as i32;
             (x, y)
         } else {
             centered_origin_in_work_area(work, phys_w, phys_h, margin)
@@ -489,24 +620,11 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
         }
         WindowPopupPosition::FollowCursor => Some(follow_cursor_or_center()),
         WindowPopupPosition::FollowCaret => {
-            if let Some((cl, ct, _cr, cb)) = caret_rect {
+            if let Some(caret) = caret_rect {
                 let cwork = caret_work_area.filter(&is_valid_candidate).unwrap_or(work);
-                let (cwl, cwt, cwr, cwb) = cwork;
-                let (cmin_x, cmax_x) = work_span_bounds(cwl, cwr, phys_w, margin);
-                let (cmin_y, cmax_y) = work_span_bounds(cwt, cwb, phys_h, margin);
-                let gap = (margin.max(0) / 2).clamp(6, 14);
-                let x = cl.clamp(cmin_x, cmax_x);
-                let below = i64::from(cb) + i64::from(gap);
-                let above = i64::from(ct) - i64::from(gap) - i64::from(phys_h.max(0));
-                let eff_m = i64::from(margin.max(0));
-                let y = if below + i64::from(phys_h.max(0)) <= i64::from(cwb) - eff_m {
-                    below.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32
-                } else if above >= i64::from(cwt) + eff_m {
-                    above.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32
-                } else {
-                    below.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32
-                };
-                Some((x, y))
+                Some(resolve_caret_popup_origin(
+                    caret, phys_w, phys_h, cwork, margin,
+                ))
             } else if follow_cursor_monitor {
                 Some(follow_cursor_or_center())
             } else {
@@ -1300,5 +1418,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn follow_caret_avoids_covering_input_box_when_vertical_space_is_tight() {
+        // Laptop-like 1440x900 work area with a 500px tall panel and a caret near vertical center:
+        // neither below (440px left) nor above (440px left) fits 500px vertically, so the popup
+        // must dock to the right (or left) of the caret instead of clamping on top of the input.
+        let work = (0, 0, 1440, 900);
+        let monitors = [work];
+        let caret_mid_left = (320, 440, 322, 460);
+        let (rx, ry) = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCaret,
+            follow_cursor_monitor: true,
+            phys_w: 360,
+            phys_h: 500,
+            margin: 12,
+            cursor_pos: Some((320, 450)),
+            cursor_work_area: Some(work),
+            caret_rect: Some(caret_mid_left),
+            caret_work_area: Some(work),
+            remembered_origin: None,
+            remembered_source_metrics: None,
+            fallback_work_area: Some(work),
+            all_work_areas: &monitors,
+        })
+        .expect("follow caret origin");
+        assert!(
+            rx >= caret_mid_left.2,
+            "panel must move to the right of mid-screen caret instead of covering it: x={rx}, caret={caret_mid_left:?}"
+        );
+        assert_eq!(
+            rect_overlap_area(
+                (
+                    i64::from(rx),
+                    i64::from(ry),
+                    i64::from(rx) + 360,
+                    i64::from(ry) + 500
+                ),
+                (320, 440, 322, 460),
+            ),
+            0
+        );
+
+        // When caret is also near the right edge, panel must flip to the left of the caret.
+        let caret_mid_right = (1280, 440, 1282, 460);
+        let (lx, ly) = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::FollowCaret,
+            follow_cursor_monitor: true,
+            phys_w: 360,
+            phys_h: 500,
+            margin: 12,
+            cursor_pos: Some((1280, 450)),
+            cursor_work_area: Some(work),
+            caret_rect: Some(caret_mid_right),
+            caret_work_area: Some(work),
+            remembered_origin: None,
+            remembered_source_metrics: None,
+            fallback_work_area: Some(work),
+            all_work_areas: &monitors,
+        })
+        .expect("follow caret origin near right edge");
+        assert!(
+            lx + 360 <= caret_mid_right.0,
+            "panel must flip to the left of right-edge caret instead of covering it: x={lx}, caret={caret_mid_right:?}"
+        );
+        assert_eq!(
+            rect_overlap_area(
+                (
+                    i64::from(lx),
+                    i64::from(ly),
+                    i64::from(lx) + 360,
+                    i64::from(ly) + 500
+                ),
+                (1280, 440, 1282, 460),
+            ),
+            0
+        );
     }
 }

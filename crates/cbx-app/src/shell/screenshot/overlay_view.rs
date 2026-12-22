@@ -19,8 +19,8 @@ use cbx_shell_fsm::{
     AnnotationFsm, NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput,
     ScreenshotState, SelectionDragOp,
 };
-use cbx_ui_primitives::{ThemePalette, input_shield, mono_font_family, ui_font_family};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, KeyBinding,
@@ -28,12 +28,13 @@ use gpui_kit::{
     ScrollDelta, ScrollEvent, Subscription, Window, div, hsla, img, px, rgb,
 };
 
-use crate::focus_driver::{focus_raw_handle, focus_text_input};
+use crate::focus_driver::{focus_raw_handle, focus_textarea};
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    ScreenshotCursorContext, format_color_copy_text, hit_test_resize_handle, resize_handle_cursor,
+    ScreenshotCursorContext, compute_loupe_card_origin, compute_virtual_text_box_metrics,
+    format_color_copy_text, hit_test_resize_handle, resize_handle_cursor,
     resolve_screenshot_cursor, sample_loupe_grid,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
@@ -120,7 +121,7 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) arrow_mode: ArrowSubTool,
     pub(super) mosaic_mode: MosaicSubTool,
     annotating_active: bool,
-    text_input: Entity<InputState>,
+    text_input: Entity<TextareaState>,
     editing_text_id: Option<u64>,
     _text_input_sub: Subscription,
     pub(super) ocr_panel: OcrPanelState,
@@ -161,7 +162,7 @@ impl ScreenshotOverlayView {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
 
-        let text_input = cx.new(|cx| InputState::new(window, cx));
+        let text_input = cx.new(|cx| TextareaState::new(window, cx).submit_on_enter(true));
         let _text_input_sub = cx.subscribe_in(
             &text_input,
             window,
@@ -173,7 +174,7 @@ impl ScreenshotOverlayView {
                         cx.notify();
                     }
                 }
-                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                InputEvent::PressEnter { shift: false, .. } if !state.read(cx).is_composing() => {
                     this.finish_text_editing(window, cx);
                 }
                 _ => {}
@@ -268,12 +269,12 @@ impl ScreenshotOverlayView {
         self.text_input
             .update(cx, |state, cx| state.set_value(val, window, cx));
         window.activate_window();
-        focus_text_input(&self.text_input, None, window, cx);
-        // Re-apply focus on the next frame after `Input::new(&self.text_input)` mounts so the
+        focus_textarea(&self.text_input, None, window, cx);
+        // Re-apply focus on the next frame after `Textarea::new(&self.text_input)` mounts so the
         // blinking caret is guaranteed to stay inside the text box and never stolen by root.
         let text_input = self.text_input.clone();
         window.defer(cx, move |window, cx| {
-            focus_text_input(&text_input, None, window, cx);
+            focus_textarea(&text_input, None, window, cx);
         });
         self.refresh_annotated_preview(window, cx);
         cx.notify();
@@ -283,7 +284,12 @@ impl ScreenshotOverlayView {
         let Some(id) = self.editing_text_id.take() else {
             return;
         };
-        let live = self.text_input.read(cx).value().to_string();
+        let live = self
+            .text_input
+            .read(cx)
+            .value()
+            .trim_end_matches('\n')
+            .to_owned();
         self.annotations.update_text_by_id(id, live);
         let _ = self.annotations.finalize_empty_text(id);
         self.text_input
@@ -456,7 +462,7 @@ impl ScreenshotOverlayView {
         if let Some(id) = self.editing_text_id {
             let fs = self.annotations.font_size;
             self.annotations.update_text_style_by_id(id, color, fs);
-            focus_text_input(&self.text_input, None, window, cx);
+            focus_textarea(&self.text_input, None, window, cx);
         }
         cx.notify();
     }
@@ -467,14 +473,20 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.annotations.adjust_wheel_with_selection(delta_steps) {
-            self.refresh_annotated_preview(window, cx);
-        }
         if let Some(id) = self.editing_text_id {
+            self.annotations.font_size = (self.annotations.font_size + delta_steps * 2.0).clamp(
+                cbx_shell_fsm::ANNOTATION_FONT_MIN,
+                cbx_shell_fsm::ANNOTATION_FONT_MAX,
+            );
             let color = self.annotations.color;
             let fs = self.annotations.font_size;
             self.annotations.update_text_style_by_id(id, color, fs);
-            focus_text_input(&self.text_input, None, window, cx);
+            focus_textarea(&self.text_input, None, window, cx);
+            cx.notify();
+            return;
+        }
+        if self.annotations.adjust_wheel_with_selection(delta_steps) {
+            self.refresh_annotated_preview(window, cx);
         }
         cx.notify();
     }
@@ -876,7 +888,8 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.annotations.tool == AnnotationTool::Select
+        if self.editing_text_id.is_none()
+            && self.annotations.tool == AnnotationTool::Select
             && !self.annotations.has_scalable_selection()
         {
             return;
@@ -904,8 +917,8 @@ impl ScreenshotOverlayView {
             ev.keystroke.modifiers.control
         };
 
-        // While the virtual text input box is active, only intercept Escape to exit text editing;
-        // let all typing, IME composition, Enter, Backspace, and arrows flow directly to `Input`.
+        // While the virtual text input box is active, only intercept Escape to commit & exit;
+        // `TextareaState::submit_on_enter(true)` routes plain Enter to commit and Shift+Enter to newline.
         if self.editing_text_id.is_some() {
             if key == "escape" {
                 self.finish_text_editing(window, cx);
@@ -1187,15 +1200,14 @@ impl ScreenshotOverlayView {
         let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y).max(sy);
         let max_w = ((sx + sw) - box_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
 
-        let live_text = self.text_input.read(cx).value();
-        let est_units: f32 = live_text
-            .chars()
-            .map(|c| if c.is_ascii() { 0.65 } else { 1.15 })
-            .sum();
-        let box_w = (est_units * font_px + 36.0)
-            .max(VIRTUAL_TEXT_BOX_MIN_W)
-            .min(max_w);
-        let box_h = line_px + VIRTUAL_TEXT_BOX_PAD_Y * 2.0 + 4.0;
+        let (box_w, text_h, box_h) = compute_virtual_text_box_metrics(
+            &self.text_input.read(cx).value(),
+            font_px,
+            line_px,
+            VIRTUAL_TEXT_BOX_MIN_W,
+            max_w,
+            VIRTUAL_TEXT_BOX_PAD_Y,
+        );
         let text_ink = rgb(color.to_hex_u32());
         let box_bg = if color == AnnotationColor::WHITE {
             hsla(0.0, 0.0, 0.06, 0.28)
@@ -1203,6 +1215,7 @@ impl ScreenshotOverlayView {
             hsla(0.0, 0.0, 1.0, 0.14)
         };
 
+        let view_weak = cx.entity().downgrade();
         Some(
             div()
                 .id("screenshot-text-input-box")
@@ -1222,7 +1235,7 @@ impl ScreenshotOverlayView {
                 .shadow(palette.popover_shadows())
                 .cursor_text()
                 .flex()
-                .items_center()
+                .items_start()
                 .font_family(ui_font_family())
                 .text_size(px(font_px))
                 .line_height(px(line_px))
@@ -1231,14 +1244,35 @@ impl ScreenshotOverlayView {
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
-                    div().w_full().min_w_0().child(input_shield(
+                    gpui_kit::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let view = view_weak.clone();
+                            window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                                if phase == gpui_kit::DispatchPhase::Capture
+                                    && let Some(entity) = view.upgrade()
+                                {
+                                    entity.update(cx, |this, cx| {
+                                        this.handle_scroll_wheel(ev, window, cx)
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+                .child(
+                    div().w_full().min_w_0().child(textarea_shield(
                         "screenshot-text-input-shield",
-                        Input::new(&self.text_input)
+                        Textarea::new(&self.text_input)
                             .appearance(false)
                             .bordered(false)
-                            .focus_bordered(false)
-                            .h(px(line_px))
+                            .h(px(text_h))
+                            .p_0()
+                            .font_family(ui_font_family())
                             .text_size(px(font_px))
+                            .line_height(px(line_px))
                             .text_color(text_ink)
                             .into_any_element(),
                     )),
@@ -1254,17 +1288,8 @@ impl ScreenshotOverlayView {
         let side = grid.side_len as usize;
         let center_idx = side / 2;
 
-        let offset = 18.0;
-        let card_x = if lx + offset + LOUPE_CARD_W + 8.0 <= disp_w {
-            lx + offset
-        } else {
-            (lx - offset - LOUPE_CARD_W).max(8.0)
-        };
-        let card_y = if ly + offset + LOUPE_CARD_H + 8.0 <= disp_h {
-            ly + offset
-        } else {
-            (ly - offset - LOUPE_CARD_H).max(8.0)
-        };
+        let (card_x, card_y) =
+            compute_loupe_card_origin(lx, ly, disp_w, disp_h, LOUPE_CARD_W, LOUPE_CARD_H);
 
         let mut rows = div()
             .flex()
@@ -1456,15 +1481,15 @@ impl Render for ScreenshotOverlayView {
             root = root.child(text_box);
         }
 
-        if show_loupe && let Some(loupe) = self.render_loupe(disp_w, disp_h) {
-            root = root.child(loupe);
-        }
-
         if is_selected && let Some(sel) = active_rect {
             root = root.child(self.render_toolbar(sel, disp_h, &palette, cx));
             if let Some(ocr_panel) = self.render_ocr_panel(sel, &palette, cx) {
                 root = root.child(ocr_panel);
             }
+        }
+
+        if show_loupe && let Some(loupe) = self.render_loupe(disp_w, disp_h) {
+            root = root.child(loupe);
         }
 
         root

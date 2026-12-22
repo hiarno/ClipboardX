@@ -236,7 +236,7 @@ mod ksni_imp {
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            let _ = self.tx.send(TrayAction::ShowOrHide);
+            let _ = self.tx.send(TrayAction::PrimaryClick);
             trigger_wakeup(&self.wakeup);
         }
 

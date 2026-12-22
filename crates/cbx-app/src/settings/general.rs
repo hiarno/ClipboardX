@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, PasteActionMode, SoundCue};
+use cbx_model::{AppConfig, LayoutSpec, PasteActionMode, SoundCue, TrayClickAction};
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, div, px};
@@ -238,6 +238,44 @@ impl SettingsView {
             s,
         );
 
+        let tray_click_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.5,
+            pill_pad_x: 8.0,
+            ..SegmentedTrackSpec::settings_full_width(s)
+        };
+        let tray_click_track = self.config_enum_segmented(
+            "tray-click-action-seg",
+            tray_click_spec,
+            bold,
+            palette,
+            cfg.portable.tray_click_action,
+            TrayClickAction::ALL
+                .iter()
+                .copied()
+                .map(|act| (crate::t!(act.i18n_key()).into_owned(), act)),
+            |c, act| c.portable.tray_click_action = act,
+            cx,
+        );
+        let tray_click_card = bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            7.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .debug_selector(|| "tray-click-action-card".to_owned())
+        .child(title_subtitle_stack(
+            crate::t!("settings.general.tray_click_action_label").into_owned(),
+            Some(crate::t!("settings.general.tray_click_action_sub").into_owned()),
+            SettingsTitleStyle::Card,
+            true,
+            s,
+            palette,
+        ))
+        .child(tray_click_track)
+        .into_any_element();
+
         let show_bridge_card = self.cached_capabilities.shows_companion_bridge_card()
             && !self.cached_capabilities.clipboard_watch_state().is_usable();
 
@@ -271,6 +309,7 @@ impl SettingsView {
                 palette,
             ))
             .child(row_b)
+            .child(tray_click_card)
             .when(
                 cfg.local.launch_at_startup
                     && self.cached_capabilities.requires_autostart_portal_hint(),
