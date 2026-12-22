@@ -224,6 +224,48 @@ pub(crate) fn compute_loupe_card_origin(
     (card_x, card_y)
 }
 
+/// Threshold in logical pixels before a smooth-scroll gesture triggers one size step.
+pub(crate) const WHEEL_PIXEL_STEP_THRESHOLD: f32 = 24.0;
+
+/// Converts a scroll wheel delta into discrete zoom steps, accumulating fractional pixel deltas
+/// across smooth-scroll / trackpad events so font size and stroke width never jump erratically.
+pub(crate) fn accumulate_wheel_steps(
+    pixel_accum: &mut f32,
+    lines_y: Option<f32>,
+    pixels_y: Option<f32>,
+) -> f32 {
+    if let Some(lines) = lines_y {
+        if lines.abs() <= 0.01 {
+            return 0.0;
+        }
+        *pixel_accum = 0.0;
+        let rounded = lines.round();
+        return if rounded.abs() >= 1.0 {
+            rounded
+        } else {
+            lines.signum()
+        };
+    }
+
+    let Some(dy) = pixels_y else {
+        return 0.0;
+    };
+    if !dy.is_finite() || dy.abs() <= 0.01 {
+        return 0.0;
+    }
+    if (*pixel_accum > 0.0 && dy < 0.0) || (*pixel_accum < 0.0 && dy > 0.0) {
+        *pixel_accum = 0.0;
+    }
+    *pixel_accum += dy;
+    let steps = (*pixel_accum / WHEEL_PIXEL_STEP_THRESHOLD).trunc();
+    if steps.abs() >= 1.0 {
+        *pixel_accum -= steps * WHEEL_PIXEL_STEP_THRESHOLD;
+        steps
+    } else {
+        0.0
+    }
+}
+
 /// Computes logical `(width, text_height, box_height)` for the multi-line virtual text input box.
 pub(crate) fn compute_virtual_text_box_metrics(
     live_text: &str,
@@ -234,17 +276,23 @@ pub(crate) fn compute_virtual_text_box_metrics(
     pad_y: f32,
 ) -> (f32, f32, f32) {
     let mut max_line_units = 0.0_f32;
-    let mut line_count = 0usize;
+    let mut line_widths: Vec<f32> = Vec::new();
     for line in live_text.split('\n') {
-        line_count += 1;
         let units: f32 = line
             .chars()
             .map(|c| if c.is_ascii() { 0.65 } else { 1.15 })
             .sum();
         max_line_units = max_line_units.max(units);
+        line_widths.push(units * font_px);
     }
     let box_w = (max_line_units * font_px + 36.0).max(min_w).min(max_w);
-    let text_h = line_count.max(1) as f32 * line_px;
+    let inner_w = (box_w - 20.0).max(font_px);
+    let visual_lines: usize = line_widths
+        .iter()
+        .map(|w| ((*w / inner_w).ceil().max(1.0)) as usize)
+        .sum::<usize>()
+        .max(1);
+    let text_h = visual_lines as f32 * line_px + 4.0;
     let box_h = text_h + pad_y * 2.0 + 4.0;
     (box_w, text_h, box_h)
 }
@@ -822,5 +870,36 @@ mod tests {
             ..idle
         };
         assert_eq!(resolve_screenshot_cursor(text_tool), CursorStyle::IBeam);
+    }
+
+    #[test]
+    fn wheel_accumulator_smooths_pixel_scroll_and_resets_on_direction_flip() {
+        let mut accum = 0.0_f32;
+        assert_eq!(accumulate_wheel_steps(&mut accum, None, Some(10.0)), 0.0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, None, Some(10.0)), 0.0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, None, Some(10.0)), 1.0);
+        assert!((accum - 6.0).abs() < 0.01);
+
+        // Reversing direction clears residual positive accumulator immediately.
+        assert_eq!(accumulate_wheel_steps(&mut accum, None, Some(-12.0)), 0.0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, None, Some(-14.0)), -1.0);
+
+        // Discrete line-based mouse wheel steps immediately and clears pixel residue.
+        assert_eq!(accumulate_wheel_steps(&mut accum, Some(2.0), None), 2.0);
+        assert_eq!(accum, 0.0);
+    }
+
+    #[test]
+    fn virtual_text_box_metrics_grows_for_hard_newlines_and_soft_wrapping() {
+        let (_, single_h, _) =
+            compute_virtual_text_box_metrics("Hello", 20.0, 27.0, 124.0, 300.0, 3.0);
+        let (_, multi_h, _) =
+            compute_virtual_text_box_metrics("Hello\nWorld\n", 20.0, 27.0, 124.0, 300.0, 3.0);
+        assert!(multi_h > single_h * 2.0);
+
+        let long_line = "a".repeat(80);
+        let (_, wrapped_h, _) =
+            compute_virtual_text_box_metrics(&long_line, 20.0, 27.0, 124.0, 200.0, 3.0);
+        assert!(wrapped_h > single_h * 2.0);
     }
 }
