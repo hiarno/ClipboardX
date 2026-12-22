@@ -1337,3 +1337,138 @@ fn headless_screenshot_ocr_overlay_selects_blocks_and_toggles_layout_mode(cx: &m
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_escape_after_pencil_clears_preview_and_right_click_in_loupe_cancels(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_esc_and_right_click");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(960, 600);
+    let snap_rect = SelectionRect::new(80, 80, 500, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 11,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+
+    // 1. In HoverSnap (color-picker mode before selecting a region), right-clicking even inside a
+    //    hovered snapped window must immediately cancel screenshot mode.
+    let cancel_outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let cancel_sink = Rc::clone(&cancel_outcomes);
+    let rt1 = Rc::clone(&runtime);
+    let frame1 = Arc::clone(&frame);
+    let rects1 = window_rects.clone();
+    let win1 = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt1,
+            frame1,
+            rects1,
+            Rc::new(move |out| cancel_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx1 = gpui_kit::VisualTestContext::from_window(win1.into(), cx);
+    let Ok(view1) = win1.root(&mut vcx1) else {
+        panic!("screenshot overlay root view should exist");
+    };
+    vcx1.simulate_mouse_move(point(px(200.0), px(180.0)), None, Modifiers::none());
+    vcx1.simulate_mouse_down(
+        point(px(200.0), px(180.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    vcx1.run_until_parked();
+    assert!(matches!(
+        cancel_outcomes.borrow().as_slice(),
+        [ScreenshotOutcome::Cancelled]
+    ));
+    let _ = vcx1.update_window(win1.into(), |_, window, cx| {
+        view1.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+
+    // 2. Drawing with the pencil tool then pressing Escape must clear `annotated_preview` and
+    //    all annotations so hovering a larger window in HoverSnap never stretches the old crop.
+    let outcomes2: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink2 = Rc::clone(&outcomes2);
+    let win2 = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            runtime,
+            frame,
+            window_rects,
+            Rc::new(move |out| sink2.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx2 = gpui_kit::VisualTestContext::from_window(win2.into(), cx);
+    let Ok(view2) = win2.root(&mut vcx2) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx2.simulate_mouse_down(
+        point(px(120.0), px(120.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx2.simulate_mouse_move(
+        point(px(320.0), px(260.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx2.simulate_mouse_up(
+        point(px(320.0), px(260.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx2.run_until_parked();
+
+    let _ = vcx2.update_window(win2.into(), |_, window, cx| {
+        view2.update(cx, |ov, cx| {
+            ov.toggle_tool(cbx_model::AnnotationTool::Pen, window, cx);
+        });
+    });
+    vcx2.simulate_mouse_down(
+        point(px(150.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx2.simulate_mouse_move(
+        point(px(240.0), px(200.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx2.simulate_mouse_up(
+        point(px(240.0), px(200.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.read_entity(&view2, |v, _| v.annotation_items().len()),
+        1
+    );
+    assert!(vcx2.read_entity(&view2, |v, _| v.has_annotated_preview()));
+
+    vcx2.simulate_keystrokes("escape");
+    vcx2.run_until_parked();
+    assert!(matches!(
+        vcx2.read_entity(&view2, |v, _| v.fsm_state()),
+        ScreenshotState::HoverSnap { .. }
+    ));
+    assert!(vcx2.read_entity(&view2, |v, _| v.annotation_items().is_empty()));
+    assert!(!vcx2.read_entity(&view2, |v, _| v.has_annotated_preview()));
+
+    let _ = vcx2.update_window(win2.into(), |_, window, cx| {
+        view2.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

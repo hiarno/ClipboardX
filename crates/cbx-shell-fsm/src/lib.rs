@@ -4,6 +4,7 @@
 //! shell policies, multi-monitor magnetic capsule geometry, and hover triangle aim corridor.
 
 pub mod annotation_fsm;
+mod caret_placement;
 pub mod dock_geometry;
 pub mod focus_stack;
 pub mod fsm;

@@ -91,7 +91,7 @@ impl ShellController {
         self.close_external_context_menu(cx);
         self.close_tray_menu(cx);
 
-        let frames = self.runtime.platform.display.capture_all_displays(true);
+        let mut frames = self.runtime.platform.display.capture_all_displays(true);
         if frames.is_empty() {
             tracing::warn!("capture_all_displays returned zero frames");
             self.runtime
@@ -118,6 +118,9 @@ impl ShellController {
                 })
             })
             .unwrap_or(0);
+        if focus_idx > 0 && focus_idx < frames.len() {
+            frames.swap(0, focus_idx);
+        }
 
         let launch = OverlayLaunchContext {
             window_rects,
@@ -127,7 +130,7 @@ impl ShellController {
         };
         for (idx, raw_frame) in frames.into_iter().enumerate() {
             let frame = Arc::new(raw_frame);
-            self.open_single_display_overlay(frame, &launch, idx == focus_idx, cx);
+            self.open_single_display_overlay(frame, &launch, idx == 0, cx);
         }
     }
 

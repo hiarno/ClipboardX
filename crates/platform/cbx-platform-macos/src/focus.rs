@@ -82,14 +82,68 @@ pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
         && (0.0..=200.0).contains(&width_pts)
 }
 
-/// Filters fallback `AXFocusedUIElement` frame rectangles (for Electron/Web/custom text fields
-/// that omit `AXBoundsForRange`) so compact input fields are accepted while giant containers are rejected.
+/// Filters fallback `AXFocusedUIElement` frame rectangles (for Electron/Web/WeChat/custom text
+/// fields that omit `AXBoundsForRange` or expose a multi-line compose area) so chat/form input
+/// boxes up to `320pt` tall are accepted while giant full-window editors are rejected.
 pub fn is_valid_ax_input_fallback_size(width_pts: f64, height_pts: f64) -> bool {
     width_pts.is_finite()
         && height_pts.is_finite()
         && width_pts > 0.0
         && width_pts <= 2000.0
-        && (8.0..=160.0).contains(&height_pts)
+        && (8.0..=320.0).contains(&height_pts)
+}
+
+/// Resolves the best Accessibility avoidance rectangle `(x, y, width, height)` in global top-left
+/// logical points from an optional `AXBoundsForRange` caret rect and the enclosing focused
+/// element's `AXPosition`/`AXSize` rect.
+///
+/// - Rejects bogus `AXBoundsForRange` origins (such as `(0, 0)` returned by Qt/Electron/WeChat
+///   when a range is empty) that fall outside the focused element.
+/// - When the caret sits inside a compact/chat input box (`is_valid_ax_input_fallback_size`),
+///   returns the union of both rects so the clipboard popup avoids covering the entire input box
+///   rather than only the 2px text cursor.
+/// - When the caret sits inside a large full-window editor (`height > 320pt`), keeps the exact
+///   caret rect so the popup opens beside the active editing line.
+pub fn resolve_ax_avoidance_rect_pts(
+    caret: Option<(f64, f64, f64, f64)>,
+    element: Option<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    let valid_caret = caret
+        .filter(|&(x, y, w, h)| x.is_finite() && y.is_finite() && is_valid_ax_caret_size(w, h));
+    let valid_elem = element.filter(|&(x, y, w, h)| {
+        x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+    });
+    let compact_elem = valid_elem.filter(|&(_, _, w, h)| is_valid_ax_input_fallback_size(w, h));
+
+    match (valid_caret, valid_elem) {
+        (Some((cx, cy, cw, ch)), Some((ex, ey, ew, eh))) => {
+            let tol = 32.0;
+            let caret_near_elem = cx + cw >= ex - tol
+                && cx <= ex + ew + tol
+                && cy + ch >= ey - tol
+                && cy <= ey + eh + tol;
+            if !caret_near_elem {
+                return compact_elem;
+            }
+            if let Some((bx, by, bw, bh)) = compact_elem {
+                let left = cx.min(bx);
+                let top = cy.min(by);
+                let right = (cx + cw).max(bx + bw);
+                let bottom = (cy + ch).max(by + bh);
+                Some((left, top, right - left, bottom - top))
+            } else {
+                Some((cx, cy, cw, ch))
+            }
+        }
+        (Some((cx, cy, cw, ch)), None) => {
+            if cx.abs() < 0.5 && cy.abs() < 0.5 && cw <= 2.0 {
+                None
+            } else {
+                Some((cx, cy, cw, ch))
+            }
+        }
+        (None, _) => compact_elem,
+    }
 }
 
 static COMPANION_UI_PID: AtomicI32 = AtomicI32::new(0);
@@ -217,8 +271,8 @@ mod macos_impl {
         COMPANION_UI_PID, MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
         compute_hover_popup_outer_frame_phys, current_companion_ui_pid, is_clipboardx_family_pid,
         is_macos_target_ready_for_paste_with_companion, is_valid_ax_caret_size,
-        is_valid_ax_input_fallback_size, macos_popup_uses_native_window_shadow,
-        popup_collection_behavior, validate_macos_restore_outcome,
+        macos_popup_uses_native_window_shadow, popup_collection_behavior,
+        resolve_ax_avoidance_rect_pts, validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
         NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
@@ -705,45 +759,51 @@ mod macos_impl {
                     }
                 }
 
-                if let Some(valid) = caret_rect {
-                    valid
-                } else {
-                    let mut pos_raw: *mut c_void = null_mut();
-                    let mut size_raw: *mut c_void = null_mut();
-                    if AXUIElementCopyAttributeValue(
+                let mut elem_rect: Option<(f64, f64, f64, f64)> = None;
+                let mut pos_raw: *mut c_void = null_mut();
+                let mut size_raw: *mut c_void = null_mut();
+                if AXUIElementCopyAttributeValue(
+                    focused_guard.as_ptr().cast_mut(),
+                    attr_pos.as_ptr(),
+                    &mut pos_raw,
+                ) == 0
+                    && AXUIElementCopyAttributeValue(
                         focused_guard.as_ptr().cast_mut(),
-                        attr_pos.as_ptr(),
-                        &mut pos_raw,
-                    ) != 0
-                        || AXUIElementCopyAttributeValue(
-                            focused_guard.as_ptr().cast_mut(),
-                            attr_size.as_ptr(),
-                            &mut size_raw,
-                        ) != 0
-                    {
-                        return None;
-                    }
-                    let (Some(pos_guard), Some(size_guard)) = (
+                        attr_size.as_ptr(),
+                        &mut size_raw,
+                    ) == 0
+                    && let (Some(pos_guard), Some(size_guard)) = (
                         CfGuard::from_owned(pos_raw.cast()),
                         CfGuard::from_owned(size_raw.cast()),
-                    ) else {
-                        return None;
-                    };
+                    )
+                {
                     let mut pos = CgPoint::default();
                     let mut size = CgSize::default();
-                    if !ax_value_get_value(
+                    if ax_value_get_value(
                         pos_guard.as_ptr(),
                         K_AX_VALUE_TYPE_CGPOINT,
                         (&mut pos as *mut CgPoint).cast(),
-                    ) || !ax_value_get_value(
+                    ) && ax_value_get_value(
                         size_guard.as_ptr(),
                         K_AX_VALUE_TYPE_CGSIZE,
                         (&mut size as *mut CgSize).cast(),
-                    ) || !is_valid_ax_input_fallback_size(size.width, size.height)
-                    {
-                        return None;
+                    ) {
+                        elem_rect = Some((pos.x, pos.y, size.width, size.height));
                     }
-                    CgRect { origin: pos, size }
+                } else {
+                    let _ = CfGuard::from_owned(pos_raw.cast());
+                    let _ = CfGuard::from_owned(size_raw.cast());
+                }
+
+                let caret_tuple =
+                    caret_rect.map(|r| (r.origin.x, r.origin.y, r.size.width, r.size.height));
+                let (rx, ry, rw, rh) = resolve_ax_avoidance_rect_pts(caret_tuple, elem_rect)?;
+                CgRect {
+                    origin: CgPoint { x: rx, y: ry },
+                    size: CgSize {
+                        width: rw,
+                        height: rh,
+                    },
                 }
             };
 
@@ -1159,10 +1219,37 @@ mod tests {
         assert!(!is_valid_ax_caret_size(f64::NAN, 18.0));
 
         assert!(is_valid_ax_input_fallback_size(420.0, 32.0));
+        assert!(is_valid_ax_input_fallback_size(640.0, 220.0));
         assert!(!is_valid_ax_input_fallback_size(0.0, 32.0));
         assert!(!is_valid_ax_input_fallback_size(420.0, 4.0));
-        assert!(!is_valid_ax_input_fallback_size(420.0, 300.0));
+        assert!(!is_valid_ax_input_fallback_size(420.0, 400.0));
         assert!(!is_valid_ax_input_fallback_size(f64::NAN, 32.0));
+
+        // Compact chat input (e.g. WeChat compose box): union caret + input bounds so popup avoids
+        // the entire input box rather than only the 2px text cursor.
+        assert_eq!(
+            resolve_ax_avoidance_rect_pts(
+                Some((400.0, 720.0, 2.0, 20.0)),
+                Some((380.0, 700.0, 700.0, 180.0)),
+            ),
+            Some((380.0, 700.0, 700.0, 180.0))
+        );
+        // Bogus (0,0) caret outside focused element falls back to the real input box.
+        assert_eq!(
+            resolve_ax_avoidance_rect_pts(
+                Some((0.0, 0.0, 1.0, 18.0)),
+                Some((380.0, 700.0, 700.0, 180.0)),
+            ),
+            Some((380.0, 700.0, 700.0, 180.0))
+        );
+        // Full-window editor (> 320pt tall) keeps exact caret rect beside the active line.
+        assert_eq!(
+            resolve_ax_avoidance_rect_pts(
+                Some((500.0, 300.0, 2.0, 20.0)),
+                Some((0.0, 40.0, 1440.0, 820.0)),
+            ),
+            Some((500.0, 300.0, 2.0, 20.0))
+        );
     }
 
     #[test]
