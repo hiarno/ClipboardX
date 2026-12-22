@@ -250,10 +250,7 @@ impl OcrProvider for LinuxTesseractOcrProvider {
                 )));
             }
             let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            Ok(OcrOutput {
-                full_text: text,
-                provider_id: self.id().to_owned(),
-            })
+            Ok(OcrOutput::plain(text, self.id().to_owned()))
         }
         #[cfg(not(target_os = "linux"))]
         {
