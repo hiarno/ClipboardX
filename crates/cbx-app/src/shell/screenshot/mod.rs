@@ -1,9 +1,11 @@
 //! Multi-display screenshot overlay session coordinator, permission gate, and sticker helpers.
 
 pub mod actions;
+mod ocr_panel;
 pub mod overlay_view;
 #[cfg(test)]
 mod tests;
+mod toolbar;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

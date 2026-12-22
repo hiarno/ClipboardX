@@ -19,7 +19,7 @@ use cbx_platform_shared::{
     InputBackend, MACOS_VK_RETURN, MACOS_VK_TAB, PasteShortcut,
 };
 #[cfg(target_os = "macos")]
-use global_hotkey::hotkey::HotKey;
+use global_hotkey::hotkey::{Code, HotKey};
 #[cfg(target_os = "macos")]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
@@ -182,6 +182,23 @@ impl Drop for MacosHotkeySubscription {
     }
 }
 
+/// Maps USB `ScrollLock` / `Pause` keys onto macOS Carbon `F14` (`0x6B`) / `F15` (`0x71`)
+/// virtual keycodes because `global-hotkey` on macOS only binds `Code::F14` / `Code::F15`.
+#[cfg(target_os = "macos")]
+fn adapt_macos_hotkey(hk: HotKey) -> HotKey {
+    let mapped_code = match hk.key {
+        Code::ScrollLock => Code::F14,
+        Code::Pause => Code::F15,
+        other => other,
+    };
+    if mapped_code == hk.key {
+        hk
+    } else {
+        let mods = (!hk.mods.is_empty()).then_some(hk.mods);
+        HotKey::new(mods, mapped_code)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn register_hotkey_slots(
     slots: &GlobalHotkeySlots,
@@ -191,16 +208,43 @@ fn register_hotkey_slots(
     let manager = GlobalHotKeyManager::new()
         .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
 
+    let mut id_remap: Vec<(u32, u32)> = Vec::new();
     let plan = plan_and_register_global_hotkeys(
         slots,
         required_slot,
         false,
         &on_issue,
-        |hk| manager.register(hk).map_err(|err| err.to_string()),
+        |hk| {
+            let native_hk = adapt_macos_hotkey(hk);
+            manager.register(native_hk).map_err(|err| err.to_string())?;
+            if native_hk.id() != hk.id() {
+                id_remap.push((hk.id(), native_hk.id()));
+            }
+            Ok(())
+        },
         |regs| {
-            let _ = manager.unregister_all(regs);
+            let adapted: Vec<HotKey> = regs.iter().copied().map(adapt_macos_hotkey).collect();
+            let _ = manager.unregister_all(&adapted);
         },
     )?;
+
+    let actual_registered: Vec<HotKey> = plan
+        .registered
+        .into_iter()
+        .map(adapt_macos_hotkey)
+        .collect();
+
+    let bindings: Vec<(u32, HotkeyEventKind)> = plan
+        .bindings
+        .into_iter()
+        .map(|(orig_id, ev)| {
+            let native_id = id_remap
+                .iter()
+                .find_map(|&(from, to)| (from == orig_id).then_some(to))
+                .unwrap_or(orig_id);
+            (native_id, ev)
+        })
+        .collect();
 
     let guard = HotkeyDispatchGenerationGuard::claim(
         &HOTKEY_DISPATCH_SLOT,
@@ -210,13 +254,13 @@ fn register_hotkey_slots(
     while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
 
     tracing::debug!(
-        registered_slots = plan.registered.len(),
+        registered_slots = actual_registered.len(),
         "registered macOS global hotkeys"
     );
     Ok(Box::new(MacosHotkeySubscription {
         manager,
-        bindings: plan.bindings,
-        registered: plan.registered,
+        bindings,
+        registered: actual_registered,
         guard,
     }))
 }

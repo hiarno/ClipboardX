@@ -206,8 +206,8 @@ mod hook_engine {
     };
 
     use crate::ffi::kbd_hook::{
-        RawKeyInput, VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,
-        vk_to_canonical_key, vk_to_panel_key,
+        RawKeyInput, VK_ESCAPE_U32, VK_F1_U32, VK_F20_U32, VK_PAUSE_U32, VK_SCROLL_U32,
+        format_canonical_hotkey, is_modifier_vk, vk_to_canonical_key, vk_to_panel_key,
     };
 
     const SWALLOWED_VK_TTL: Duration = Duration::from_secs(3);
@@ -492,8 +492,10 @@ mod hook_engine {
                 };
             };
 
-            let is_fn_key = (VK_F1_U32..=VK_F12_U32).contains(&input.vk);
-            if !input.logical_mods.has_primary() && !is_fn_key {
+            let is_standalone_key = (VK_F1_U32..=VK_F20_U32).contains(&input.vk)
+                || input.vk == VK_SCROLL_U32
+                || input.vk == VK_PAUSE_U32;
+            if !input.logical_mods.has_primary() && !is_standalone_key {
                 return CaptureDecision {
                     suppress: true,
                     send_win_mask: false,

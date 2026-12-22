@@ -20,5 +20,6 @@ pub(crate) mod overlay_window;
 #[cfg(target_os = "macos")]
 pub(crate) mod pasteboard;
 pub(crate) mod screen_capture;
+pub(crate) mod vision_ocr;
 #[cfg(target_os = "macos")]
 pub(crate) mod vision_sec;

@@ -2,7 +2,8 @@
 //!
 //! Renders the frozen display frame via [`CachedGpuImage::from_bgra_image`], a 4-quad dim mask,
 //! 1px selection border with 8 resize handles, live `W×H` badge, pixel magnifier loupe (`C` copies
-//! HEX/RGB and exits), and an edge-flipping action toolbar driving [`ScreenshotFsm`].
+//! HEX/RGB and exits), live virtual text input box with blinking caret, and a single-row
+//! horizontal action toolbar driving [`ScreenshotFsm`] and [`AnnotationFsm`].
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,27 +12,29 @@ use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
     DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
-use cbx_platform_shared::annotation_raster::composite_annotations_for_preview;
+use cbx_platform_shared::annotation_raster::composite_annotations_for_preview_excluding;
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, hit_test_snap_window};
 use cbx_shell_fsm::{
     AnnotationFsm, NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput,
     ScreenshotState,
 };
-use cbx_ui_primitives::{ThemePalette, mono_font_family, ui_font_family};
+use cbx_ui_primitives::{ThemePalette, input_shield, mono_font_family, ui_font_family};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, FocusHandle, Focusable, FontWeight, Global, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render,
-    ScrollDelta, ScrollEvent, SharedString, Window, div, hsla, img, px, rgb,
+    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Global,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Render, ScrollDelta, ScrollEvent, Subscription, Window, div, hsla, img, px, rgb,
 };
 
-use crate::focus_driver::focus_raw_handle;
+use crate::focus_driver::{focus_raw_handle, focus_text_input};
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    compute_toolbar_position, format_color_copy_text, hit_test_resize_handle, sample_loupe_grid,
+    format_color_copy_text, hit_test_resize_handle, sample_loupe_grid,
 };
+use crate::shell::screenshot::ocr_panel::OcrPanelState;
 use crate::t;
 
 gpui_kit::actions!(cbx_screenshot_overlay, [ToggleLoupeColorFormat]);
@@ -62,11 +65,31 @@ fn ensure_screenshot_overlay_key_bindings(cx: &mut App) {
 
 const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
-const TOOLBAR_ESTIMATED_W: f32 = 612.0;
-const TOOLBAR_ESTIMATED_H: f32 = 66.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
 const LOUPE_CARD_W: f32 = 152.0;
 const LOUPE_CARD_H: f32 = 148.0;
+const VIRTUAL_TEXT_BOX_MIN_W: f32 = 124.0;
+const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
+const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShapeSubTool {
+    Rect,
+    Ellipse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArrowSubTool {
+    Straight,
+    Polyline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MosaicSubTool {
+    Brush,
+    Mosaic,
+    GaussianBlur,
+}
 
 /// Terminal outcome emitted by a [`ScreenshotOverlayView`] back to `ShellController`.
 #[derive(Clone)]
@@ -85,12 +108,19 @@ pub(crate) enum ScreenshotOutcome {
 
 /// Interactive fullscreen selection overlay bound to one [`CapturedDisplayFrame`].
 pub(crate) struct ScreenshotOverlayView {
-    runtime: Rc<AppRuntime>,
-    frame: Arc<CapturedDisplayFrame>,
+    pub(super) runtime: Rc<AppRuntime>,
+    pub(super) frame: Arc<CapturedDisplayFrame>,
     gpu_image: Option<CachedGpuImage>,
     annotated_preview: Option<CachedGpuImage>,
-    annotations: AnnotationFsm,
+    pub(super) annotations: AnnotationFsm,
+    pub(super) shape_mode: ShapeSubTool,
+    pub(super) arrow_mode: ArrowSubTool,
+    pub(super) mosaic_mode: MosaicSubTool,
     annotating_active: bool,
+    text_input: Entity<InputState>,
+    editing_text_id: Option<u64>,
+    _text_input_sub: Subscription,
+    pub(super) ocr_panel: OcrPanelState,
     window_rects: Vec<ScreenWindowRect>,
     fsm: ScreenshotFsm,
     cursor_local: Option<(f32, f32)>,
@@ -128,13 +158,41 @@ impl ScreenshotOverlayView {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
 
+        let text_input = cx.new(|cx| InputState::new(window, cx));
+        let _text_input_sub = cx.subscribe_in(
+            &text_input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if let Some(id) = this.editing_text_id {
+                        let live = state.read(cx).value().to_string();
+                        this.annotations.update_text_by_id(id, live);
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.finish_text_editing(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let ocr_panel = OcrPanelState::new(window, cx);
+
         Self {
             runtime,
             frame,
             gpu_image,
             annotated_preview: None,
             annotations: AnnotationFsm::new(),
+            shape_mode: ShapeSubTool::Rect,
+            arrow_mode: ArrowSubTool::Straight,
+            mosaic_mode: MosaicSubTool::Brush,
             annotating_active: false,
+            text_input,
+            editing_text_id: None,
+            _text_input_sub,
+            ocr_panel,
             window_rects,
             fsm,
             cursor_local: None,
@@ -164,7 +222,8 @@ impl ScreenshotOverlayView {
             return;
         };
         let marks = self.annotations.all_items();
-        if marks.is_empty() {
+        let has_visible_marks = marks.iter().any(|it| self.editing_text_id != Some(it.id));
+        if !has_visible_marks {
             if let Some(old) = self.annotated_preview.take() {
                 release_gpu_image(old, Some(window), cx);
             }
@@ -179,18 +238,278 @@ impl ScreenshotOverlayView {
         let Some((cw, ch, cropped)) = crop_bgra_region(&self.frame, local_rect) else {
             return;
         };
-        let composited = composite_annotations_for_preview(
+        let composited = composite_annotations_for_preview_excluding(
             cw,
             ch,
             &cropped,
             &marks,
             self.annotations.selected_id,
+            self.editing_text_id,
         );
         if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
             && let Some(old) = self.annotated_preview.replace(next)
         {
             release_gpu_image(old, Some(window), cx);
         }
+    }
+
+    fn begin_text_editing(
+        &mut self,
+        id: u64,
+        initial_text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.editing_text_id = Some(id);
+        let val = initial_text.to_owned();
+        self.text_input
+            .update(cx, |state, cx| state.set_value(val, window, cx));
+        window.activate_window();
+        focus_text_input(&self.text_input, None, window, cx);
+        // Re-apply focus on the next frame after `Input::new(&self.text_input)` mounts so the
+        // blinking caret is guaranteed to stay inside the text box and never stolen by root.
+        let text_input = self.text_input.clone();
+        window.defer(cx, move |window, cx| {
+            focus_text_input(&text_input, None, window, cx);
+        });
+        self.refresh_annotated_preview(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn finish_text_editing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(id) = self.editing_text_id.take() else {
+            return;
+        };
+        let live = self.text_input.read(cx).value().to_string();
+        self.annotations.update_text_by_id(id, live);
+        let _ = self.annotations.finalize_empty_text(id);
+        self.text_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        focus_raw_handle(&self.focus_handle, window, cx);
+        self.refresh_annotated_preview(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn flush_pending_edits(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.editing_text_id.is_some() {
+            self.finish_text_editing(window, cx);
+        }
+        if self.annotations.has_active_polyline_draft() {
+            let _ = self.annotations.finish_polyline_draft();
+            self.refresh_annotated_preview(window, cx);
+        }
+    }
+
+    pub(super) fn active_selection_rect(&self) -> Option<SelectionRect> {
+        self.fsm.active_selection()
+    }
+
+    pub(super) fn restore_root_focus(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        focus_raw_handle(&self.focus_handle, window, cx);
+    }
+
+    pub(super) fn toggle_shape_tool(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let target = match self.shape_mode {
+            ShapeSubTool::Rect => AnnotationTool::Rect,
+            ShapeSubTool::Ellipse => AnnotationTool::Ellipse,
+        };
+        let is_shape = matches!(
+            self.annotations.tool,
+            AnnotationTool::Rect | AnnotationTool::Ellipse
+        );
+        self.flush_pending_edits(window, cx);
+        self.annotations.set_tool(if is_shape {
+            AnnotationTool::Select
+        } else {
+            target
+        });
+        cx.notify();
+    }
+
+    pub(super) fn select_shape_mode(
+        &mut self,
+        mode: ShapeSubTool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_edits(window, cx);
+        self.shape_mode = mode;
+        let tool = match mode {
+            ShapeSubTool::Rect => AnnotationTool::Rect,
+            ShapeSubTool::Ellipse => AnnotationTool::Ellipse,
+        };
+        self.annotations.set_tool(tool);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_arrow_tool(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let target = match self.arrow_mode {
+            ArrowSubTool::Straight => AnnotationTool::Arrow,
+            ArrowSubTool::Polyline => AnnotationTool::PolylineArrow,
+        };
+        let is_arrow = matches!(
+            self.annotations.tool,
+            AnnotationTool::Arrow | AnnotationTool::PolylineArrow
+        );
+        self.flush_pending_edits(window, cx);
+        self.annotations.set_tool(if is_arrow {
+            AnnotationTool::Select
+        } else {
+            target
+        });
+        cx.notify();
+    }
+
+    pub(super) fn select_arrow_mode(
+        &mut self,
+        mode: ArrowSubTool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_edits(window, cx);
+        self.arrow_mode = mode;
+        let tool = match mode {
+            ArrowSubTool::Straight => AnnotationTool::Arrow,
+            ArrowSubTool::Polyline => AnnotationTool::PolylineArrow,
+        };
+        self.annotations.set_tool(tool);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_mosaic_tool(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let target = match self.mosaic_mode {
+            MosaicSubTool::Brush => AnnotationTool::MosaicBrush,
+            MosaicSubTool::Mosaic => AnnotationTool::Mosaic,
+            MosaicSubTool::GaussianBlur => AnnotationTool::Blur,
+        };
+        let is_mosaic = matches!(
+            self.annotations.tool,
+            AnnotationTool::MosaicBrush | AnnotationTool::Mosaic | AnnotationTool::Blur
+        );
+        self.flush_pending_edits(window, cx);
+        self.annotations.set_tool(if is_mosaic {
+            AnnotationTool::Select
+        } else {
+            target
+        });
+        cx.notify();
+    }
+
+    pub(super) fn select_mosaic_mode(
+        &mut self,
+        mode: MosaicSubTool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_edits(window, cx);
+        self.mosaic_mode = mode;
+        let tool = match mode {
+            MosaicSubTool::Brush => AnnotationTool::MosaicBrush,
+            MosaicSubTool::Mosaic => AnnotationTool::Mosaic,
+            MosaicSubTool::GaussianBlur => AnnotationTool::Blur,
+        };
+        self.annotations.set_tool(tool);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_glow_enabled(&mut self, cx: &mut Context<'_, Self>) {
+        let next = !self.annotations.glow_enabled;
+        self.annotations.set_glow_enabled(next);
+        cx.notify();
+    }
+
+    pub(super) fn select_glow_color(
+        &mut self,
+        color: Option<AnnotationColor>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.annotations.glow_enabled && self.annotations.glow_color_override == color {
+            self.annotations.set_glow_color(None);
+        } else {
+            self.annotations.set_glow_color(color);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_tool(
+        &mut self,
+        tool: AnnotationTool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_edits(window, cx);
+        let next = if self.annotations.tool == tool {
+            AnnotationTool::Select
+        } else {
+            tool
+        };
+        self.annotations.set_tool(next);
+        cx.notify();
+    }
+
+    pub(super) fn select_annotation_color(
+        &mut self,
+        color: AnnotationColor,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.annotations.set_color(color);
+        if let Some(id) = self.editing_text_id {
+            let fs = self.annotations.font_size;
+            self.annotations.update_text_style_by_id(id, color, fs);
+            focus_text_input(&self.text_input, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_tool_size(
+        &mut self,
+        delta_steps: f32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.annotations.adjust_wheel_with_selection(delta_steps) {
+            self.refresh_annotated_preview(window, cx);
+        }
+        if let Some(id) = self.editing_text_id {
+            let color = self.annotations.color;
+            let fs = self.annotations.font_size;
+            self.annotations.update_text_style_by_id(id, color, fs);
+            focus_text_input(&self.text_input, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn trigger_undo(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.flush_pending_edits(window, cx);
+        if self.annotations.undo() {
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn trigger_redo(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.flush_pending_edits(window, cx);
+        if self.annotations.redo() {
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn trigger_cancel(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.flush_pending_edits(window, cx);
+        self.emit_outcome(ScreenshotOutcome::Cancelled);
+        cx.notify();
+    }
+
+    pub(super) fn trigger_commit(
+        &mut self,
+        action: ScreenshotAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_edits(window, cx);
+        self.apply_fsm_input(ScreenshotInput::CommitAction(action), cx);
     }
 
     fn local_to_annotation_point(&self, lx: f32, ly: f32) -> Option<AnnotationPoint> {
@@ -210,7 +529,42 @@ impl ScreenshotOverlayView {
         self.fsm.state()
     }
 
-    fn safe_scale(&self) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn active_tool(&self) -> AnnotationTool {
+        self.annotations.tool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editing_text_id(&self) -> Option<u64> {
+        self.editing_text_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_input_value(&self, cx: &App) -> String {
+        self.text_input.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn annotation_items(&self) -> &[AnnotationItem] {
+        &self.annotations.items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ocr_panel_open(&self) -> bool {
+        self.ocr_panel.is_open()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ocr_panel_text(&self, cx: &App) -> String {
+        self.ocr_panel.textarea.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.text_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub(super) fn safe_scale(&self) -> f32 {
         if self.frame.scale_factor.is_finite() && self.frame.scale_factor > 0.25 {
             self.frame.scale_factor
         } else {
@@ -274,13 +628,16 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.focus_handle.is_focused(window) {
+        if self.editing_text_id.is_none()
+            && !self.ocr_panel.is_open()
+            && !self.focus_handle.is_focused(window)
+        {
             focus_raw_handle(&self.focus_handle, window, cx);
         }
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
-        if self.annotating_active
+        if (self.annotating_active || self.annotations.has_active_polyline_draft())
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
             self.annotations.pointer_move(pt);
@@ -309,11 +666,52 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
+
+        if self.editing_text_id.is_some() {
+            self.finish_text_editing(window, cx);
+        }
+
         if matches!(
             self.fsm.state(),
             ScreenshotState::Selected { drag: None, .. }
         ) && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
+            // Double-click finishes a multi-point polyline arrow draft cleanly.
+            if ev.click_count >= 2 && self.annotations.has_active_polyline_draft() {
+                if self.annotations.finish_polyline_draft() {
+                    self.refresh_annotated_preview(window, cx);
+                }
+                self.annotating_active = false;
+                cx.notify();
+                return;
+            }
+
+            // Text tool opens an empty virtual text input box (or re-edits an existing text mark).
+            // `window.prevent_default()` + `cx.stop_propagation()` stop the outer root element's
+            // `.track_focus(&self.focus_handle)` mouse handler from stealing focus back from Input.
+            if self.annotations.tool == AnnotationTool::Text {
+                if let Some(existing_id) = self.annotations.hit_test_text_item(pt)
+                    && let Some((_, existing_text, existing_color, existing_fs)) =
+                        self.annotations.text_item_by_id(existing_id)
+                {
+                    let copied = existing_text.to_owned();
+                    self.annotations.selected_id = Some(existing_id);
+                    self.annotations.color = existing_color;
+                    self.annotations.font_size = existing_fs;
+                    self.begin_text_editing(existing_id, &copied, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                self.annotations.pointer_down(pt);
+                if let Some(new_id) = self.annotations.selected_id {
+                    self.begin_text_editing(new_id, "", window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+
             let wants_annotation = self.annotations.tool != AnnotationTool::Select
                 || (!self.annotations.items.is_empty()
                     && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
@@ -372,13 +770,46 @@ impl ScreenshotOverlayView {
         );
     }
 
+    fn handle_right_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let lx = f32::from(ev.position.x);
+        let ly = f32::from(ev.position.y);
+        self.cursor_local = Some((lx, ly));
+        let pos = self.local_to_physical(lx, ly);
+
+        let inside_selection = self
+            .fsm
+            .active_selection()
+            .is_some_and(|sel| sel.contains_point(pos.0, pos.1));
+
+        if !inside_selection {
+            self.trigger_cancel(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Inside the highlight selection, right-click only cancels an unfinished polyline draft.
+        if self.annotations.has_active_polyline_draft() {
+            if self.annotations.cancel_draft() {
+                self.refresh_annotated_preview(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+
     fn handle_scroll_wheel(
         &mut self,
         ev: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.annotations.tool == AnnotationTool::Select && !self.annotations.is_selected_arrow()
+        if self.annotations.tool == AnnotationTool::Select
+            && !self.annotations.has_scalable_selection()
         {
             return;
         }
@@ -387,13 +818,7 @@ impl ScreenshotOverlayView {
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
         };
         if dy.abs() > 0.01 {
-            if self
-                .annotations
-                .adjust_wheel_with_selection(if dy > 0.0 { 1.0 } else { -1.0 })
-            {
-                self.refresh_annotated_preview(window, cx);
-            }
-            cx.notify();
+            self.step_tool_size(if dy > 0.0 { 1.0 } else { -1.0 }, window, cx);
             cx.stop_propagation();
         }
     }
@@ -411,35 +836,58 @@ impl ScreenshotOverlayView {
             ev.keystroke.modifiers.control
         };
 
-        match key {
-            "z" | "Z" if primary_mod && ev.keystroke.modifiers.shift => {
-                if self.annotations.redo() {
+        // While the virtual text input box is active, only intercept Escape to exit text editing;
+        // let all typing, IME composition, Enter, Backspace, and arrows flow directly to `Input`.
+        if self.editing_text_id.is_some() {
+            if key == "escape" {
+                self.finish_text_editing(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // While the inline OCR result panel is open, Escape closes the panel first while all other
+        // shortcuts (e.g. Cmd/Ctrl+C, Cmd/Ctrl+A) flow naturally to the selectable text box.
+        if self.ocr_panel.is_open() {
+            if key == "escape" {
+                self.close_ocr_panel(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if self.annotations.has_active_polyline_draft() {
+            if key == "enter" {
+                if self.annotations.finish_polyline_draft() {
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }
+                cx.stop_propagation();
+                return;
+            }
+            if key == "escape" {
+                if self.annotations.cancel_draft() {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        match key {
+            "z" | "Z" if primary_mod && ev.keystroke.modifiers.shift => {
+                self.trigger_redo(window, cx);
                 cx.stop_propagation();
                 return;
             }
             "z" | "Z" if primary_mod => {
-                if self.annotations.undo() {
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
+                self.trigger_undo(window, cx);
                 cx.stop_propagation();
                 return;
             }
             "backspace" | "delete" if self.annotations.selected_id.is_some() => {
-                let changed =
-                    if key == "backspace" && self.annotations.is_selected_text() && !primary_mod {
-                        if self.annotations.pop_char_from_selected_text() {
-                            true
-                        } else {
-                            self.annotations.delete_selected()
-                        }
-                    } else {
-                        self.annotations.delete_selected()
-                    };
-                if changed {
+                if self.annotations.delete_selected() {
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }
@@ -449,45 +897,25 @@ impl ScreenshotOverlayView {
             _ => {}
         }
 
-        if self.annotations.is_selected_text()
-            && !primary_mod
-            && !ev.keystroke.modifiers.control
-            && !ev.keystroke.modifiers.platform
-            && !matches!(
-                key,
-                "escape" | "enter" | "tab" | "up" | "down" | "left" | "right"
-            )
-            && let Some(ref ch) = ev.keystroke.key_char
-            && !ch.is_empty()
-            && !ch.chars().any(char::is_control)
-        {
-            if self.annotations.append_text_to_selected(ch) {
-                self.refresh_annotated_preview(window, cx);
-                cx.notify();
-            }
-            cx.stop_propagation();
-            return;
-        }
-
         match key {
             "escape" => {
                 self.apply_fsm_input(ScreenshotInput::EscapePressed, cx);
                 cx.stop_propagation();
             }
             "enter" => {
-                self.apply_fsm_input(ScreenshotInput::CommitAction(ScreenshotAction::Copy), cx);
+                self.trigger_commit(ScreenshotAction::Copy, window, cx);
                 cx.stop_propagation();
             }
             "t" | "T" => {
-                self.apply_fsm_input(ScreenshotInput::CommitAction(ScreenshotAction::Pin), cx);
+                self.trigger_commit(ScreenshotAction::Pin, window, cx);
                 cx.stop_propagation();
             }
             "o" | "O" => {
-                self.apply_fsm_input(ScreenshotInput::CommitAction(ScreenshotAction::Ocr), cx);
+                self.start_inline_ocr(window, cx);
                 cx.stop_propagation();
             }
             "s" | "S" if primary_mod => {
-                self.apply_fsm_input(ScreenshotInput::CommitAction(ScreenshotAction::Save), cx);
+                self.trigger_commit(ScreenshotAction::Save, window, cx);
                 cx.stop_propagation();
             }
             "c" | "C" if !primary_mod => {
@@ -503,9 +931,9 @@ impl ScreenshotOverlayView {
             "=" | "+"
                 if !primary_mod
                     && !ev.keystroke.modifiers.control
-                    && self.annotations.is_selected_arrow() =>
+                    && self.annotations.has_scalable_selection() =>
             {
-                if self.annotations.scale_selected_arrow(1.0) {
+                if self.annotations.scale_selected_item(1.0) {
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }
@@ -513,9 +941,9 @@ impl ScreenshotOverlayView {
             }
             "-" if !primary_mod
                 && !ev.keystroke.modifiers.control
-                && self.annotations.is_selected_arrow() =>
+                && self.annotations.has_scalable_selection() =>
             {
-                if self.annotations.scale_selected_arrow(-1.0) {
+                if self.annotations.scale_selected_item(-1.0) {
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }
@@ -693,6 +1121,82 @@ impl ScreenshotOverlayView {
         els
     }
 
+    fn render_virtual_text_input_box(
+        &self,
+        selection: SelectionRect,
+        palette: &ThemePalette,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let id = self.editing_text_id?;
+        let (pos, _, color, font_size) = self.annotations.text_item_by_id(id)?;
+        let (sx, sy, sw, _sh) = self.selection_to_local(selection);
+        let scale = self.safe_scale();
+        let font_px = (font_size / scale).clamp(10.0, 72.0);
+        let line_px = (font_px * 1.35).max(font_px + 4.0);
+        let box_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
+        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y).max(sy);
+        let max_w = ((sx + sw) - box_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
+
+        let live_text = self.text_input.read(cx).value();
+        let est_units: f32 = live_text
+            .chars()
+            .map(|c| if c.is_ascii() { 0.65 } else { 1.15 })
+            .sum();
+        let box_w = (est_units * font_px + 36.0)
+            .max(VIRTUAL_TEXT_BOX_MIN_W)
+            .min(max_w);
+        let box_h = line_px + VIRTUAL_TEXT_BOX_PAD_Y * 2.0 + 4.0;
+        let text_ink = rgb(color.to_hex_u32());
+        let box_bg = if color == AnnotationColor::WHITE {
+            hsla(0.0, 0.0, 0.06, 0.28)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.14)
+        };
+
+        Some(
+            div()
+                .id("screenshot-text-input-box")
+                .debug_selector(|| "screenshot-text-input-box".to_owned())
+                .occlude()
+                .absolute()
+                .left(px(box_x))
+                .top(px(box_y))
+                .w(px(box_w))
+                .min_h(px(box_h))
+                .px(px(VIRTUAL_TEXT_BOX_PAD_X))
+                .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
+                .rounded(px(4.0))
+                .bg(box_bg)
+                .border_1()
+                .border_color(palette.accent_blue)
+                .shadow(palette.popover_shadows())
+                .cursor_text()
+                .flex()
+                .items_center()
+                .font_family(ui_font_family())
+                .text_size(px(font_px))
+                .line_height(px(line_px))
+                .text_color(text_ink)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div().w_full().min_w_0().child(input_shield(
+                        "screenshot-text-input-shield",
+                        Input::new(&self.text_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .h(px(line_px))
+                            .text_size(px(font_px))
+                            .text_color(text_ink)
+                            .into_any_element(),
+                    )),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_loupe(&self, disp_w: f32, disp_h: f32) -> Option<AnyElement> {
         let (lx, ly) = self.cursor_local?;
         let (grid, center) =
@@ -798,322 +1302,6 @@ impl ScreenshotOverlayView {
                 .into_any_element(),
         )
     }
-
-    fn render_toolbar(
-        &self,
-        selection: SelectionRect,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let (tx, ty) = compute_toolbar_position(
-            selection,
-            self.frame.bounds,
-            TOOLBAR_ESTIMATED_W,
-            TOOLBAR_ESTIMATED_H,
-            self.safe_scale(),
-        );
-        let save_hint = if primary_modifier_is_command() {
-            "⌘S"
-        } else {
-            "Ctrl+S"
-        };
-
-        let btn = |id: &'static str,
-                   label: String,
-                   hint: &'static str,
-                   primary: bool,
-                   action: Option<ScreenshotAction>,
-                   cx: &mut Context<'_, Self>| {
-            let bg = if primary {
-                palette.accent_blue
-            } else {
-                palette.bg_surface
-            };
-            let fg = if primary {
-                rgb(0xFFFFFF).into()
-            } else {
-                palette.text_primary
-            };
-            div()
-                .id(SharedString::from(id))
-                .occlude()
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(bg)
-                .hover(|s| s.opacity(0.88))
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(act) = action {
-                        this.apply_fsm_input(ScreenshotInput::CommitAction(act), cx);
-                    } else {
-                        this.apply_fsm_input(ScreenshotInput::EscapePressed, cx);
-                    }
-                    cx.stop_propagation();
-                }))
-                .child(
-                    div()
-                        .font_family(ui_font_family())
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .font_family(mono_font_family())
-                        .text_size(px(9.5))
-                        .text_color(if primary {
-                            hsla(0.0, 0.0, 1.0, 0.85)
-                        } else {
-                            palette.text_tertiary
-                        })
-                        .child(hint),
-                )
-        };
-
-        let active_tool = self.annotations.tool;
-        let tool_btn = |id: &'static str,
-                        label: &'static str,
-                        tool: AnnotationTool,
-                        cx: &mut Context<'_, Self>| {
-            let selected = active_tool == tool;
-            div()
-                .id(SharedString::from(id))
-                .occlude()
-                .cursor_pointer()
-                .px(px(6.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if selected {
-                    palette.accent_blue_soft
-                } else {
-                    palette.bg_surface
-                })
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if selected {
-                    palette.accent_blue
-                } else {
-                    palette.text_secondary
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let next = if this.annotations.tool == tool {
-                        AnnotationTool::Select
-                    } else {
-                        tool
-                    };
-                    this.annotations.set_tool(next);
-                    cx.notify();
-                    cx.stop_propagation();
-                }))
-                .child(label)
-        };
-
-        let mut annotation_row = div()
-            .flex()
-            .items_center()
-            .gap(px(3.0))
-            .child(tool_btn("ss-tool-rect", "□", AnnotationTool::Rect, cx))
-            .child(tool_btn(
-                "ss-tool-ellipse",
-                "○",
-                AnnotationTool::Ellipse,
-                cx,
-            ))
-            .child(tool_btn("ss-tool-arrow", "↗", AnnotationTool::Arrow, cx))
-            .child(tool_btn(
-                "ss-tool-num-arrow",
-                "①↗",
-                AnnotationTool::NumberedArrow,
-                cx,
-            ))
-            .child(tool_btn("ss-tool-pen", "✎", AnnotationTool::Pen, cx))
-            .child(tool_btn(
-                "ss-tool-hi",
-                "HL",
-                AnnotationTool::Highlighter,
-                cx,
-            ))
-            .child(tool_btn("ss-tool-mosaic", "▦", AnnotationTool::Mosaic, cx))
-            .child(tool_btn("ss-tool-blur", "◌", AnnotationTool::Blur, cx))
-            .child(tool_btn("ss-tool-text", "T", AnnotationTool::Text, cx))
-            .child(tool_btn(
-                "ss-tool-counter",
-                "①",
-                AnnotationTool::CounterBubble,
-                cx,
-            ))
-            .child(tool_btn(
-                "ss-tool-spotlight",
-                "◎",
-                AnnotationTool::Spotlight,
-                cx,
-            ));
-
-        for (idx, color) in AnnotationColor::PALETTE.iter().copied().enumerate() {
-            let is_cur = self.annotations.color == color;
-            annotation_row = annotation_row.child(
-                div()
-                    .id(SharedString::from(format!("ss-color-{idx}")))
-                    .occlude()
-                    .cursor_pointer()
-                    .size(px(14.0))
-                    .rounded(px(999.0))
-                    .bg(rgb(color.to_hex_u32()))
-                    .border_1()
-                    .border_color(if is_cur {
-                        palette.accent_blue
-                    } else {
-                        palette.divider_subtle
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.annotations.set_color(color);
-                        cx.notify();
-                        cx.stop_propagation();
-                    })),
-            );
-        }
-
-        annotation_row = annotation_row
-            .child(
-                div()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(palette.bg_surface)
-                    .font_family(mono_font_family())
-                    .text_size(px(9.5))
-                    .text_color(palette.text_secondary)
-                    .child(if self.annotations.tool == AnnotationTool::Text {
-                        format!("{}pt", self.annotations.font_size.round() as u32)
-                    } else {
-                        format!("{}px", self.annotations.stroke_width.round() as u32)
-                    }),
-            )
-            .child(
-                div()
-                    .id("ss-btn-undo")
-                    .occlude()
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(palette.bg_surface)
-                    .text_size(px(10.0))
-                    .text_color(if self.annotations.can_undo() {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, win, cx| {
-                        if this.annotations.undo() {
-                            this.refresh_annotated_preview(win, cx);
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .child("↩"),
-            )
-            .child(
-                div()
-                    .id("ss-btn-redo")
-                    .occlude()
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(palette.bg_surface)
-                    .text_size(px(10.0))
-                    .text_color(if self.annotations.can_redo() {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, win, cx| {
-                        if this.annotations.redo() {
-                            this.refresh_annotated_preview(win, cx);
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .child("↪"),
-            );
-
-        let action_row = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(btn(
-                "ss-btn-copy",
-                t!("screenshot.toolbar.copy").into_owned(),
-                "↵",
-                true,
-                Some(ScreenshotAction::Copy),
-                cx,
-            ))
-            .child(btn(
-                "ss-btn-pin",
-                t!("screenshot.toolbar.pin").into_owned(),
-                "T",
-                false,
-                Some(ScreenshotAction::Pin),
-                cx,
-            ))
-            .child(btn(
-                "ss-btn-ocr",
-                t!("screenshot.toolbar.ocr").into_owned(),
-                "O",
-                false,
-                Some(ScreenshotAction::Ocr),
-                cx,
-            ))
-            .child(btn(
-                "ss-btn-save",
-                t!("screenshot.toolbar.save").into_owned(),
-                save_hint,
-                false,
-                Some(ScreenshotAction::Save),
-                cx,
-            ))
-            .child(btn(
-                "ss-btn-cancel",
-                t!("screenshot.toolbar.cancel").into_owned(),
-                "Esc",
-                false,
-                None,
-                cx,
-            ));
-
-        div()
-            .id("screenshot-action-toolbar")
-            .debug_selector(|| "screenshot-action-toolbar".to_owned())
-            .occlude()
-            .absolute()
-            .left(px(tx))
-            .top(px(ty))
-            .px(px(6.0))
-            .py(px(5.0))
-            .rounded(px(9.0))
-            .bg(palette.bg_window)
-            .border_1()
-            .border_color(palette.divider_subtle)
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(annotation_row)
-            .child(action_row)
-            .into_any_element()
-    }
 }
 
 impl Render for ScreenshotOverlayView {
@@ -1135,6 +1323,11 @@ impl Render for ScreenshotOverlayView {
         };
         let is_selected = matches!(state, ScreenshotState::Selected { drag: None, .. });
         let show_loupe = !is_selected;
+        let canvas_cursor = match self.annotations.tool {
+            AnnotationTool::Text => CursorStyle::IBeam,
+            AnnotationTool::Eraser => CursorStyle::PointingHand,
+            _ => CursorStyle::Crosshair,
+        };
 
         let mut root = div()
             .id("screenshot-overlay-root")
@@ -1143,7 +1336,7 @@ impl Render for ScreenshotOverlayView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
-            .cursor(CursorStyle::Crosshair)
+            .cursor(canvas_cursor)
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &ToggleLoupeColorFormat, _, cx| {
                 this.rgb_mode = !this.rgb_mode;
@@ -1152,6 +1345,10 @@ impl Render for ScreenshotOverlayView {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::handle_right_mouse_down),
+            )
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .capture_key_down(cx.listener(Self::handle_key_down));
 
@@ -1196,12 +1393,22 @@ impl Render for ScreenshotOverlayView {
             }
         }
 
+        if is_selected
+            && let Some(sel) = active_rect
+            && let Some(text_box) = self.render_virtual_text_input_box(sel, &palette, cx)
+        {
+            root = root.child(text_box);
+        }
+
         if show_loupe && let Some(loupe) = self.render_loupe(disp_w, disp_h) {
             root = root.child(loupe);
         }
 
         if is_selected && let Some(sel) = active_rect {
-            root = root.child(self.render_toolbar(sel, &palette, cx));
+            root = root.child(self.render_toolbar(sel, disp_h, &palette, cx));
+            if let Some(ocr_panel) = self.render_ocr_panel(sel, &palette, cx) {
+                root = root.child(ocr_panel);
+            }
         }
 
         root

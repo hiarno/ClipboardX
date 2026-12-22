@@ -16,6 +16,11 @@ enum ActiveGesture {
     Drawing {
         anchor: AnnotationPoint,
     },
+    DrawingPolyline {
+        drag_anchor: AnnotationPoint,
+        dragged: bool,
+    },
+    PlacingPolyline,
     Moving {
         item_id: u64,
         last_pos: AnnotationPoint,
@@ -29,11 +34,13 @@ enum ActiveGesture {
 }
 
 /// Pure annotation editor state machine with undo/redo, selection/dragging, deletion,
-/// and scroll-wheel stroke/font sizing.
+/// and scroll-wheel scaling / sizing.
 #[derive(Debug, Clone)]
 pub struct AnnotationFsm {
     pub tool: AnnotationTool,
     pub color: AnnotationColor,
+    pub glow_enabled: bool,
+    pub glow_color_override: Option<AnnotationColor>,
     pub stroke_width: f32,
     pub font_size: f32,
     pub items: Vec<AnnotationItem>,
@@ -56,6 +63,8 @@ impl AnnotationFsm {
         Self {
             tool: AnnotationTool::Select,
             color: AnnotationColor::RED,
+            glow_enabled: true,
+            glow_color_override: None,
             stroke_width: 3.0,
             font_size: 20.0,
             items: Vec::new(),
@@ -69,6 +78,9 @@ impl AnnotationFsm {
     }
 
     pub fn set_tool(&mut self, tool: AnnotationTool) {
+        if self.has_active_polyline_draft() {
+            let _ = self.finish_polyline_draft();
+        }
         self.tool = tool;
         self.draft = None;
         self.gesture = None;
@@ -77,8 +89,81 @@ impl AnnotationFsm {
         }
     }
 
+    /// Returns `true` while a multi-point polyline arrow is awaiting additional clicks or finish.
+    pub fn has_active_polyline_draft(&self) -> bool {
+        matches!(
+            self.gesture,
+            Some(ActiveGesture::PlacingPolyline | ActiveGesture::DrawingPolyline { .. })
+        ) && matches!(
+            self.draft.as_ref().map(|d| &d.kind),
+            Some(AnnotationKind::PolylineArrow { .. })
+        )
+    }
+
+    /// Commits an in-progress multi-point polyline arrow draft when it has meaningful length.
+    pub fn finish_polyline_draft(&mut self) -> bool {
+        self.gesture = None;
+        let Some(mut draft) = self.draft.take() else {
+            return false;
+        };
+        if let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind {
+            // Trim trailing duplicate hover point produced right after a double-click.
+            while points.len() > 2 {
+                let last = points[points.len() - 1];
+                let prev = points[points.len() - 2];
+                let dx = last.x - prev.x;
+                let dy = last.y - prev.y;
+                if dx * dx + dy * dy < 4.0 {
+                    points.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+        if is_meaningful_draft(&draft) {
+            self.push_undo_snapshot();
+            let id = draft.id;
+            self.items.push(draft);
+            self.selected_id = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels any uncommitted drawing draft (including an in-progress polyline arrow).
+    pub fn cancel_draft(&mut self) -> bool {
+        let had = self.draft.is_some() || self.gesture.is_some();
+        self.draft = None;
+        self.gesture = None;
+        had
+    }
+
     pub fn set_color(&mut self, color: AnnotationColor) {
         self.color = color;
+        // Reset explicit glow override so the soft halo tracks the newly selected stroke hue.
+        self.glow_color_override = None;
+    }
+
+    pub fn set_glow_enabled(&mut self, enabled: bool) {
+        self.glow_enabled = enabled;
+    }
+
+    /// Sets an explicit outer soft-glow color (`None` = automatic same-hue glow).
+    pub fn set_glow_color(&mut self, color: Option<AnnotationColor>) {
+        self.glow_enabled = true;
+        self.glow_color_override = color;
+    }
+
+    /// Returns the effective outer soft-glow color for newly drawn vector marks.
+    pub fn effective_glow_color(&self) -> Option<AnnotationColor> {
+        if !self.glow_enabled {
+            return None;
+        }
+        Some(
+            self.glow_color_override
+                .unwrap_or_else(|| self.color.default_glow_color()),
+        )
     }
 
     pub fn set_stroke_width(&mut self, width: f32) {
@@ -104,6 +189,14 @@ impl AnnotationFsm {
         self.items.iter().any(|it| it.id == sel && it.is_arrow())
     }
 
+    /// Returns `true` when the currently selected annotation supports scroll-wheel scaling.
+    pub fn has_scalable_selection(&self) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        self.items.iter().any(|it| it.id == sel && it.is_scalable())
+    }
+
     /// Returns the topmost arrow ID and endpoint handle under `pos`, preferring the active selection.
     pub fn hit_test_arrow_endpoint(&self, pos: AnnotationPoint) -> Option<(u64, ArrowEndpoint)> {
         if let Some(sel) = self.selected_id
@@ -118,9 +211,9 @@ impl AnnotationFsm {
             .find_map(|it| it.hit_test_arrow_endpoint(pos).map(|ep| (it.id, ep)))
     }
 
-    /// Uniformly scales the currently selected arrow (`Arrow` or `NumberedArrow`) about its midpoint.
-    pub fn scale_selected_arrow(&mut self, delta_steps: f32) -> bool {
-        if !self.is_selected_arrow() || delta_steps.abs() <= 0.001 {
+    /// Uniformly scales the currently selected annotation about its geometric center.
+    pub fn scale_selected_item(&mut self, delta_steps: f32) -> bool {
+        if !self.has_scalable_selection() || delta_steps.abs() <= 0.001 {
             return false;
         }
         let Some(sel) = self.selected_id else {
@@ -129,32 +222,54 @@ impl AnnotationFsm {
         let factor = 1.12_f32.powf(delta_steps.clamp(-4.0, 4.0));
         self.push_undo_snapshot();
         let mut updated_width = None;
+        let mut updated_font = None;
         let scaled = self
             .items
             .iter_mut()
             .find(|it| it.id == sel)
             .is_some_and(|item| {
-                let ok = item.scale_arrow(factor);
+                let ok = item.scale_about_center(factor);
                 if ok {
-                    updated_width = match item.kind {
+                    match item.kind {
                         AnnotationKind::Arrow { stroke_width, .. }
-                        | AnnotationKind::NumberedArrow { stroke_width, .. } => Some(stroke_width),
-                        _ => None,
-                    };
+                        | AnnotationKind::PolylineArrow { stroke_width, .. }
+                        | AnnotationKind::NumberedArrow { stroke_width, .. }
+                        | AnnotationKind::Rect { stroke_width, .. }
+                        | AnnotationKind::Ellipse { stroke_width, .. } => {
+                            updated_width = Some(stroke_width);
+                        }
+                        AnnotationKind::Text { font_size, .. } => {
+                            updated_font = Some(font_size);
+                        }
+                        _ => {}
+                    }
                 }
                 ok
             });
         if let Some(w) = updated_width {
-            self.stroke_width = w;
+            self.stroke_width = w.clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX);
+        }
+        if let Some(fs) = updated_font {
+            self.font_size = fs.clamp(ANNOTATION_FONT_MIN, ANNOTATION_FONT_MAX);
         }
         scaled
     }
 
-    /// Scales the selected arrow when one is active (returning `true` so callers re-composite the
-    /// preview), or otherwise adjusts the active tool's font size / stroke width.
+    /// Uniformly scales the currently selected arrow (`Arrow`, `PolylineArrow`, or `NumberedArrow`)
+    /// about its center.
+    pub fn scale_selected_arrow(&mut self, delta_steps: f32) -> bool {
+        if !self.is_selected_arrow() {
+            return false;
+        }
+        self.scale_selected_item(delta_steps)
+    }
+
+    /// Scales the currently selected / most recently drawn annotation when one is active
+    /// (returning `true` so callers re-composite the preview), or otherwise adjusts the active
+    /// tool's font size / stroke width.
     pub fn adjust_wheel_with_selection(&mut self, delta_steps: f32) -> bool {
-        if self.is_selected_arrow() {
-            return self.scale_selected_arrow(delta_steps);
+        if self.has_scalable_selection() {
+            return self.scale_selected_item(delta_steps);
         }
         self.adjust_wheel(delta_steps);
         false
@@ -237,9 +352,44 @@ impl AnnotationFsm {
             return;
         }
 
+        if self.tool == AnnotationTool::Eraser {
+            let id = self.alloc_id();
+            self.draft = Some(AnnotationItem {
+                id,
+                kind: AnnotationKind::EraserStroke {
+                    points: vec![pos],
+                    stroke_width: (self.stroke_width * 5.0).clamp(12.0, 64.0),
+                },
+            });
+            self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            return;
+        }
+
+        if self.tool == AnnotationTool::PolylineArrow
+            && matches!(self.gesture, Some(ActiveGesture::PlacingPolyline))
+            && let Some(ref mut draft) = self.draft
+            && let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind
+        {
+            if let Some(last) = points.last_mut() {
+                *last = pos;
+            }
+            let should_add = if points.len() >= 2 {
+                let prev = points[points.len() - 2];
+                let dx = pos.x - prev.x;
+                let dy = pos.y - prev.y;
+                dx * dx + dy * dy >= 9.0
+            } else {
+                true
+            };
+            if should_add {
+                points.push(pos);
+            }
+            return;
+        }
+
         if matches!(
             self.tool,
-            AnnotationTool::Arrow | AnnotationTool::NumberedArrow
+            AnnotationTool::Arrow | AnnotationTool::PolylineArrow | AnnotationTool::NumberedArrow
         ) && let Some(sel) = self.selected_id
             && let Some(ep) = self
                 .items
@@ -256,6 +406,7 @@ impl AnnotationFsm {
         }
 
         let id = self.alloc_id();
+        let glow_color = self.effective_glow_color();
         match self.tool {
             AnnotationTool::CounterBubble => {
                 self.push_undo_snapshot();
@@ -268,6 +419,7 @@ impl AnnotationFsm {
                         number,
                         color: self.color,
                         radius,
+                        glow_color,
                     },
                 });
                 self.selected_id = Some(id);
@@ -278,7 +430,7 @@ impl AnnotationFsm {
                     id,
                     kind: AnnotationKind::Text {
                         pos,
-                        text: "Text".to_owned(),
+                        text: String::new(),
                         color: self.color,
                         font_size: self.font_size,
                     },
@@ -292,6 +444,7 @@ impl AnnotationFsm {
                         rect: AnnotationRect::from_points(pos, pos),
                         color: self.color,
                         stroke_width: self.stroke_width,
+                        glow_color,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
@@ -303,6 +456,7 @@ impl AnnotationFsm {
                         rect: AnnotationRect::from_points(pos, pos),
                         color: self.color,
                         stroke_width: self.stroke_width,
+                        glow_color,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
@@ -315,9 +469,25 @@ impl AnnotationFsm {
                         end: pos,
                         color: self.color,
                         stroke_width: self.stroke_width,
+                        glow_color,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::PolylineArrow => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::PolylineArrow {
+                        points: vec![pos, pos],
+                        color: self.color,
+                        stroke_width: self.stroke_width,
+                        glow_color,
+                    },
+                });
+                self.gesture = Some(ActiveGesture::DrawingPolyline {
+                    drag_anchor: pos,
+                    dragged: false,
+                });
             }
             AnnotationTool::NumberedArrow => {
                 let number = self.next_step_number();
@@ -331,6 +501,7 @@ impl AnnotationFsm {
                         color: self.color,
                         stroke_width: self.stroke_width,
                         badge_radius,
+                        glow_color,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
@@ -348,6 +519,7 @@ impl AnnotationFsm {
                             self.stroke_width
                         },
                         highlighter,
+                        glow_color,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
@@ -357,6 +529,17 @@ impl AnnotationFsm {
                     id,
                     kind: AnnotationKind::Mosaic {
                         rect: AnnotationRect::from_points(pos, pos),
+                        block_size: (self.stroke_width.round() as u32 * 3).clamp(6, 40),
+                    },
+                });
+                self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
+            }
+            AnnotationTool::MosaicBrush => {
+                self.draft = Some(AnnotationItem {
+                    id,
+                    kind: AnnotationKind::MosaicStroke {
+                        points: vec![pos],
+                        stroke_width: (self.stroke_width * 5.0).clamp(14.0, 64.0),
                         block_size: (self.stroke_width.round() as u32 * 3).clamp(6, 40),
                     },
                 });
@@ -382,7 +565,7 @@ impl AnnotationFsm {
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
             }
-            AnnotationTool::Select => {}
+            AnnotationTool::Select | AnnotationTool::Eraser => {}
         }
     }
 
@@ -405,7 +588,9 @@ impl AnnotationFsm {
                         | AnnotationKind::NumberedArrow { end, .. } => {
                             *end = pos;
                         }
-                        AnnotationKind::Freehand { points, .. } => {
+                        AnnotationKind::Freehand { points, .. }
+                        | AnnotationKind::MosaicStroke { points, .. }
+                        | AnnotationKind::EraserStroke { points, .. } => {
                             let should_push = points.last().is_none_or(|last| {
                                 let dx = pos.x - last.x;
                                 let dy = pos.y - last.y;
@@ -415,8 +600,46 @@ impl AnnotationFsm {
                                 points.push(pos);
                             }
                         }
-                        AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => {}
+                        AnnotationKind::PolylineArrow { .. }
+                        | AnnotationKind::Text { .. }
+                        | AnnotationKind::CounterBubble { .. } => {}
                     }
+                }
+            }
+            ActiveGesture::DrawingPolyline {
+                drag_anchor,
+                mut dragged,
+            } => {
+                let dx = pos.x - drag_anchor.x;
+                let dy = pos.y - drag_anchor.y;
+                if dx * dx + dy * dy >= 36.0 {
+                    dragged = true;
+                }
+                if let Some(ref mut draft) = self.draft
+                    && let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind
+                {
+                    if dragged {
+                        let elbow = if dx.abs() >= dy.abs() {
+                            AnnotationPoint::new(pos.x, drag_anchor.y)
+                        } else {
+                            AnnotationPoint::new(drag_anchor.x, pos.y)
+                        };
+                        *points = vec![drag_anchor, elbow, pos];
+                    } else if let Some(last) = points.last_mut() {
+                        *last = pos;
+                    }
+                }
+                self.gesture = Some(ActiveGesture::DrawingPolyline {
+                    drag_anchor,
+                    dragged,
+                });
+            }
+            ActiveGesture::PlacingPolyline => {
+                if let Some(ref mut draft) = self.draft
+                    && let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind
+                    && let Some(last) = points.last_mut()
+                {
+                    *last = pos;
                 }
             }
             ActiveGesture::Moving {
@@ -462,13 +685,25 @@ impl AnnotationFsm {
     }
 
     pub fn pointer_up(&mut self) {
+        if let Some(ActiveGesture::DrawingPolyline { dragged, .. }) = self.gesture {
+            if dragged {
+                let _ = self.finish_polyline_draft();
+            } else {
+                self.gesture = Some(ActiveGesture::PlacingPolyline);
+            }
+            return;
+        }
+        if matches!(self.gesture, Some(ActiveGesture::PlacingPolyline)) {
+            return;
+        }
         if let Some(draft) = self.draft.take()
             && is_meaningful_draft(&draft)
         {
             self.push_undo_snapshot();
             let id = draft.id;
+            let selectable = draft.is_scalable();
             self.items.push(draft);
-            self.selected_id = Some(id);
+            self.selected_id = selectable.then_some(id);
         }
         self.gesture = None;
     }
@@ -482,6 +717,93 @@ impl AnnotationFsm {
             .map(|it| it.id)
     }
 
+    /// Returns the topmost `Text` annotation ID under `pos`, if any.
+    pub fn hit_test_text_item(&self, pos: AnnotationPoint) -> Option<u64> {
+        self.items
+            .iter()
+            .rev()
+            .find(|it| matches!(it.kind, AnnotationKind::Text { .. }) && it.hit_test(pos))
+            .map(|it| it.id)
+    }
+
+    /// Returns geometry and styling metadata for the text annotation with `id`.
+    pub fn text_item_by_id(
+        &self,
+        id: u64,
+    ) -> Option<(AnnotationPoint, &str, AnnotationColor, f32)> {
+        self.items.iter().find_map(|it| {
+            if it.id != id {
+                return None;
+            }
+            match &it.kind {
+                AnnotationKind::Text {
+                    pos,
+                    text,
+                    color,
+                    font_size,
+                } => Some((*pos, text.as_str(), *color, *font_size)),
+                _ => None,
+            }
+        })
+    }
+
+    /// Updates the text payload of a specific `Text` annotation by `id`.
+    pub fn update_text_by_id(&mut self, id: u64, text: String) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
+            && let AnnotationKind::Text {
+                text: ref mut t, ..
+            } = item.kind
+        {
+            *t = text;
+            return true;
+        }
+        false
+    }
+
+    /// Updates the color and font size of a specific `Text` annotation by `id`.
+    pub fn update_text_style_by_id(
+        &mut self,
+        id: u64,
+        color: AnnotationColor,
+        font_size: f32,
+    ) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
+            && let AnnotationKind::Text {
+                color: ref mut c,
+                font_size: ref mut fs,
+                ..
+            } = item.kind
+        {
+            *c = color;
+            *fs = font_size.clamp(ANNOTATION_FONT_MIN, ANNOTATION_FONT_MAX);
+            return true;
+        }
+        false
+    }
+
+    /// Removes `id` when it is still an empty `Text` annotation and cleans up its redundant undo
+    /// snapshot if it was the most recent action.
+    pub fn finalize_empty_text(&mut self, id: u64) -> bool {
+        let Some(idx) = self.items.iter().position(|it| {
+            it.id == id
+                && matches!(&it.kind, AnnotationKind::Text { text, .. } if text.trim().is_empty())
+        }) else {
+            return false;
+        };
+        self.items.remove(idx);
+        if self.selected_id == Some(id) {
+            self.selected_id = None;
+        }
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|snap| *snap == self.items)
+        {
+            self.undo_stack.pop();
+        }
+        true
+    }
+
     /// Returns `true` when the currently selected annotation is a `Text` item.
     pub fn is_selected_text(&self) -> bool {
         let Some(sel) = self.selected_id else {
@@ -492,8 +814,7 @@ impl AnnotationFsm {
             .any(|it| it.id == sel && matches!(it.kind, AnnotationKind::Text { .. }))
     }
 
-    /// Appends `s` to the currently selected `Text` annotation, replacing the initial `"Text"`
-    /// placeholder on the first edit.
+    /// Appends `s` to the currently selected `Text` annotation.
     pub fn append_text_to_selected(&mut self, s: &str) -> bool {
         let Some(sel) = self.selected_id else {
             return false;
@@ -506,9 +827,6 @@ impl AnnotationFsm {
                 text: ref mut t, ..
             } = item.kind
         {
-            if t == "Text" {
-                t.clear();
-            }
             t.push_str(s);
             return true;
         }
@@ -593,7 +911,17 @@ fn is_meaningful_draft(item: &AnnotationItem) -> bool {
             let dy = end.y - start.y;
             dx * dx + dy * dy >= 9.0
         }
-        AnnotationKind::Freehand { points, .. } => !points.is_empty(),
+        AnnotationKind::PolylineArrow { points, .. } => {
+            points.len() >= 2
+                && points.windows(2).any(|w| {
+                    let dx = w[1].x - w[0].x;
+                    let dy = w[1].y - w[0].y;
+                    dx * dx + dy * dy >= 9.0
+                })
+        }
+        AnnotationKind::Freehand { points, .. }
+        | AnnotationKind::MosaicStroke { points, .. }
+        | AnnotationKind::EraserStroke { points, .. } => !points.is_empty(),
         AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => true,
     }
 }
@@ -672,6 +1000,14 @@ mod tests {
         fsm.set_tool(AnnotationTool::Text);
         fsm.pointer_down(AnnotationPoint::new(50.0, 60.0));
         assert!(fsm.is_selected_text());
+        let initial_text = match &fsm.items[0].kind {
+            AnnotationKind::Text { text, .. } => text.as_str(),
+            _ => unreachable!(),
+        };
+        assert!(
+            initial_text.is_empty(),
+            "new text annotation must start empty instead of placeholder text"
+        );
         assert!(
             fsm.hit_test_item(AnnotationPoint::new(55.0, 65.0))
                 .is_some()
@@ -684,6 +1020,148 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(text, "Hi");
+    }
+
+    #[test]
+    fn finalize_empty_text_removes_blank_mark_and_cleans_undo_stack() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::Text);
+        fsm.pointer_down(AnnotationPoint::new(30.0, 40.0));
+        let id = fsm.selected_id.expect("new text id");
+        assert!(fsm.finalize_empty_text(id));
+        assert!(fsm.items.is_empty());
+        assert!(!fsm.can_undo());
+    }
+
+    #[test]
+    fn polyline_arrow_supports_drag_elbow_and_multi_click_modes() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::PolylineArrow);
+
+        // Mode 1: Single drag produces a 3-point L-shaped polyline arrow immediately on pointer_up.
+        fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+        fsm.pointer_move(AnnotationPoint::new(110.0, 70.0));
+        fsm.pointer_up();
+        assert_eq!(fsm.items.len(), 1);
+        match &fsm.items[0].kind {
+            AnnotationKind::PolylineArrow { points, .. } => {
+                assert_eq!(points.len(), 3);
+                assert!((points[0].x - 10.0).abs() < 0.01);
+                assert!((points[1].x - 110.0).abs() < 0.01 && (points[1].y - 10.0).abs() < 0.01);
+                assert!((points[2].x - 110.0).abs() < 0.01 && (points[2].y - 70.0).abs() < 0.01);
+            }
+            _ => unreachable!(),
+        }
+
+        // Mode 2: Click-click-click then finish commits multi-segment polyline arrow.
+        fsm.pointer_down(AnnotationPoint::new(200.0, 200.0));
+        fsm.pointer_up();
+        assert!(fsm.has_active_polyline_draft());
+        fsm.pointer_move(AnnotationPoint::new(280.0, 200.0));
+        fsm.pointer_down(AnnotationPoint::new(280.0, 200.0));
+        fsm.pointer_up();
+        fsm.pointer_move(AnnotationPoint::new(280.0, 290.0));
+        fsm.pointer_down(AnnotationPoint::new(280.0, 290.0));
+        fsm.pointer_up();
+        assert!(fsm.finish_polyline_draft());
+        assert_eq!(fsm.items.len(), 2);
+        match &fsm.items[1].kind {
+            AnnotationKind::PolylineArrow { points, .. } => {
+                assert_eq!(points.len(), 3);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn eraser_draws_partial_eraser_stroke_and_undoes_cleanly() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::Arrow);
+        fsm.pointer_down(AnnotationPoint::new(10.0, 30.0));
+        fsm.pointer_move(AnnotationPoint::new(150.0, 30.0));
+        fsm.pointer_up();
+        assert_eq!(fsm.items.len(), 1);
+
+        // Eraser leaves the original arrow intact and records a partial EraserStroke over its middle.
+        fsm.set_tool(AnnotationTool::Eraser);
+        fsm.pointer_down(AnnotationPoint::new(70.0, 20.0));
+        fsm.pointer_move(AnnotationPoint::new(80.0, 40.0));
+        assert!(matches!(
+            fsm.draft.as_ref().map(|d| &d.kind),
+            Some(AnnotationKind::EraserStroke { points, .. }) if points.len() >= 2
+        ));
+        fsm.pointer_up();
+        assert_eq!(fsm.items.len(), 2);
+        assert!(matches!(fsm.items[0].kind, AnnotationKind::Arrow { .. }));
+        assert!(matches!(
+            fsm.items[1].kind,
+            AnnotationKind::EraserStroke { .. }
+        ));
+        assert!(fsm.selected_id.is_none());
+
+        // Single undo removes only the partial eraser stroke.
+        assert!(fsm.undo());
+        assert_eq!(fsm.items.len(), 1);
+    }
+
+    #[test]
+    fn mosaic_brush_and_wheel_scaling_work_for_all_marks() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::MosaicBrush);
+        fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+        fsm.pointer_move(AnnotationPoint::new(60.0, 40.0));
+        fsm.pointer_up();
+        assert_eq!(fsm.items.len(), 1);
+        assert!(matches!(
+            fsm.items[0].kind,
+            AnnotationKind::MosaicStroke { .. }
+        ));
+
+        // Rect scales directly via wheel immediately after drawing.
+        fsm.set_tool(AnnotationTool::Rect);
+        fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+        fsm.pointer_move(AnnotationPoint::new(120.0, 80.0));
+        fsm.pointer_up();
+        assert!(fsm.has_scalable_selection());
+        let orig_w = match &fsm.items[1].kind {
+            AnnotationKind::Rect { rect, .. } => rect.width,
+            _ => unreachable!(),
+        };
+        assert!(fsm.adjust_wheel_with_selection(2.0));
+        let grown_w = match &fsm.items[1].kind {
+            AnnotationKind::Rect { rect, .. } => rect.width,
+            _ => unreachable!(),
+        };
+        assert!(grown_w > orig_w);
+
+        // Highlighter scales directly via wheel and carries default same-hue soft glow color.
+        fsm.set_tool(AnnotationTool::Highlighter);
+        fsm.pointer_down(AnnotationPoint::new(30.0, 30.0));
+        fsm.pointer_move(AnnotationPoint::new(130.0, 30.0));
+        fsm.pointer_up();
+        let (orig_sw, glow) = match &fsm.items[2].kind {
+            AnnotationKind::Freehand {
+                stroke_width,
+                glow_color,
+                ..
+            } => (*stroke_width, *glow_color),
+            _ => unreachable!(),
+        };
+        assert_eq!(glow, Some(AnnotationColor::GLOW_ROSE));
+        // Switching stroke color clears any manual glow override so halo stays same-hue.
+        fsm.set_glow_color(Some(AnnotationColor::GLOW_APRICOT));
+        assert_eq!(
+            fsm.effective_glow_color(),
+            Some(AnnotationColor::GLOW_APRICOT)
+        );
+        fsm.set_color(AnnotationColor::BLUE);
+        assert_eq!(fsm.effective_glow_color(), Some(AnnotationColor::GLOW_SKY));
+        assert!(fsm.adjust_wheel_with_selection(2.0));
+        let grown_sw = match &fsm.items[2].kind {
+            AnnotationKind::Freehand { stroke_width, .. } => *stroke_width,
+            _ => unreachable!(),
+        };
+        assert!(grown_sw > orig_sw);
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub fn sanitize_dbus_sender_token(unique_name: &str) -> String {
 /// `"ALT+v"`, `"CTRL+backslash"`, `"LOGO+SHIFT+v"`, `"F8"`).
 ///
 /// Matches the cross-platform hotkey policy: requires at least one modifier unless the key is a
-/// standalone function key (`F1..=F12`), and always rejects reserved system shortcuts.
+/// standalone function key (`F1..=F20`), and always rejects reserved system shortcuts.
 pub fn to_xdg_portal_preferred_trigger(spec: &str) -> Option<String> {
     if is_reserved_system_hotkey(spec) {
         return None;
@@ -59,9 +59,10 @@ pub fn to_xdg_portal_preferred_trigger(spec: &str) -> Option<String> {
     if parsed.modifiers.shift {
         parts.push("SHIFT");
     }
-    let is_fkey =
-        key_sym.starts_with('F') && key_sym.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
-    if parts.is_empty() && !is_fkey {
+    let is_standalone = (key_sym.starts_with('F')
+        && key_sym.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        || matches!(key_sym, "Scroll_Lock" | "Pause");
+    if parts.is_empty() && !is_standalone {
         return None;
     }
     parts.push(key_sym);
@@ -118,6 +119,16 @@ const fn portal_keysym_name(key: CanonicalKey) -> Option<&'static str> {
         CanonicalKey::F10 => Some("F10"),
         CanonicalKey::F11 => Some("F11"),
         CanonicalKey::F12 => Some("F12"),
+        CanonicalKey::F13 => Some("F13"),
+        CanonicalKey::F14 => Some("F14"),
+        CanonicalKey::F15 => Some("F15"),
+        CanonicalKey::F16 => Some("F16"),
+        CanonicalKey::F17 => Some("F17"),
+        CanonicalKey::F18 => Some("F18"),
+        CanonicalKey::F19 => Some("F19"),
+        CanonicalKey::F20 => Some("F20"),
+        CanonicalKey::ScrollLock => Some("Scroll_Lock"),
+        CanonicalKey::Pause => Some("Pause"),
         CanonicalKey::Space => Some("space"),
         CanonicalKey::Tab => Some("Tab"),
         CanonicalKey::Enter => Some("Return"),

@@ -13,13 +13,13 @@ pub struct AnnotationColor {
 }
 
 impl AnnotationColor {
-    pub const RED: Self = Self::rgb(0xEF, 0x44, 0x44);
-    pub const AMBER: Self = Self::rgb(0xF5, 0x9E, 0x0B);
-    pub const GREEN: Self = Self::rgb(0x10, 0xB9, 0x81);
+    pub const RED: Self = Self::rgb(0xF4, 0x3F, 0x5E);
+    pub const AMBER: Self = Self::rgb(0xFB, 0x92, 0x3C);
+    pub const GREEN: Self = Self::rgb(0x14, 0xB8, 0xA6);
     pub const BLUE: Self = Self::rgb(0x3B, 0x82, 0xF6);
-    pub const PURPLE: Self = Self::rgb(0x8B, 0x5C, 0xF6);
-    pub const WHITE: Self = Self::rgb(0xFF, 0xFF, 0xFF);
-    pub const BLACK: Self = Self::rgb(0x11, 0x18, 0x27);
+    pub const PURPLE: Self = Self::rgb(0xA8, 0x55, 0xF7);
+    pub const WHITE: Self = Self::rgb(0xF8, 0xFA, 0xFC);
+    pub const BLACK: Self = Self::rgb(0x0F, 0x17, 0x2A);
 
     pub const PALETTE: [Self; 7] = [
         Self::RED,
@@ -30,6 +30,37 @@ impl AnnotationColor {
         Self::WHITE,
         Self::BLACK,
     ];
+
+    pub const GLOW_ROSE: Self = Self::rgb(0xFB, 0x71, 0x85);
+    pub const GLOW_APRICOT: Self = Self::rgb(0xFD, 0xBA, 0x74);
+    pub const GLOW_MINT: Self = Self::rgb(0x5E, 0xEA, 0xD4);
+    pub const GLOW_SKY: Self = Self::rgb(0x60, 0xA5, 0xFA);
+    pub const GLOW_LAVENDER: Self = Self::rgb(0xC0, 0x84, 0xFC);
+    pub const GLOW_SLATE: Self = Self::rgb(0x94, 0xA3, 0xB8);
+
+    /// Soft same-hue outer-glow swatches for wrapping vector strokes with a subtle diffused halo.
+    pub const GLOW_PALETTE: [Self; 6] = [
+        Self::GLOW_ROSE,
+        Self::GLOW_APRICOT,
+        Self::GLOW_MINT,
+        Self::GLOW_SKY,
+        Self::GLOW_LAVENDER,
+        Self::GLOW_SLATE,
+    ];
+
+    /// Returns a restrained same-hue soft glow color paired with this primary stroke color.
+    pub const fn default_glow_color(self) -> Self {
+        match (self.r, self.g, self.b) {
+            (0xF4, 0x3F, 0x5E) => Self::GLOW_ROSE,
+            (0xFB, 0x92, 0x3C) => Self::GLOW_APRICOT,
+            (0x14, 0xB8, 0xA6) => Self::GLOW_MINT,
+            (0x3B, 0x82, 0xF6) => Self::GLOW_SKY,
+            (0xA8, 0x55, 0xF7) => Self::GLOW_LAVENDER,
+            (0xF8, 0xFA, 0xFC) => Self::GLOW_SLATE,
+            (0x0F, 0x17, 0x2A) => Self::rgb(0x64, 0x74, 0x8B),
+            _ => self,
+        }
+    }
 
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
@@ -52,12 +83,15 @@ pub enum AnnotationTool {
     Rect,
     Ellipse,
     Arrow,
+    PolylineArrow,
     NumberedArrow,
     Pen,
     Highlighter,
     Mosaic,
+    MosaicBrush,
     Blur,
     Text,
+    Eraser,
     CounterBubble,
     Spotlight,
 }
@@ -149,17 +183,30 @@ pub enum AnnotationKind {
         rect: AnnotationRect,
         color: AnnotationColor,
         stroke_width: f32,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
     },
     Ellipse {
         rect: AnnotationRect,
         color: AnnotationColor,
         stroke_width: f32,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
     },
     Arrow {
         start: AnnotationPoint,
         end: AnnotationPoint,
         color: AnnotationColor,
         stroke_width: f32,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
+    },
+    PolylineArrow {
+        points: Vec<AnnotationPoint>,
+        color: AnnotationColor,
+        stroke_width: f32,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
     },
     NumberedArrow {
         start: AnnotationPoint,
@@ -168,15 +215,24 @@ pub enum AnnotationKind {
         color: AnnotationColor,
         stroke_width: f32,
         badge_radius: f32,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
     },
     Freehand {
         points: Vec<AnnotationPoint>,
         color: AnnotationColor,
         stroke_width: f32,
         highlighter: bool,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
     },
     Mosaic {
         rect: AnnotationRect,
+        block_size: u32,
+    },
+    MosaicStroke {
+        points: Vec<AnnotationPoint>,
+        stroke_width: f32,
         block_size: u32,
     },
     Blur {
@@ -194,10 +250,16 @@ pub enum AnnotationKind {
         number: u32,
         color: AnnotationColor,
         radius: f32,
+        #[serde(default)]
+        glow_color: Option<AnnotationColor>,
     },
     Spotlight {
         rect: AnnotationRect,
         dim_alpha: u8,
+    },
+    EraserStroke {
+        points: Vec<AnnotationPoint>,
+        stroke_width: f32,
     },
 }
 
@@ -219,20 +281,27 @@ impl AnnotationItem {
     pub fn is_arrow(&self) -> bool {
         matches!(
             self.kind,
-            AnnotationKind::Arrow { .. } | AnnotationKind::NumberedArrow { .. }
+            AnnotationKind::Arrow { .. }
+                | AnnotationKind::PolylineArrow { .. }
+                | AnnotationKind::NumberedArrow { .. }
         )
     }
 
     pub fn arrow_endpoints(&self) -> Option<(AnnotationPoint, AnnotationPoint)> {
-        match self.kind {
+        match &self.kind {
             AnnotationKind::Arrow { start, end, .. }
-            | AnnotationKind::NumberedArrow { start, end, .. } => Some((start, end)),
+            | AnnotationKind::NumberedArrow { start, end, .. } => Some((*start, *end)),
+            AnnotationKind::PolylineArrow { points, .. } => {
+                let first = *points.first()?;
+                let last = *points.last()?;
+                Some((first, last))
+            }
             _ => None,
         }
     }
 
     pub fn hit_test_arrow_endpoint(&self, p: AnnotationPoint) -> Option<ArrowEndpoint> {
-        let (start, end, start_r, end_r) = match self.kind {
+        let (start, end, start_r, end_r) = match &self.kind {
             AnnotationKind::Arrow {
                 start,
                 end,
@@ -240,7 +309,17 @@ impl AnnotationItem {
                 ..
             } => {
                 let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
-                (start, end, r, r)
+                (*start, *end, r, r)
+            }
+            AnnotationKind::PolylineArrow {
+                points,
+                stroke_width,
+                ..
+            } => {
+                let first = *points.first()?;
+                let last = *points.last()?;
+                let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
+                (first, last, r, r)
             }
             AnnotationKind::NumberedArrow {
                 start,
@@ -251,7 +330,7 @@ impl AnnotationItem {
             } => {
                 let end_r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
                 let start_r = (badge_radius + 8.0).max(16.0);
-                (start, end, start_r, end_r)
+                (*start, *end, start_r, end_r)
             }
             _ => return None,
         };
@@ -278,15 +357,82 @@ impl AnnotationItem {
                 }
                 true
             }
+            AnnotationKind::PolylineArrow { points, .. } => {
+                if points.is_empty() {
+                    return false;
+                }
+                match endpoint {
+                    ArrowEndpoint::Start => {
+                        if let Some(first) = points.first_mut() {
+                            *first = pos;
+                        }
+                    }
+                    ArrowEndpoint::End => {
+                        if let Some(last) = points.last_mut() {
+                            *last = pos;
+                        }
+                    }
+                }
+                true
+            }
             _ => false,
         }
     }
 
+    pub fn is_scalable(&self) -> bool {
+        !matches!(self.kind, AnnotationKind::EraserStroke { .. })
+    }
+
     pub fn scale_arrow(&mut self, factor: f32) -> bool {
+        if !self.is_arrow() {
+            return false;
+        }
+        self.scale_about_center(factor)
+    }
+
+    /// Uniformly scales this annotation about its geometric center by `factor`.
+    pub fn scale_about_center(&mut self, factor: f32) -> bool {
         if !factor.is_finite() || factor <= 0.0 {
             return false;
         }
         match &mut self.kind {
+            AnnotationKind::Rect {
+                rect, stroke_width, ..
+            }
+            | AnnotationKind::Ellipse {
+                rect, stroke_width, ..
+            } => {
+                scale_rect_about_center(rect, factor);
+                *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
+                true
+            }
+            AnnotationKind::Spotlight { rect, .. } => {
+                scale_rect_about_center(rect, factor);
+                true
+            }
+            AnnotationKind::Mosaic { rect, block_size } => {
+                scale_rect_about_center(rect, factor);
+                *block_size = ((*block_size as f32) * factor).round().clamp(4.0, 64.0) as u32;
+                true
+            }
+            AnnotationKind::MosaicStroke {
+                points,
+                stroke_width,
+                block_size,
+            } => {
+                if points.is_empty() {
+                    return false;
+                }
+                scale_points_about_bbox_center(points, factor);
+                *stroke_width = (*stroke_width * factor).clamp(8.0, 96.0);
+                *block_size = ((*block_size as f32) * factor).round().clamp(4.0, 64.0) as u32;
+                true
+            }
+            AnnotationKind::Blur { rect, radius } => {
+                scale_rect_about_center(rect, factor);
+                *radius = ((*radius as f32) * factor).round().clamp(2.0, 24.0) as u32;
+                true
+            }
             AnnotationKind::Arrow {
                 start,
                 end,
@@ -294,6 +440,18 @@ impl AnnotationItem {
                 ..
             } => {
                 scale_segment_about_midpoint(start, end, factor);
+                *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
+                true
+            }
+            AnnotationKind::PolylineArrow {
+                points,
+                stroke_width,
+                ..
+            } => {
+                if points.len() < 2 {
+                    return false;
+                }
+                scale_points_about_bbox_center(points, factor);
                 *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
                 true
             }
@@ -309,7 +467,33 @@ impl AnnotationItem {
                 *badge_radius = (*badge_radius * factor).clamp(10.0, 48.0);
                 true
             }
-            _ => false,
+            AnnotationKind::Freehand {
+                points,
+                stroke_width,
+                highlighter,
+                ..
+            } => {
+                if points.is_empty() {
+                    return false;
+                }
+                scale_points_about_bbox_center(points, factor);
+                let (min_w, max_w) = if *highlighter {
+                    (6.0, 72.0)
+                } else {
+                    (1.0, 36.0)
+                };
+                *stroke_width = (*stroke_width * factor).clamp(min_w, max_w);
+                true
+            }
+            AnnotationKind::Text { font_size, .. } => {
+                *font_size = (*font_size * factor).clamp(10.0, 96.0);
+                true
+            }
+            AnnotationKind::CounterBubble { radius, .. } => {
+                *radius = (*radius * factor).clamp(10.0, 48.0);
+                true
+            }
+            AnnotationKind::EraserStroke { .. } => false,
         }
     }
 
@@ -327,7 +511,10 @@ impl AnnotationItem {
                 *start = start.translated(dx, dy);
                 *end = end.translated(dx, dy);
             }
-            AnnotationKind::Freehand { points, .. } => {
+            AnnotationKind::PolylineArrow { points, .. }
+            | AnnotationKind::Freehand { points, .. }
+            | AnnotationKind::MosaicStroke { points, .. }
+            | AnnotationKind::EraserStroke { points, .. } => {
                 for p in points {
                     *p = p.translated(dx, dy);
                 }
@@ -349,6 +536,21 @@ impl AnnotationItem {
             AnnotationKind::Arrow { start, end, .. } => {
                 point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2)
             }
+            AnnotationKind::PolylineArrow {
+                points,
+                stroke_width,
+                ..
+            } => {
+                let thresh = (stroke_width * 0.5 + PAD + 4.0).powi(2);
+                if points.len() == 1 {
+                    let dx = p.x - points[0].x;
+                    let dy = p.y - points[0].y;
+                    return dx * dx + dy * dy <= thresh;
+                }
+                points
+                    .windows(2)
+                    .any(|w| point_to_segment_dist_sq(p, w[0], w[1]) <= thresh)
+            }
             AnnotationKind::NumberedArrow {
                 start,
                 end,
@@ -362,6 +564,11 @@ impl AnnotationItem {
                 on_shaft || on_badge
             }
             AnnotationKind::Freehand {
+                points,
+                stroke_width,
+                ..
+            }
+            | AnnotationKind::MosaicStroke {
                 points,
                 stroke_width,
                 ..
@@ -382,8 +589,8 @@ impl AnnotationItem {
                 font_size,
                 ..
             } => {
-                let w = (text.chars().count().max(2) as f32 * font_size * 0.6).max(40.0);
-                let h = (*font_size * 1.4).max(20.0);
+                let w = (text.chars().count().max(2) as f32 * font_size * 0.65).max(48.0);
+                let h = (*font_size * 1.45).max(22.0);
                 AnnotationRect {
                     x: pos.x,
                     y: pos.y,
@@ -397,7 +604,50 @@ impl AnnotationItem {
                 let dy = p.y - pos.y;
                 dx * dx + dy * dy <= (*radius + PAD).powi(2)
             }
+            AnnotationKind::EraserStroke { .. } => false,
         }
+    }
+}
+
+fn scale_rect_about_center(rect: &mut AnnotationRect, factor: f32) {
+    let r = rect.normalized();
+    let cx = r.x + r.width * 0.5;
+    let cy = r.y + r.height * 0.5;
+    let nw = (r.width * factor).clamp(8.0, 4000.0);
+    let nh = (r.height * factor).clamp(8.0, 4000.0);
+    *rect = AnnotationRect {
+        x: cx - nw * 0.5,
+        y: cy - nh * 0.5,
+        width: nw,
+        height: nh,
+    };
+}
+
+fn scale_points_about_bbox_center(points: &mut [AnnotationPoint], factor: f32) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in points.iter() {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let span = (max_x - min_x).hypot(max_y - min_y);
+    if span < 1.0 {
+        return;
+    }
+    let target_span = (span * factor).clamp(8.0, 3200.0);
+    let ratio = target_span / span;
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    for p in points.iter_mut() {
+        p.x = cx + (p.x - cx) * ratio;
+        p.y = cy + (p.y - cy) * ratio;
     }
 }
 

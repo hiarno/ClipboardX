@@ -45,6 +45,17 @@ pub enum AppIcon {
     Sliders,
     Sparkles,
     Clock,
+    SsRect,
+    SsEllipse,
+    SsArrow,
+    SsPolylineArrow,
+    SsHighlighter,
+    SsMosaic,
+    SsBlur,
+    SsEraser,
+    SsUndo,
+    SsRedo,
+    SsSave,
 }
 
 impl AppIcon {
@@ -77,6 +88,17 @@ impl AppIcon {
         Self::Sliders,
         Self::Sparkles,
         Self::Clock,
+        Self::SsRect,
+        Self::SsEllipse,
+        Self::SsArrow,
+        Self::SsPolylineArrow,
+        Self::SsHighlighter,
+        Self::SsMosaic,
+        Self::SsBlur,
+        Self::SsEraser,
+        Self::SsUndo,
+        Self::SsRedo,
+        Self::SsSave,
     ];
 
     pub const fn asset_path(self) -> &'static str {
@@ -109,6 +131,17 @@ impl AppIcon {
             Self::Sliders => "icons/sliders.svg",
             Self::Sparkles => "icons/sparkles.svg",
             Self::Clock => "icons/clock.svg",
+            Self::SsRect => "icons/ss_rect.svg",
+            Self::SsEllipse => "icons/ss_ellipse.svg",
+            Self::SsArrow => "icons/ss_arrow.svg",
+            Self::SsPolylineArrow => "icons/ss_polyline_arrow.svg",
+            Self::SsHighlighter => "icons/ss_highlighter.svg",
+            Self::SsMosaic => "icons/ss_mosaic.svg",
+            Self::SsBlur => "icons/ss_blur.svg",
+            Self::SsEraser => "icons/ss_eraser.svg",
+            Self::SsUndo => "icons/ss_undo.svg",
+            Self::SsRedo => "icons/ss_redo.svg",
+            Self::SsSave => "icons/ss_save.svg",
         }
     }
 }
@@ -421,6 +454,50 @@ const APP_SVG_ASSETS: &[(&str, &[u8])] = &[
     (
         AppIcon::Clock.asset_path(),
         include_bytes!("../../../assets/icons/clock.svg"),
+    ),
+    (
+        AppIcon::SsRect.asset_path(),
+        include_bytes!("../../../assets/icons/ss_rect.svg"),
+    ),
+    (
+        AppIcon::SsEllipse.asset_path(),
+        include_bytes!("../../../assets/icons/ss_ellipse.svg"),
+    ),
+    (
+        AppIcon::SsArrow.asset_path(),
+        include_bytes!("../../../assets/icons/ss_arrow.svg"),
+    ),
+    (
+        AppIcon::SsPolylineArrow.asset_path(),
+        include_bytes!("../../../assets/icons/ss_polyline_arrow.svg"),
+    ),
+    (
+        AppIcon::SsHighlighter.asset_path(),
+        include_bytes!("../../../assets/icons/ss_highlighter.svg"),
+    ),
+    (
+        AppIcon::SsMosaic.asset_path(),
+        include_bytes!("../../../assets/icons/ss_mosaic.svg"),
+    ),
+    (
+        AppIcon::SsBlur.asset_path(),
+        include_bytes!("../../../assets/icons/ss_blur.svg"),
+    ),
+    (
+        AppIcon::SsEraser.asset_path(),
+        include_bytes!("../../../assets/icons/ss_eraser.svg"),
+    ),
+    (
+        AppIcon::SsUndo.asset_path(),
+        include_bytes!("../../../assets/icons/ss_undo.svg"),
+    ),
+    (
+        AppIcon::SsRedo.asset_path(),
+        include_bytes!("../../../assets/icons/ss_redo.svg"),
+    ),
+    (
+        AppIcon::SsSave.asset_path(),
+        include_bytes!("../../../assets/icons/ss_save.svg"),
     ),
 ];
 

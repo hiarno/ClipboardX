@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    CapturedDisplayFrame, ClipboardPayload, ScreenWindowRect, ScreenshotAction, SelectionRect,
+    AnnotationKind, AnnotationTool, CapturedDisplayFrame, ClipboardPayload, ScreenWindowRect,
+    ScreenshotAction, SelectionRect,
 };
 use cbx_shell_fsm::ScreenshotState;
 use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, point, px, size};
@@ -17,6 +18,7 @@ use crate::headless_ui_tests::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
 };
 use crate::shell::screenshot::actions::execute_copy_action;
+use crate::shell::screenshot::toolbar::ORDERED_TOOLBAR_SELECTORS;
 use crate::shell::screenshot::{ScreenshotOutcome, ScreenshotOverlayView};
 
 fn make_synthetic_frame(width: u32, height: u32) -> Arc<CapturedDisplayFrame> {
@@ -227,4 +229,586 @@ fn headless_screenshot_overlay_start_snap_nudge_esc_release_and_enter_copy(
         png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "copied bytes must be a valid PNG stream"
     );
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_toolbar_single_row_order_and_subtool_switches(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_toolbar_order");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(960, 600);
+    let snap_rect = SelectionRect::new(120, 80, 640, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 7,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+    let rt = Rc::clone(&runtime);
+    let frame_arc = Arc::clone(&frame);
+
+    let win = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt,
+            frame_arc,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    // Select snapped window so the floating toolbar appears.
+    vcx.simulate_mouse_move(point(px(260.0), px(180.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    // Verify all 15 toolbar elements render in one horizontal row in exact left-to-right order.
+    let mut prev_right: Option<f32> = None;
+    let mut baseline_center_y: Option<f32> = None;
+    for selector in ORDERED_TOOLBAR_SELECTORS {
+        let bounds = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing screenshot toolbar element `{selector}`"));
+        let left = f32::from(bounds.origin.x);
+        let right = left + f32::from(bounds.size.width);
+        let center_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+        if let Some(prev) = prev_right {
+            assert!(
+                left >= prev - 0.5,
+                "toolbar element `{selector}` must sit strictly to the right of previous item (left={left}, prev_right={prev})"
+            );
+        }
+        if let Some(base_y) = baseline_center_y {
+            assert!(
+                (center_y - base_y).abs() <= 2.0,
+                "toolbar element `{selector}` must align on the same single horizontal row (y={center_y}, base_y={base_y})"
+            );
+        } else {
+            baseline_center_y = Some(center_y);
+        }
+        prev_right = Some(right);
+    }
+
+    let click_selector = |vcx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        let b = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing selector `{selector}`"));
+        let center = point(
+            b.origin.x + b.size.width * 0.5,
+            b.origin.y + b.size.height * 0.5,
+        );
+        vcx.simulate_mouse_down(center, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(center, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // Shape tool toggles Rect <-> Ellipse via sub-bar.
+    click_selector(&mut vcx, "ss-tool-shape");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Rect
+    );
+    click_selector(&mut vcx, "ss-sub-ellipse");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Ellipse
+    );
+
+    // Arrow tool switches Straight <-> Polyline and draws a polyline arrow.
+    click_selector(&mut vcx, "ss-tool-arrow");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Arrow
+    );
+    click_selector(&mut vcx, "ss-sub-arrow-polyline");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::PolylineArrow
+    );
+    vcx.simulate_mouse_down(
+        point(px(200.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(320.0), px(220.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(320.0), px(220.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        vcx.read_entity(&view, |v, _| {
+            v.annotation_items()
+                .iter()
+                .any(|it| matches!(it.kind, AnnotationKind::PolylineArrow { .. }))
+        }),
+        "dragging in polyline arrow mode must commit a PolylineArrow annotation"
+    );
+
+    // Mosaic tool defaults to pencil/brush mode and switches Brush <-> Box <-> Gaussian Blur.
+    click_selector(&mut vcx, "ss-tool-mosaic");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::MosaicBrush
+    );
+    vcx.simulate_mouse_down(
+        point(px(180.0), px(120.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(230.0), px(140.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(230.0), px(140.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        vcx.read_entity(&view, |v, _| {
+            v.annotation_items()
+                .iter()
+                .any(|it| matches!(it.kind, AnnotationKind::MosaicStroke { .. }))
+        }),
+        "dragging in MosaicBrush mode must commit a MosaicStroke annotation"
+    );
+    click_selector(&mut vcx, "ss-sub-mosaic-pixel");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Mosaic
+    );
+    click_selector(&mut vcx, "ss-sub-mosaic-blur");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Blur
+    );
+
+    // Eraser paints a partial-erase EraserStroke over existing annotations rather than deleting whole items.
+    let count_before_erase = vcx.read_entity(&view, |v, _| v.annotation_items().len());
+    click_selector(&mut vcx, "ss-tool-eraser");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Eraser
+    );
+    vcx.simulate_mouse_down(
+        point(px(250.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(280.0), px(165.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(280.0), px(165.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.annotation_items().len()),
+        count_before_erase + 1
+    );
+    assert!(vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .last()
+            .is_some_and(|it| matches!(it.kind, AnnotationKind::EraserStroke { .. }))
+    }));
+
+    click_selector(&mut vcx, "ss-btn-undo");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.annotation_items().len()),
+        count_before_erase
+    );
+    click_selector(&mut vcx, "ss-btn-redo");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.annotation_items().len()),
+        count_before_erase + 1
+    );
+
+    // Extract Text (OCR) button opens the inline side panel instead of closing the overlay.
+    click_selector(&mut vcx, "ss-btn-ocr");
+    assert!(
+        vcx.read_entity(&view, |v, _| v.is_ocr_panel_open()),
+        "clicking ss-btn-ocr must open the inline OCR result panel"
+    );
+    assert!(
+        vcx.debug_bounds("screenshot-ocr-panel").is_some(),
+        "inline OCR panel must be rendered beside the selection"
+    );
+    assert!(
+        vcx.debug_bounds("ss-ocr-copy-btn").is_some(),
+        "inline OCR panel must expose a dedicated copy button in the bottom-right corner"
+    );
+    let _ = vcx.read_entity(&view, |v, cx| v.ocr_panel_text(cx));
+    assert!(
+        outcomes.borrow().is_empty(),
+        "inline OCR must not immediately exit the screenshot session"
+    );
+
+    // Escape closes the inline OCR panel first without cancelling the screenshot.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.is_ocr_panel_open()));
+    assert!(outcomes.borrow().is_empty());
+
+    // Right-clicking INSIDE the highlight selection must NOT cancel the screenshot.
+    vcx.simulate_mouse_down(
+        point(px(260.0), px(180.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(260.0), px(180.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        outcomes.borrow().is_empty(),
+        "right-clicking inside the selection must not cancel the screenshot"
+    );
+
+    // Right-clicking OUTSIDE the highlight selection cancels the screenshot immediately.
+    vcx.simulate_mouse_down(
+        point(px(20.0), px(20.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(20.0), px(20.0)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert!(matches!(
+        outcomes.borrow().first(),
+        Some(ScreenshotOutcome::Cancelled)
+    ));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_text_tool_uses_empty_virtual_input_box_and_commits_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_text_virtual_box");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(800, 500);
+    let snap_rect = SelectionRect::new(100, 60, 560, 300);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 9,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+    let rt = Rc::clone(&runtime);
+    let frame_arc = Arc::clone(&frame);
+
+    let win = cx.open_window(size(px(800.0), px(500.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt,
+            frame_arc,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    // Lock snapped selection.
+    vcx.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    // Activate Text tool via toolbar button.
+    let text_btn = vcx
+        .debug_bounds("ss-tool-text")
+        .expect("missing ss-tool-text button");
+    let text_btn_center = point(
+        text_btn.origin.x + text_btn.size.width * 0.5,
+        text_btn.origin.y + text_btn.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(text_btn_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(text_btn_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_tool()),
+        AnnotationTool::Text
+    );
+
+    // Click inside selection -> virtual text box opens with EMPTY initial value (never "Text").
+    vcx.simulate_mouse_down(
+        point(px(240.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(240.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    assert!(vcx.read_entity(&view, |v, _| v.editing_text_id().is_some()));
+    assert!(
+        vcx.debug_bounds("screenshot-text-input-box").is_some(),
+        "clicking canvas with Text tool must render the virtual text input box"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, cx| v.text_input_value(cx)),
+        "",
+        "virtual text input box must start empty instead of pre-filling 'Text'"
+    );
+
+    // Pressing Escape while empty dismisses the virtual box and removes the empty annotation.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.editing_text_id().is_none()));
+    assert!(vcx.debug_bounds("screenshot-text-input-box").is_none());
+    assert!(
+        vcx.read_entity(&view, |v, _| v.annotation_items().is_empty()),
+        "abandoning an empty text box must not leave a blank annotation behind"
+    );
+
+    // Click again -> caret is ALREADY focused inside the virtual text box so real keystrokes land directly.
+    vcx.simulate_mouse_down(
+        point(px(260.0), px(200.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(260.0), px(200.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let focused_immediately = vcx
+        .update_window(win.into(), |_, window, cx| {
+            view.read(cx).is_text_input_focused(window, cx)
+        })
+        .expect("window must be readable");
+    assert!(
+        focused_immediately,
+        "clicking with the Text tool must immediately focus the text box caret"
+    );
+    vcx.simulate_keystrokes("H e l l o");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, cx| v.text_input_value(cx)),
+        "Hello",
+        "typing immediately after clicking with the Text tool must appear in the text box"
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    assert!(vcx.read_entity(&view, |v, _| v.editing_text_id().is_none()));
+    let saved_text = vcx.read_entity(&view, |v, _| {
+        v.annotation_items().iter().find_map(|it| match &it.kind {
+            AnnotationKind::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(saved_text.as_deref(), Some("Hello"));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_wheel_scales_last_stroke_and_glow_controls_work(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_wheel_scale_glow");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(800, 500);
+    let snap_rect = SelectionRect::new(80, 50, 620, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 11,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+    let rt = Rc::clone(&runtime);
+    let frame_arc = Arc::clone(&frame);
+
+    let win = cx.open_window(size(px(800.0), px(500.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt,
+            frame_arc,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    // Lock selection.
+    vcx.simulate_mouse_move(point(px(200.0), px(150.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(200.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(200.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let click_selector = |vcx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        let b = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing selector `{selector}`"));
+        let center = point(
+            b.origin.x + b.size.width * 0.5,
+            b.origin.y + b.size.height * 0.5,
+        );
+        vcx.simulate_mouse_down(center, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(center, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    };
+
+    // Select highlighter tool, pick glow color #1 (apricot), draw a stroke.
+    click_selector(&mut vcx, "ss-tool-highlighter");
+    click_selector(&mut vcx, "ss-glow-color-1");
+    vcx.simulate_mouse_down(
+        point(px(160.0), px(120.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(260.0), px(180.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let freehand_span = |items: &[cbx_model::AnnotationItem]| -> f32 {
+        let Some(item) = items.last() else {
+            return 0.0;
+        };
+        let AnnotationKind::Freehand { points, .. } = &item.kind else {
+            return 0.0;
+        };
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in points {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+        }
+        if min_x.is_finite() {
+            max_x - min_x
+        } else {
+            0.0
+        }
+    };
+
+    let (initial_width, has_apricot_glow) = vcx.read_entity(&view, |v, _| {
+        let items = v.annotation_items();
+        let item = items.last().expect("highlighter stroke must be committed");
+        let glow_ok = matches!(
+            item.kind,
+            AnnotationKind::Freehand {
+                glow_color: Some(cbx_model::AnnotationColor::GLOW_APRICOT),
+                ..
+            }
+        );
+        (freehand_span(items), glow_ok)
+    });
+    assert!(
+        has_apricot_glow,
+        "highlighter stroke must carry the selected soft glow color"
+    );
+    assert!(initial_width > 50.0);
+
+    // Scroll wheel up right after finishing the stroke -> scales that stroke up directly.
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: point(px(220.0), px(150.0)),
+        delta: gpui_kit::ScrollDelta::Lines(point(0.0, 2.0)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    vcx.run_until_parked();
+
+    let scaled_width = vcx.read_entity(&view, |v, _| freehand_span(v.annotation_items()));
+    assert!(
+        scaled_width > initial_width + 5.0,
+        "scrolling mouse wheel right after drawing must scale up the last stroke ({initial_width} -> {scaled_width})"
+    );
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
 }

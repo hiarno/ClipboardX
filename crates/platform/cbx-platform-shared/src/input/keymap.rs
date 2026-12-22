@@ -115,6 +115,16 @@ pub enum CanonicalKey {
     F10,
     F11,
     F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    ScrollLock,
+    Pause,
     Space,
     Tab,
     Enter,
@@ -194,6 +204,18 @@ impl CanonicalKey {
             "F10" => Some(Self::F10),
             "F11" => Some(Self::F11),
             "F12" => Some(Self::F12),
+            "F13" => Some(Self::F13),
+            "F14" => Some(Self::F14),
+            "F15" => Some(Self::F15),
+            "F16" => Some(Self::F16),
+            "F17" => Some(Self::F17),
+            "F18" => Some(Self::F18),
+            "F19" => Some(Self::F19),
+            "F20" => Some(Self::F20),
+            "SCROLLLOCK" | "SCROLL_LOCK" | "SCROLL" | "SCRLK" | "SLCK" | "SCOROLL" => {
+                Some(Self::ScrollLock)
+            }
+            "PAUSE" | "PAUSEBREAK" | "BREAK" => Some(Self::Pause),
             "SPACE" => Some(Self::Space),
             "TAB" => Some(Self::Tab),
             "ENTER" | "RETURN" => Some(Self::Enter),
@@ -308,6 +330,16 @@ pub const fn windows_vk_for_key(key: CanonicalKey) -> u32 {
         CanonicalKey::F10 => 0x79,
         CanonicalKey::F11 => 0x7A,
         CanonicalKey::F12 => 0x7B,
+        CanonicalKey::F13 => 0x7C,
+        CanonicalKey::F14 => 0x7D,
+        CanonicalKey::F15 => 0x7E,
+        CanonicalKey::F16 => 0x7F,
+        CanonicalKey::F17 => 0x80,
+        CanonicalKey::F18 => 0x81,
+        CanonicalKey::F19 => 0x82,
+        CanonicalKey::F20 => 0x83,
+        CanonicalKey::ScrollLock => 0x91,
+        CanonicalKey::Pause => 0x13,
         CanonicalKey::Space => 0x20,
         CanonicalKey::Tab => 0x09,
         CanonicalKey::Enter => 0x0D,
@@ -398,8 +430,18 @@ pub const fn macos_virtual_keycode(key: CanonicalKey) -> Option<u16> {
         CanonicalKey::F8 => Some(0x64),
         CanonicalKey::F9 => Some(0x65),
         CanonicalKey::F11 => Some(0x67),
+        CanonicalKey::F13 => Some(0x69),
+        CanonicalKey::F16 => Some(0x6A),
+        CanonicalKey::F14 => Some(0x6B),
         CanonicalKey::F10 => Some(0x6D),
         CanonicalKey::F12 => Some(0x6F),
+        CanonicalKey::F15 => Some(0x71),
+        CanonicalKey::F17 => Some(0x40),
+        CanonicalKey::F18 => Some(0x4F),
+        CanonicalKey::F19 => Some(0x50),
+        CanonicalKey::F20 => Some(0x5A),
+        CanonicalKey::ScrollLock => Some(0x6B),
+        CanonicalKey::Pause => Some(0x71),
         CanonicalKey::Home => Some(0x73),
         CanonicalKey::PageUp => Some(0x74),
         CanonicalKey::Delete => Some(0x75),
@@ -492,6 +534,16 @@ pub const fn x11_keysym_for_key(key: CanonicalKey) -> Option<u64> {
         CanonicalKey::F10 => Some(0xFFC7),
         CanonicalKey::F11 => Some(0xFFC8),
         CanonicalKey::F12 => Some(0xFFC9),
+        CanonicalKey::F13 => Some(0xFFCA),
+        CanonicalKey::F14 => Some(0xFFCB),
+        CanonicalKey::F15 => Some(0xFFCC),
+        CanonicalKey::F16 => Some(0xFFCD),
+        CanonicalKey::F17 => Some(0xFFCE),
+        CanonicalKey::F18 => Some(0xFFCF),
+        CanonicalKey::F19 => Some(0xFFD0),
+        CanonicalKey::F20 => Some(0xFFD1),
+        CanonicalKey::ScrollLock => Some(0xFF14),
+        CanonicalKey::Pause => Some(0xFF13),
     }
 }
 
@@ -529,5 +581,36 @@ mod tests {
             preferred_paste_shortcut_for_app(OsKind::MacOs, "kitty"),
             PasteShortcut::PrimaryV
         );
+    }
+
+    #[test]
+    fn maps_extended_function_keys_f13_through_f20_across_platforms() {
+        let cases = [
+            ("F13", CanonicalKey::F13, 0x7C, 0x69, 0xFFCA),
+            ("F14", CanonicalKey::F14, 0x7D, 0x6B, 0xFFCB),
+            ("F15", CanonicalKey::F15, 0x7E, 0x71, 0xFFCC),
+            ("F16", CanonicalKey::F16, 0x7F, 0x6A, 0xFFCD),
+            ("F17", CanonicalKey::F17, 0x80, 0x40, 0xFFCE),
+            ("F18", CanonicalKey::F18, 0x81, 0x4F, 0xFFCF),
+            ("F19", CanonicalKey::F19, 0x82, 0x50, 0xFFD0),
+            ("F20", CanonicalKey::F20, 0x83, 0x5A, 0xFFD1),
+            ("ScrollLock", CanonicalKey::ScrollLock, 0x91, 0x6B, 0xFF14),
+            ("Scroll", CanonicalKey::ScrollLock, 0x91, 0x6B, 0xFF14),
+            ("Pause", CanonicalKey::Pause, 0x13, 0x71, 0xFF13),
+        ];
+        for (spec, expected_key, win_vk, mac_vk, x11_ks) in cases {
+            let parsed = parse_hotkey_spec(spec);
+            assert_eq!(
+                parsed,
+                Some(ParsedHotkeySpec {
+                    modifiers: HotkeyModifiers::NONE,
+                    key: expected_key,
+                }),
+                "failed to parse standalone {spec}"
+            );
+            assert_eq!(windows_vk_for_key(expected_key), win_vk);
+            assert_eq!(macos_virtual_keycode(expected_key), Some(mac_vk));
+            assert_eq!(x11_keysym_for_key(expected_key), Some(x11_ks));
+        }
     }
 }

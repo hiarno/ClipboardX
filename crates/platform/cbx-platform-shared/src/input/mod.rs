@@ -357,8 +357,8 @@ pub fn is_reserved_system_hotkey(spec: &str) -> bool {
         .unwrap_or(false)
 }
 
-const fn is_function_key_vk(vk: u32) -> bool {
-    matches!(vk, 0x70..=0x7B)
+const fn is_standalone_hotkey_vk(vk: u32) -> bool {
+    matches!(vk, 0x70..=0x83 | 0x91 | 0x13)
 }
 
 pub fn validate_hotkey_policy(
@@ -369,7 +369,7 @@ pub fn validate_hotkey_policy(
         || parsed.modifiers.alt
         || parsed.modifiers.shift
         || parsed.modifiers.meta;
-    if !has_modifier && !is_function_key_vk(parsed.vk) {
+    if !has_modifier && !is_standalone_hotkey_vk(parsed.vk) {
         return Err(PlatformError::Hotkey(format!(
             "global shortcut '{spec}' requires at least one modifier key"
         )));
@@ -734,6 +734,16 @@ const fn canonical_key_to_global_code(key: CanonicalKey) -> Option<Code> {
         CanonicalKey::F10 => Some(Code::F10),
         CanonicalKey::F11 => Some(Code::F11),
         CanonicalKey::F12 => Some(Code::F12),
+        CanonicalKey::F13 => Some(Code::F13),
+        CanonicalKey::F14 => Some(Code::F14),
+        CanonicalKey::F15 => Some(Code::F15),
+        CanonicalKey::F16 => Some(Code::F16),
+        CanonicalKey::F17 => Some(Code::F17),
+        CanonicalKey::F18 => Some(Code::F18),
+        CanonicalKey::F19 => Some(Code::F19),
+        CanonicalKey::F20 => Some(Code::F20),
+        CanonicalKey::ScrollLock => Some(Code::ScrollLock),
+        CanonicalKey::Pause => Some(Code::Pause),
         CanonicalKey::Space => Some(Code::Space),
         CanonicalKey::Tab => Some(Code::Tab),
         CanonicalKey::Enter => Some(Code::Enter),
@@ -1125,5 +1135,54 @@ mod tests {
         }
         assert!(slot.ensure_single_dispatcher());
         slot.release_dispatcher();
+    }
+
+    #[test]
+    fn standalone_f13_to_f20_scrolllock_and_pause_are_valid_global_hotkeys()
+    -> Result<(), PlatformError> {
+        for spec in [
+            "F13",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "ScrollLock",
+            "Pause",
+        ] {
+            let parsed = parse_global_hotkey_spec(spec)?;
+            validate_hotkey_policy(spec, &parsed)?;
+            let hk = parse_hotkey(spec)?;
+            assert_eq!(hk.mods, Modifiers::empty());
+        }
+
+        let cmd_pause = parse_hotkey("Ctrl+Pause")?;
+        assert!(cmd_pause.mods.contains(Modifiers::CONTROL));
+
+        let cmd_f13 = parse_hotkey("Cmd+F13")?;
+        assert!(cmd_f13.mods.contains(Modifiers::META));
+
+        let cb: HotkeyRegistrationIssueCallback = Arc::new(|_| {});
+        let f13_id = parse_hotkey("F13")?.id();
+        let plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                screenshot: Some("F13".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+                ..Default::default()
+            },
+            Some(HotkeyEventKind::ScreenshotPressed),
+            false,
+            &cb,
+            |_| Ok(()),
+            |_| {},
+        )?;
+        assert_eq!(
+            resolve_hotkey_event(&plan.bindings, f13_id),
+            Some(HotkeyEventKind::ScreenshotPressed)
+        );
+        Ok(())
     }
 }

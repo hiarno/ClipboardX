@@ -1267,9 +1267,13 @@ fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
     let is_fn_key = lower.starts_with('f')
         && lower[1..]
             .parse::<u8>()
-            .is_ok_and(|n| (1..=12).contains(&n));
+            .is_ok_and(|n| (1..=20).contains(&n));
+    let is_standalone_special = matches!(
+        lower.as_str(),
+        "scrolllock" | "scroll_lock" | "scroll" | "scrlk" | "pause" | "pausebreak" | "break"
+    );
     let has_primary_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
-    if !has_primary_mod && !is_fn_key {
+    if !has_primary_mod && !is_fn_key && !is_standalone_special {
         return RecordedHotkeyOutcome::MissingModifier;
     }
 
@@ -1278,6 +1282,8 @@ fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
         | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z" | "0" | "1" | "2"
         | "3" | "4" | "5" | "6" | "7" | "8" | "9" => raw_key.to_ascii_uppercase(),
         _ if is_fn_key => raw_key.to_ascii_uppercase(),
+        "scrolllock" | "scroll_lock" | "scroll" | "scrlk" => "ScrollLock".to_owned(),
+        "pause" | "pausebreak" | "break" => "Pause".to_owned(),
         "space" | " " => "Space".to_owned(),
         "tab" => "Tab".to_owned(),
         "enter" | "return" => "Enter".to_owned(),
@@ -1380,6 +1386,33 @@ mod tests {
         assert_eq!(
             format_recorded_hotkey(&fn_key),
             RecordedHotkeyOutcome::Valid("F9".to_owned())
+        );
+
+        let mac_f13 = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                function: true,
+                ..Default::default()
+            },
+            key: "f13".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&mac_f13),
+            RecordedHotkeyOutcome::Valid("F13".to_owned())
+        );
+
+        let cmd_f13 = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                platform: true,
+                function: true,
+                ..Default::default()
+            },
+            key: "f13".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&cmd_f13),
+            RecordedHotkeyOutcome::Valid(format!("{}+F13", platform_meta_key_label()))
         );
 
         let unsupported = gpui_kit::Keystroke {

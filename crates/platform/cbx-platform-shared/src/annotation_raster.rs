@@ -1,18 +1,48 @@
 //! Pure off-screen raster composition of [`cbx_model::AnnotationItem`] marks onto BGRA8 images.
 //!
 //! Composition order:
-//! 1. Spotlight dims all pixels outside the spotlight rect(s).
-//! 2. Mosaic and Blur irreversibly destroy underlying source pixels.
-//! 3. `tiny-skia` renders vector shapes (`Rect`, `Ellipse`, `Arrow`, `NumberedArrow`, `Freehand`,
-//!    `CounterBubble`) and `ab_glyph` rasterizes `Text` and step badge numerals.
+//! 1. Spotlight dims all pixels outside the spotlight rect(s) to form the clean base layer.
+//! 2. Remaining marks (`Mosaic`, `MosaicStroke`, `Blur`, `EraserStroke`, vector shapes with
+//!    optional soft outer glow, and `Text`) are composited in strict Z-order so partial
+//!    freehand erasing can restore any portion of prior marks back to the clean base image.
+
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use cbx_model::{AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 static EMBEDDED_FONT_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
+/// Candidate system font files for non-Latin (CJK) glyph fallback when exporting rasterized text.
+const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\simhei.ttf",
+];
+
+fn load_system_cjk_font_bytes() -> Option<&'static [u8]> {
+    static BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            for path in SYSTEM_CJK_FONT_CANDIDATES {
+                if let Ok(raw) = std::fs::read(path)
+                    && FontRef::try_from_slice_and_index(&raw, 0).is_ok()
+                {
+                    return Some(raw);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
 
 /// Composites `annotations` onto a BGRA8 image buffer without touching any GPU/UI window.
 ///
@@ -39,27 +69,47 @@ pub fn composite_annotations_onto_bgra(
 
     let mut out = src_bgra[..expected].to_vec();
 
-    // Pass 1: Spotlight dims pixels outside every spotlight rect.
+    // Pass 1: Spotlight dims pixels outside every spotlight rect to form the clean base canvas.
     apply_spotlights(width, height, &mut out, annotations);
 
-    // Pass 2: Destructive Mosaic & Blur overwrite source pixels irreversibly.
-    for item in annotations {
-        match item.kind {
-            AnnotationKind::Mosaic { rect, block_size } => {
-                apply_mosaic_bgra(width, height, &mut out, rect, block_size.max(2));
-            }
-            AnnotationKind::Blur { rect, radius } => {
-                apply_box_blur_bgra(width, height, &mut out, rect, radius.clamp(1, 24));
-            }
-            _ => {}
-        }
-    }
-
-    // Pass 3: Vector marks via tiny-skia + glyph rasterization via ab_glyph.
-    if let Some(mut pixmap) = bgra_to_premul_pixmap(width, height, &out) {
+    // Pass 2: Composite destructive pixel ops, partial freehand eraser strokes, and vector/text
+    // marks in strict Z-order so partial erasing cleanly restores prior marks back to `clean_base`.
+    if let Some(clean_base) = bgra_to_premul_pixmap(width, height, &out) {
+        let mut pixmap = clean_base.clone();
         let font = FontRef::try_from_slice(EMBEDDED_FONT_BYTES).ok();
+        let fallback_font = load_system_cjk_font_bytes()
+            .and_then(|bytes| FontRef::try_from_slice_and_index(bytes, 0).ok());
         for item in annotations {
-            draw_vector_item(&mut pixmap, item, font.as_ref());
+            match &item.kind {
+                AnnotationKind::Mosaic { rect, block_size } => {
+                    apply_mosaic_pixmap(&mut pixmap, *rect, (*block_size).max(2));
+                }
+                AnnotationKind::MosaicStroke {
+                    points,
+                    stroke_width,
+                    block_size,
+                } => {
+                    apply_mosaic_stroke_pixmap(
+                        &mut pixmap,
+                        points,
+                        *stroke_width,
+                        (*block_size).max(2),
+                    );
+                }
+                AnnotationKind::Blur { rect, radius } => {
+                    apply_gaussian_blur_pixmap(&mut pixmap, *rect, (*radius).clamp(1, 24));
+                }
+                AnnotationKind::EraserStroke {
+                    points,
+                    stroke_width,
+                } => {
+                    apply_eraser_stroke_pixmap(&mut pixmap, &clean_base, points, *stroke_width);
+                }
+                AnnotationKind::Spotlight { .. } => {}
+                _ => {
+                    draw_vector_item(&mut pixmap, item, font.as_ref(), fallback_font.as_ref());
+                }
+            }
         }
         premul_pixmap_to_bgra(&pixmap, &mut out);
     }
@@ -68,7 +118,7 @@ pub fn composite_annotations_onto_bgra(
 }
 
 /// Composites `annotations` for live editor preview, additionally rendering circular endpoint drag
-/// handles when `selected_id` references an `Arrow` or `NumberedArrow`.
+/// handles when `selected_id` references an `Arrow`, `PolylineArrow`, or `NumberedArrow`.
 ///
 /// Final copy/save/pin exports must use [`composite_annotations_onto_bgra`] so handles are omitted.
 pub fn composite_annotations_for_preview(
@@ -78,11 +128,42 @@ pub fn composite_annotations_for_preview(
     annotations: &[AnnotationItem],
     selected_id: Option<u64>,
 ) -> Vec<u8> {
-    let mut out = composite_annotations_onto_bgra(width, height, src_bgra, annotations);
+    composite_annotations_for_preview_excluding(
+        width,
+        height,
+        src_bgra,
+        annotations,
+        selected_id,
+        None,
+    )
+}
+
+/// Same as [`composite_annotations_for_preview`], skipping `hidden_id` (e.g. a text annotation
+/// currently rendered live inside an active overlay text input box to avoid double-drawing).
+pub fn composite_annotations_for_preview_excluding(
+    width: u32,
+    height: u32,
+    src_bgra: &[u8],
+    annotations: &[AnnotationItem],
+    selected_id: Option<u64>,
+    hidden_id: Option<u64>,
+) -> Vec<u8> {
+    let filtered: Vec<AnnotationItem>;
+    let visible: &[AnnotationItem] = if let Some(skip_id) = hidden_id {
+        filtered = annotations
+            .iter()
+            .filter(|it| it.id != skip_id)
+            .cloned()
+            .collect();
+        &filtered
+    } else {
+        annotations
+    };
+    let mut out = composite_annotations_onto_bgra(width, height, src_bgra, visible);
     let Some(sel) = selected_id else {
         return out;
     };
-    let Some((start, end)) = annotations
+    let Some((start, end)) = visible
         .iter()
         .find(|it| it.id == sel)
         .and_then(AnnotationItem::arrow_endpoints)
@@ -160,51 +241,48 @@ fn apply_spotlights(width: u32, height: u32, bgra: &mut [u8], annotations: &[Ann
     }
 }
 
-fn apply_mosaic_bgra(
-    width: u32,
-    height: u32,
-    bgra: &mut [u8],
-    rect: AnnotationRect,
-    block_size: u32,
-) {
+fn apply_mosaic_pixmap(pixmap: &mut Pixmap, rect: AnnotationRect, block_size: u32) {
+    let width = pixmap.width();
+    let height = pixmap.height();
     let Some((x0, y0, x1, y1)) = clip_rect(width, height, rect) else {
         return;
     };
     let bs = block_size.max(2);
     let w = width as usize;
+    let data = pixmap.data_mut();
     let mut by = y0;
     while by < y1 {
         let end_y = (by + bs).min(y1);
         let mut bx = x0;
         while bx < x1 {
             let end_x = (bx + bs).min(x1);
-            let mut sum_b = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_r = 0u64;
-            let mut sum_a = 0u64;
+            let mut sum0 = 0u64;
+            let mut sum1 = 0u64;
+            let mut sum2 = 0u64;
+            let mut sum3 = 0u64;
             let mut count = 0u64;
             for y in by..end_y {
                 for x in bx..end_x {
                     let idx = (y as usize * w + x as usize) * 4;
-                    sum_b += u64::from(bgra[idx]);
-                    sum_g += u64::from(bgra[idx + 1]);
-                    sum_r += u64::from(bgra[idx + 2]);
-                    sum_a += u64::from(bgra[idx + 3]);
+                    sum0 += u64::from(data[idx]);
+                    sum1 += u64::from(data[idx + 1]);
+                    sum2 += u64::from(data[idx + 2]);
+                    sum3 += u64::from(data[idx + 3]);
                     count += 1;
                 }
             }
             if let Some(nz) = std::num::NonZeroU64::new(count) {
                 let d = nz.get();
                 let avg = [
-                    (sum_b / d) as u8,
-                    (sum_g / d) as u8,
-                    (sum_r / d) as u8,
-                    (sum_a / d) as u8,
+                    (sum0 / d) as u8,
+                    (sum1 / d) as u8,
+                    (sum2 / d) as u8,
+                    (sum3 / d) as u8,
                 ];
                 for y in by..end_y {
                     for x in bx..end_x {
                         let idx = (y as usize * w + x as usize) * 4;
-                        bgra[idx..idx + 4].copy_from_slice(&avg);
+                        data[idx..idx + 4].copy_from_slice(&avg);
                     }
                 }
             }
@@ -214,70 +292,283 @@ fn apply_mosaic_bgra(
     }
 }
 
-fn apply_box_blur_bgra(
-    width: u32,
-    height: u32,
-    bgra: &mut [u8],
-    rect: AnnotationRect,
-    radius: u32,
+fn rasterize_stroke_mask(
+    canvas_w: u32,
+    canvas_h: u32,
+    points: &[AnnotationPoint],
+    stroke_width: f32,
+) -> Option<(u32, u32, u32, u32, Pixmap)> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    let pad = stroke_width.max(2.0) * 0.5 + 2.0;
+    let bounds = AnnotationRect {
+        x: min_x - pad,
+        y: min_y - pad,
+        width: (max_x - min_x) + pad * 2.0,
+        height: (max_y - min_y) + pad * 2.0,
+    };
+    let (x0, y0, x1, y1) = clip_rect(canvas_w, canvas_h, bounds)?;
+    let mw = x1 - x0;
+    let mh = y1 - y0;
+    let mut mask = Pixmap::new(mw, mh)?;
+
+    let ox = x0 as f32;
+    let oy = y0 as f32;
+    let mut pb = PathBuilder::new();
+    pb.move_to(points[0].x - ox, points[0].y - oy);
+    if points.len() == 1 {
+        pb.line_to(points[0].x - ox + 0.5, points[0].y - oy + 0.5);
+    } else {
+        for p in &points[1..] {
+            pb.line_to(p.x - ox, p.y - oy);
+        }
+    }
+    let path = pb.finish()?;
+    let paint = make_paint(AnnotationColor::WHITE, Some(255));
+    let stroke = Stroke {
+        width: stroke_width.max(2.0),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    mask.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    Some((x0, y0, x1, y1, mask))
+}
+
+fn apply_mosaic_stroke_pixmap(
+    pixmap: &mut Pixmap,
+    points: &[AnnotationPoint],
+    stroke_width: f32,
+    block_size: u32,
 ) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let Some((x0, y0, x1, y1, mask)) = rasterize_stroke_mask(width, height, points, stroke_width)
+    else {
+        return;
+    };
+    let bs = block_size.max(2);
+    let w = width as usize;
+    let mw = (x1 - x0) as usize;
+    let mask_data = mask.data();
+    let data = pixmap.data_mut();
+
+    let start_by = (y0 / bs) * bs;
+    let start_bx = (x0 / bs) * bs;
+    let mut by = start_by;
+    while by < y1 {
+        let end_y = (by + bs).min(height);
+        let clip_y0 = by.max(y0);
+        let clip_y1 = end_y.min(y1);
+        let mut bx = start_bx;
+        while bx < x1 {
+            let end_x = (bx + bs).min(width);
+            let clip_x0 = bx.max(x0);
+            let clip_x1 = end_x.min(x1);
+
+            let mut touched = false;
+            'probe: for y in clip_y0..clip_y1 {
+                let ly = (y - y0) as usize;
+                for x in clip_x0..clip_x1 {
+                    let lx = (x - x0) as usize;
+                    if mask_data[(ly * mw + lx) * 4 + 3] > 0 {
+                        touched = true;
+                        break 'probe;
+                    }
+                }
+            }
+
+            if touched {
+                let mut sum0 = 0u64;
+                let mut sum1 = 0u64;
+                let mut sum2 = 0u64;
+                let mut sum3 = 0u64;
+                let mut count = 0u64;
+                for y in by..end_y {
+                    for x in bx..end_x {
+                        let idx = (y as usize * w + x as usize) * 4;
+                        sum0 += u64::from(data[idx]);
+                        sum1 += u64::from(data[idx + 1]);
+                        sum2 += u64::from(data[idx + 2]);
+                        sum3 += u64::from(data[idx + 3]);
+                        count += 1;
+                    }
+                }
+                if let Some(nz) = std::num::NonZeroU64::new(count) {
+                    let d = nz.get();
+                    let avg = [
+                        (sum0 / d) as u32,
+                        (sum1 / d) as u32,
+                        (sum2 / d) as u32,
+                        (sum3 / d) as u32,
+                    ];
+                    for y in clip_y0..clip_y1 {
+                        let ly = (y - y0) as usize;
+                        for x in clip_x0..clip_x1 {
+                            let lx = (x - x0) as usize;
+                            let cov = u32::from(mask_data[(ly * mw + lx) * 4 + 3]);
+                            if cov == 0 {
+                                continue;
+                            }
+                            let idx = (y as usize * w + x as usize) * 4;
+                            if cov == 255 {
+                                data[idx] = avg[0] as u8;
+                                data[idx + 1] = avg[1] as u8;
+                                data[idx + 2] = avg[2] as u8;
+                                data[idx + 3] = avg[3] as u8;
+                            } else {
+                                let inv = 255 - cov;
+                                data[idx] =
+                                    ((u32::from(data[idx]) * inv + avg[0] * cov) / 255) as u8;
+                                data[idx + 1] =
+                                    ((u32::from(data[idx + 1]) * inv + avg[1] * cov) / 255) as u8;
+                                data[idx + 2] =
+                                    ((u32::from(data[idx + 2]) * inv + avg[2] * cov) / 255) as u8;
+                                data[idx + 3] =
+                                    ((u32::from(data[idx + 3]) * inv + avg[3] * cov) / 255) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            bx = end_x;
+        }
+        by = end_y;
+    }
+}
+
+fn apply_eraser_stroke_pixmap(
+    pixmap: &mut Pixmap,
+    clean_base: &Pixmap,
+    points: &[AnnotationPoint],
+    stroke_width: f32,
+) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let Some((x0, y0, x1, y1, mask)) = rasterize_stroke_mask(width, height, points, stroke_width)
+    else {
+        return;
+    };
+    let w = width as usize;
+    let mw = (x1 - x0) as usize;
+    let mask_data = mask.data();
+    let base_data = clean_base.data();
+    let dst_data = pixmap.data_mut();
+
+    for y in y0..y1 {
+        let ly = (y - y0) as usize;
+        for x in x0..x1 {
+            let lx = (x - x0) as usize;
+            let cov = u32::from(mask_data[(ly * mw + lx) * 4 + 3]);
+            if cov == 0 {
+                continue;
+            }
+            let idx = (y as usize * w + x as usize) * 4;
+            if cov == 255 {
+                dst_data[idx..idx + 4].copy_from_slice(&base_data[idx..idx + 4]);
+            } else {
+                let inv = 255 - cov;
+                for c in 0..4 {
+                    dst_data[idx + c] = ((u32::from(dst_data[idx + c]) * inv
+                        + u32::from(base_data[idx + c]) * cov)
+                        / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn apply_gaussian_blur_pixmap(pixmap: &mut Pixmap, rect: AnnotationRect, radius: u32) {
+    let width = pixmap.width();
+    let height = pixmap.height();
     let Some((x0, y0, x1, y1)) = clip_rect(width, height, rect) else {
         return;
     };
     let rw = (x1 - x0) as usize;
     let rh = (y1 - y0) as usize;
     let w = width as usize;
-    let r = radius as isize;
+    let r = radius.clamp(1, 24) as isize;
+    let sigma = (r as f32 / 2.0).max(0.8);
+    let two_sigma_sq = 2.0 * sigma * sigma;
 
-    let mut tmp = vec![0u8; rw * rh * 4];
-    // Horizontal pass
-    for ly in 0..rh {
-        let sy = y0 as usize + ly;
-        for lx in 0..rw {
-            let mut sb = 0u32;
-            let mut sg = 0u32;
-            let mut sr = 0u32;
-            let mut sa = 0u32;
-            let mut cnt = 0u32;
-            for dx in -r..=r {
-                let nx = (lx as isize + dx).clamp(0, rw as isize - 1) as usize;
-                let idx = (sy * w + (x0 as usize + nx)) * 4;
-                sb += u32::from(bgra[idx]);
-                sg += u32::from(bgra[idx + 1]);
-                sr += u32::from(bgra[idx + 2]);
-                sa += u32::from(bgra[idx + 3]);
-                cnt += 1;
-            }
-            let tidx = (ly * rw + lx) * 4;
-            tmp[tidx] = (sb / cnt) as u8;
-            tmp[tidx + 1] = (sg / cnt) as u8;
-            tmp[tidx + 2] = (sr / cnt) as u8;
-            tmp[tidx + 3] = (sa / cnt) as u8;
+    let mut weights = Vec::with_capacity((r * 2 + 1) as usize);
+    let mut weight_sum = 0.0_f32;
+    for d in -r..=r {
+        let g = (-(d * d) as f32 / two_sigma_sq).exp();
+        weights.push(g);
+        weight_sum += g;
+    }
+    if weight_sum > 0.0 {
+        for wt in &mut weights {
+            *wt /= weight_sum;
         }
     }
-    // Vertical pass
+
+    let data = pixmap.data_mut();
+    let mut tmp = vec![0u8; rw * rh * 4];
+    // Horizontal Gaussian convolution pass
     for ly in 0..rh {
         let sy = y0 as usize + ly;
         for lx in 0..rw {
-            let mut sb = 0u32;
-            let mut sg = 0u32;
-            let mut sr = 0u32;
-            let mut sa = 0u32;
-            let mut cnt = 0u32;
-            for dy in -r..=r {
+            let mut s0 = 0.0_f32;
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            let mut s3 = 0.0_f32;
+            for (k_idx, dx) in (-r..=r).enumerate() {
+                let nx = (lx as isize + dx).clamp(0, rw as isize - 1) as usize;
+                let idx = (sy * w + (x0 as usize + nx)) * 4;
+                let wt = weights[k_idx];
+                s0 += f32::from(data[idx]) * wt;
+                s1 += f32::from(data[idx + 1]) * wt;
+                s2 += f32::from(data[idx + 2]) * wt;
+                s3 += f32::from(data[idx + 3]) * wt;
+            }
+            let tidx = (ly * rw + lx) * 4;
+            tmp[tidx] = s0.round().clamp(0.0, 255.0) as u8;
+            tmp[tidx + 1] = s1.round().clamp(0.0, 255.0) as u8;
+            tmp[tidx + 2] = s2.round().clamp(0.0, 255.0) as u8;
+            tmp[tidx + 3] = s3.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    // Vertical Gaussian convolution pass
+    for ly in 0..rh {
+        let sy = y0 as usize + ly;
+        for lx in 0..rw {
+            let mut s0 = 0.0_f32;
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            let mut s3 = 0.0_f32;
+            for (k_idx, dy) in (-r..=r).enumerate() {
                 let ny = (ly as isize + dy).clamp(0, rh as isize - 1) as usize;
                 let tidx = (ny * rw + lx) * 4;
-                sb += u32::from(tmp[tidx]);
-                sg += u32::from(tmp[tidx + 1]);
-                sr += u32::from(tmp[tidx + 2]);
-                sa += u32::from(tmp[tidx + 3]);
-                cnt += 1;
+                let wt = weights[k_idx];
+                s0 += f32::from(tmp[tidx]) * wt;
+                s1 += f32::from(tmp[tidx + 1]) * wt;
+                s2 += f32::from(tmp[tidx + 2]) * wt;
+                s3 += f32::from(tmp[tidx + 3]) * wt;
             }
             let idx = (sy * w + (x0 as usize + lx)) * 4;
-            bgra[idx] = (sb / cnt) as u8;
-            bgra[idx + 1] = (sg / cnt) as u8;
-            bgra[idx + 2] = (sr / cnt) as u8;
-            bgra[idx + 3] = (sa / cnt) as u8;
+            data[idx] = s0.round().clamp(0.0, 255.0) as u8;
+            data[idx + 1] = s1.round().clamp(0.0, 255.0) as u8;
+            data[idx + 2] = s2.round().clamp(0.0, 255.0) as u8;
+            data[idx + 3] = s3.round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -323,12 +614,54 @@ fn make_paint(color: AnnotationColor, alpha_override: Option<u8>) -> Paint<'stat
     paint
 }
 
-fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&FontRef<'_>>) {
+fn stroke_glow_halo(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    base_width: f32,
+    glow_color: Option<AnnotationColor>,
+    subtle: bool,
+) {
+    let Some(gc) = glow_color else {
+        return;
+    };
+    let spread = (0.75 + base_width * 0.08).clamp(0.85, 1.8);
+    // Six-step diffused falloff for crisp vector marks; lighter 2-step feathering for highlighters.
+    let layers: &[(f32, u8)] = if subtle {
+        &[(6.0, 8), (3.0, 12)]
+    } else {
+        &[
+            (14.0 * spread, 10),
+            (10.5 * spread, 15),
+            (7.5 * spread, 23),
+            (5.0 * spread, 33),
+            (3.0 * spread, 46),
+            (1.4 * spread, 56),
+        ]
+    };
+    for &(extra, alpha) in layers {
+        let paint = make_paint(gc, Some(alpha));
+        let stroke = Stroke {
+            width: base_width + extra,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_vector_item(
+    pixmap: &mut Pixmap,
+    item: &AnnotationItem,
+    font: Option<&FontRef<'_>>,
+    fallback_font: Option<&FontRef<'_>>,
+) {
     match &item.kind {
         AnnotationKind::Rect {
             rect,
             color,
             stroke_width,
+            glow_color,
         } => {
             let r = rect.normalized();
             if r.width >= 0.5
@@ -336,9 +669,11 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 && let Some(sk_rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.width, r.height)
             {
                 let path = PathBuilder::from_rect(sk_rect);
+                let width = stroke_width.max(1.0);
+                stroke_glow_halo(pixmap, &path, width, *glow_color, false);
                 let paint = make_paint(*color, None);
                 let stroke = Stroke {
-                    width: stroke_width.max(1.0),
+                    width,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
                 };
@@ -349,6 +684,7 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             rect,
             color,
             stroke_width,
+            glow_color,
         } => {
             let r = rect.normalized();
             if r.width >= 0.5
@@ -356,9 +692,11 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 && let Some(sk_rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.width, r.height)
                 && let Some(path) = PathBuilder::from_oval(sk_rect)
             {
+                let width = stroke_width.max(1.0);
+                stroke_glow_halo(pixmap, &path, width, *glow_color, false);
                 let paint = make_paint(*color, None);
                 let stroke = Stroke {
-                    width: stroke_width.max(1.0),
+                    width,
                     ..Stroke::default()
                 };
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -369,8 +707,17 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             end,
             color,
             stroke_width,
+            glow_color,
         } => {
-            draw_arrow(pixmap, *start, *end, *color, *stroke_width);
+            draw_arrow(pixmap, *start, *end, *color, *stroke_width, *glow_color);
+        }
+        AnnotationKind::PolylineArrow {
+            points,
+            color,
+            stroke_width,
+            glow_color,
+        } => {
+            draw_polyline_arrow(pixmap, points, *color, *stroke_width, *glow_color);
         }
         AnnotationKind::NumberedArrow {
             start,
@@ -379,6 +726,7 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             color,
             stroke_width,
             badge_radius,
+            glow_color,
         } => {
             let rad = badge_radius.max(10.0);
             let dx = end.x - start.x;
@@ -389,15 +737,32 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 let uy = dy / len;
                 let shaft_start =
                     AnnotationPoint::new(start.x + ux * (rad - 1.0), start.y + uy * (rad - 1.0));
-                draw_arrow(pixmap, shaft_start, *end, *color, *stroke_width);
+                draw_arrow(
+                    pixmap,
+                    shaft_start,
+                    *end,
+                    *color,
+                    *stroke_width,
+                    *glow_color,
+                );
             }
-            draw_step_badge(pixmap, font, *start, *number, *color, rad);
+            draw_step_badge(
+                pixmap,
+                font,
+                fallback_font,
+                *start,
+                *number,
+                *color,
+                rad,
+                *glow_color,
+            );
         }
         AnnotationKind::Freehand {
             points,
             color,
             stroke_width,
             highlighter,
+            glow_color,
         } => {
             if points.is_empty() {
                 return;
@@ -412,10 +777,12 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 }
             }
             if let Some(path) = pb.finish() {
-                let alpha = if *highlighter { Some(110) } else { None };
+                let width = stroke_width.max(1.0);
+                stroke_glow_halo(pixmap, &path, width, *glow_color, *highlighter);
+                let alpha = if *highlighter { Some(96) } else { None };
                 let paint = make_paint(*color, alpha);
                 let stroke = Stroke {
-                    width: stroke_width.max(1.0),
+                    width,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
@@ -428,8 +795,18 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             number,
             color,
             radius,
+            glow_color,
         } => {
-            draw_step_badge(pixmap, font, *pos, *number, *color, radius.max(8.0));
+            draw_step_badge(
+                pixmap,
+                font,
+                fallback_font,
+                *pos,
+                *number,
+                *color,
+                radius.max(8.0),
+                *glow_color,
+            );
         }
         AnnotationKind::Text {
             pos,
@@ -437,23 +814,42 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             color,
             font_size,
         } => {
-            if let Some(f) = font {
-                draw_text_ab_glyph(pixmap, f, text, pos.x, pos.y, *font_size, *color);
+            if !text.is_empty()
+                && let Some(f) = font
+            {
+                draw_text_ab_glyph(
+                    pixmap,
+                    f,
+                    fallback_font,
+                    text,
+                    pos.x,
+                    pos.y,
+                    *font_size,
+                    *color,
+                );
             }
         }
         AnnotationKind::Mosaic { .. }
+        | AnnotationKind::MosaicStroke { .. }
         | AnnotationKind::Blur { .. }
-        | AnnotationKind::Spotlight { .. } => {}
+        | AnnotationKind::Spotlight { .. }
+        | AnnotationKind::EraserStroke { .. } => {}
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "step badge renderer accepts target pixmap, primary/fallback fonts, center, numeral, color, radius, and optional glow"
+)]
 fn draw_step_badge(
     pixmap: &mut Pixmap,
     font: Option<&FontRef<'_>>,
+    fallback_font: Option<&FontRef<'_>>,
     pos: AnnotationPoint,
     number: u32,
     color: AnnotationColor,
     rad: f32,
+    glow_color: Option<AnnotationColor>,
 ) {
     let contrast = if color == AnnotationColor::WHITE {
         AnnotationColor::BLACK
@@ -461,6 +857,7 @@ fn draw_step_badge(
         AnnotationColor::WHITE
     };
     if let Some(path) = PathBuilder::from_circle(pos.x, pos.y, rad) {
+        stroke_glow_halo(pixmap, &path, 2.5, glow_color, false);
         let fill = make_paint(color, None);
         pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
         let border = make_paint(contrast, None);
@@ -475,7 +872,82 @@ fn draw_step_badge(
         let font_px = rad * if label.len() > 1 { 0.98 } else { 1.25 };
         let tx = pos.x - (label.len() as f32 * font_px * 0.30);
         let ty = pos.y - font_px * 0.52;
-        draw_text_ab_glyph(pixmap, f, &label, tx, ty, font_px, contrast);
+        draw_text_ab_glyph(pixmap, f, fallback_font, &label, tx, ty, font_px, contrast);
+    }
+}
+
+fn draw_polyline_arrow(
+    pixmap: &mut Pixmap,
+    points: &[AnnotationPoint],
+    color: AnnotationColor,
+    stroke_width: f32,
+    glow_color: Option<AnnotationColor>,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let end = points[points.len() - 1];
+    // Find the last vertex with non-zero distance to `end` for arrowhead orientation.
+    let Some(prev) = points[..points.len() - 1].iter().rev().copied().find(|p| {
+        let dx = end.x - p.x;
+        let dy = end.y - p.y;
+        dx * dx + dy * dy >= 1.0
+    }) else {
+        return;
+    };
+    let dx = end.x - prev.x;
+    let dy = end.y - prev.y;
+    let last_len = (dx * dx + dy * dy).sqrt();
+    let ux = dx / last_len;
+    let uy = dy / last_len;
+    let head_len = (stroke_width * 4.0).clamp(10.0, 64.0).min(last_len * 0.65);
+    let head_w = head_len * 0.55;
+    let base_x = end.x - ux * head_len;
+    let base_y = end.y - uy * head_len;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(points[0].x, points[0].y);
+    for p in &points[1..points.len() - 1] {
+        pb.line_to(p.x, p.y);
+    }
+    pb.line_to(base_x, base_y);
+    let shaft = pb.finish();
+
+    let perp_x = -uy * head_w;
+    let perp_y = ux * head_w;
+    let mut head_pb = PathBuilder::new();
+    head_pb.move_to(end.x, end.y);
+    head_pb.line_to(base_x + perp_x, base_y + perp_y);
+    head_pb.line_to(base_x - perp_x, base_y - perp_y);
+    head_pb.close();
+    let head = head_pb.finish();
+
+    let sw = stroke_width.max(1.5);
+    if let Some(ref shaft_path) = shaft {
+        stroke_glow_halo(pixmap, shaft_path, sw, glow_color, false);
+    }
+    if let Some(ref head_path) = head {
+        stroke_glow_halo(pixmap, head_path, (sw * 0.8).max(2.0), glow_color, false);
+    }
+
+    let paint = make_paint(color, None);
+    if let Some(shaft_path) = shaft {
+        let stroke = Stroke {
+            width: sw,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&shaft_path, &paint, &stroke, Transform::identity(), None);
+    }
+    if let Some(head_path) = head {
+        pixmap.fill_path(
+            &head_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -485,6 +957,7 @@ fn draw_arrow(
     end: AnnotationPoint,
     color: AnnotationColor,
     stroke_width: f32,
+    glow_color: Option<AnnotationColor>,
 ) {
     let dx = end.x - start.x;
     let dy = end.y - start.y;
@@ -499,20 +972,14 @@ fn draw_arrow(
     let base_x = end.x - ux * head_len;
     let base_y = end.y - uy * head_len;
 
-    let paint = make_paint(color, None);
-    if len > head_len + 0.5 {
+    let shaft = if len > head_len + 0.5 {
         let mut shaft_pb = PathBuilder::new();
         shaft_pb.move_to(start.x, start.y);
         shaft_pb.line_to(base_x, base_y);
-        if let Some(shaft) = shaft_pb.finish() {
-            let stroke = Stroke {
-                width: stroke_width.max(1.5),
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&shaft, &paint, &stroke, Transform::identity(), None);
-        }
-    }
+        shaft_pb.finish()
+    } else {
+        None
+    };
 
     let perp_x = -uy * head_w;
     let perp_y = ux * head_w;
@@ -521,9 +988,28 @@ fn draw_arrow(
     head_pb.line_to(base_x + perp_x, base_y + perp_y);
     head_pb.line_to(base_x - perp_x, base_y - perp_y);
     head_pb.close();
-    if let Some(head) = head_pb.finish() {
+    let head = head_pb.finish();
+
+    let sw = stroke_width.max(1.5);
+    if let Some(ref shaft_path) = shaft {
+        stroke_glow_halo(pixmap, shaft_path, sw, glow_color, false);
+    }
+    if let Some(ref head_path) = head {
+        stroke_glow_halo(pixmap, head_path, (sw * 0.8).max(2.0), glow_color, false);
+    }
+
+    let paint = make_paint(color, None);
+    if let Some(shaft_path) = shaft {
+        let stroke = Stroke {
+            width: sw,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&shaft_path, &paint, &stroke, Transform::identity(), None);
+    }
+    if let Some(head_path) = head {
         pixmap.fill_path(
-            &head,
+            &head_path,
             &paint,
             FillRule::Winding,
             Transform::identity(),
@@ -532,9 +1018,14 @@ fn draw_arrow(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "glyph rasterizer accepts target pixmap, primary/fallback fonts, text payload, origin, size, and RGBA color"
+)]
 fn draw_text_ab_glyph(
     pixmap: &mut Pixmap,
     font: &FontRef<'_>,
+    fallback_font: Option<&FontRef<'_>>,
     text: &str,
     origin_x: f32,
     origin_y: f32,
@@ -542,17 +1033,31 @@ fn draw_text_ab_glyph(
     color: AnnotationColor,
 ) {
     let scale = PxScale::from(font_size.clamp(8.0, 120.0));
-    let scaled = font.as_scaled(scale);
-    let baseline = origin_y + scaled.ascent();
+    let scaled_primary = font.as_scaled(scale);
+    let scaled_fallback = fallback_font.map(|f| f.as_scaled(scale));
+    let baseline = origin_y + scaled_primary.ascent();
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
 
     let mut cursor_x = origin_x;
     for ch in text.chars() {
-        let glyph_id = scaled.glyph_id(ch);
+        let primary_id = scaled_primary.glyph_id(ch);
+        let (use_font, glyph_id, advance) = if primary_id.0 != 0 {
+            (font, primary_id, scaled_primary.h_advance(primary_id))
+        } else if let (Some(fb), Some(s_fb)) = (fallback_font, scaled_fallback.as_ref()) {
+            let fb_id = s_fb.glyph_id(ch);
+            if fb_id.0 != 0 {
+                (fb, fb_id, s_fb.h_advance(fb_id))
+            } else {
+                (font, primary_id, scaled_primary.h_advance(primary_id))
+            }
+        } else {
+            (font, primary_id, scaled_primary.h_advance(primary_id))
+        };
+
         let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline));
-        if let Some(outlined) = font.outline_glyph(glyph) {
+        if let Some(outlined) = use_font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, cov| {
                 let px = bounds.min.x as i32 + gx as i32;
@@ -576,7 +1081,7 @@ fn draw_text_ab_glyph(
                 data[idx + 3] = (sa + f32::from(data[idx + 3]) * inv_a).clamp(0.0, 255.0) as u8;
             });
         }
-        cursor_x += scaled.h_advance(glyph_id);
+        cursor_x += advance;
     }
 }
 
@@ -680,6 +1185,7 @@ mod tests {
                     end: AnnotationPoint::new(50.0, 50.0),
                     color: AnnotationColor::RED,
                     stroke_width: 4.0,
+                    glow_color: None,
                 },
             },
             AnnotationItem {
@@ -732,6 +1238,7 @@ mod tests {
                     color: AnnotationColor::RED,
                     stroke_width: 3.0,
                     badge_radius: 15.0,
+                    glow_color: None,
                 },
             },
             AnnotationItem {
@@ -743,6 +1250,7 @@ mod tests {
                     color: AnnotationColor::WHITE,
                     stroke_width: 3.0,
                     badge_radius: 15.0,
+                    glow_color: None,
                 },
             },
         ];
@@ -772,6 +1280,7 @@ mod tests {
                 end: AnnotationPoint::new(80.0, 30.0),
                 color: AnnotationColor::RED,
                 stroke_width: 3.0,
+                glow_color: None,
             },
         };
         let exported = composite_annotations_onto_bgra(100, 60, &src, std::slice::from_ref(&arrow));
@@ -781,5 +1290,148 @@ mod tests {
 
         let preview_sel = composite_annotations_for_preview(100, 60, &src, &[arrow], Some(7));
         assert_ne!(exported, preview_sel);
+    }
+
+    #[test]
+    fn polyline_arrow_renders_multi_segment_shaft_and_arrowhead() {
+        let src = vec![240u8; 120 * 100 * 4];
+        let poly = AnnotationItem {
+            id: 9,
+            kind: AnnotationKind::PolylineArrow {
+                points: vec![
+                    AnnotationPoint::new(15.0, 20.0),
+                    AnnotationPoint::new(90.0, 20.0),
+                    AnnotationPoint::new(90.0, 80.0),
+                ],
+                color: AnnotationColor::RED,
+                stroke_width: 3.0,
+                glow_color: None,
+            },
+        };
+        let out = composite_annotations_onto_bgra(120, 100, &src, &[poly]);
+        let seg1_idx = (20 * 120 + 50) * 4;
+        assert_ne!(&out[seg1_idx..seg1_idx + 3], &src[seg1_idx..seg1_idx + 3]);
+        let seg2_idx = (50 * 120 + 90) * 4;
+        assert_ne!(&out[seg2_idx..seg2_idx + 3], &src[seg2_idx..seg2_idx + 3]);
+    }
+
+    #[test]
+    fn partial_eraser_stroke_restores_middle_of_arrow_while_keeping_ends() {
+        let src = vec![240u8; 160 * 60 * 4];
+        let marks = vec![
+            AnnotationItem {
+                id: 1,
+                kind: AnnotationKind::Arrow {
+                    start: AnnotationPoint::new(10.0, 30.0),
+                    end: AnnotationPoint::new(140.0, 30.0),
+                    color: AnnotationColor::RED,
+                    stroke_width: 6.0,
+                    glow_color: None,
+                },
+            },
+            AnnotationItem {
+                id: 2,
+                kind: AnnotationKind::EraserStroke {
+                    points: vec![
+                        AnnotationPoint::new(70.0, 15.0),
+                        AnnotationPoint::new(70.0, 45.0),
+                    ],
+                    stroke_width: 20.0,
+                },
+            },
+        ];
+        let out = composite_annotations_onto_bgra(160, 60, &src, &marks);
+        // Middle of shaft at (70, 30) is restored to original background.
+        let mid_idx = (30 * 160 + 70) * 4;
+        assert_eq!(&out[mid_idx..mid_idx + 4], &src[mid_idx..mid_idx + 4]);
+        // Left part of shaft at (25, 30) and arrowhead near (132, 30) remain drawn.
+        let left_idx = (30 * 160 + 25) * 4;
+        let tip_idx = (30 * 160 + 132) * 4;
+        assert_ne!(&out[left_idx..left_idx + 3], &src[left_idx..left_idx + 3]);
+        assert_ne!(&out[tip_idx..tip_idx + 3], &src[tip_idx..tip_idx + 3]);
+    }
+
+    #[test]
+    fn mosaic_stroke_pixelates_only_along_brush_path() {
+        let src = make_checker_bgra(64, 64);
+        let mark = AnnotationItem {
+            id: 1,
+            kind: AnnotationKind::MosaicStroke {
+                points: vec![
+                    AnnotationPoint::new(8.0, 32.0),
+                    AnnotationPoint::new(56.0, 32.0),
+                ],
+                stroke_width: 18.0,
+                block_size: 8,
+            },
+        };
+        let out = composite_annotations_onto_bgra(64, 64, &src, &[mark]);
+        // Far corner untouched.
+        assert_eq!(&out[0..4], &src[0..4]);
+        // Pixels along the middle stroke path are pixelated (altered from checkerboard).
+        let mid_idx = (32 * 64 + 32) * 4;
+        assert_ne!(&out[mid_idx..mid_idx + 3], &src[mid_idx..mid_idx + 3]);
+    }
+
+    #[test]
+    fn outer_glow_paints_soft_same_hue_halo_around_vector_stroke() {
+        let src = [20u8, 20, 20, 255].repeat(100 * 60);
+        let plain = AnnotationItem {
+            id: 1,
+            kind: AnnotationKind::Arrow {
+                start: AnnotationPoint::new(20.0, 30.0),
+                end: AnnotationPoint::new(80.0, 30.0),
+                color: AnnotationColor::RED,
+                stroke_width: 4.0,
+                glow_color: None,
+            },
+        };
+        let glowing = AnnotationItem {
+            id: 2,
+            kind: AnnotationKind::Arrow {
+                start: AnnotationPoint::new(20.0, 30.0),
+                end: AnnotationPoint::new(80.0, 30.0),
+                color: AnnotationColor::RED,
+                stroke_width: 4.0,
+                glow_color: Some(AnnotationColor::RED.default_glow_color()),
+            },
+        };
+        let out_plain = composite_annotations_onto_bgra(100, 60, &src, &[plain]);
+        let out_glow = composite_annotations_onto_bgra(100, 60, &src, &[glowing]);
+        // At y = 24 (6px outside the 4px shaft), plain is untouched while soft rose glow gently
+        // lifts the red channel without oversaturating into a harsh neon band.
+        let halo_idx = (24 * 100 + 45) * 4;
+        assert_eq!(
+            &out_plain[halo_idx..halo_idx + 3],
+            &src[halo_idx..halo_idx + 3]
+        );
+        assert!(out_glow[halo_idx + 2] > src[halo_idx + 2] + 20); // R channel softly lifted by rose glow
+        assert!(out_glow[halo_idx + 2] < 120); // Restrained alpha avoids muddy neon wall
+    }
+
+    #[test]
+    fn preview_excluding_omits_active_text_mark_to_avoid_double_rendering() {
+        let src = vec![240u8; 100 * 60 * 4];
+        let mark = AnnotationItem {
+            id: 42,
+            kind: AnnotationKind::Text {
+                pos: AnnotationPoint::new(10.0, 10.0),
+                text: "Hello".to_owned(),
+                color: AnnotationColor::RED,
+                font_size: 20.0,
+            },
+        };
+        let with_text = composite_annotations_for_preview_excluding(
+            100,
+            60,
+            &src,
+            std::slice::from_ref(&mark),
+            Some(42),
+            None,
+        );
+        assert_ne!(with_text, src);
+        let without_text =
+            composite_annotations_for_preview_excluding(100, 60, &src, &[mark], Some(42), Some(42));
+        assert_eq!(without_text, src);
     }
 }

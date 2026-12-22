@@ -820,11 +820,12 @@ mod tests {
 
     #[test]
     fn counterexample_portal_trigger_accepts_standalone_function_keys_matching_shared_policy() {
-        // Shared cross-platform hotkey policy permits standalone F1..=F12 across Windows, macOS,
+        // Shared cross-platform hotkey policy permits standalone F1..=F20 across Windows, macOS,
         // and X11; Wayland Portal preferred triggers must accept them consistently while still
         // rejecting bare non-function keys and reserved system shortcuts.
         for fkey in [
-            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13",
+            "F14", "F15", "F16", "F17", "F18", "F19", "F20",
         ] {
             assert_eq!(
                 to_xdg_portal_preferred_trigger(fkey),
@@ -857,6 +858,8 @@ mod tests {
             "F1",
             "F6",
             "F12",
+            "F13",
+            "F20",
             "Space",
             "Tab",
             "Home",
