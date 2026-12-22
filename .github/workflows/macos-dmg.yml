@@ -1,0 +1,140 @@
+name: Build macOS DMG
+
+on:
+  push:
+    branches:
+      - screenshot
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "macOS architecture to build"
+        required: true
+        default: "aarch64"
+        type: choice
+        options:
+          - aarch64
+          - both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-macos-dmg:
+    name: Build macOS DMG (${{ inputs.arch || 'aarch64' }})
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: macos-dmg-release
+          key: ${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: true
+
+      - name: Build macOS release binaries
+        env:
+          BUILD_ARCH: ${{ inputs.arch || 'aarch64' }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p cbx-app --bin clipboardx
+          cargo build --release -p cbx-app --bin clipboardx-daemon --no-default-features
+          if [ "$BUILD_ARCH" = "both" ]; then
+            rustup target add x86_64-apple-darwin
+            cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx
+            cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx-daemon --no-default-features
+          fi
+
+      - name: Package macOS App Bundle & DMG
+        env:
+          BUILD_ARCH: ${{ inputs.arch || 'aarch64' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist ClipboardX.iconset
+          BASE_PNG="assets/brand/app_icon_macos_1024.png"
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz "$BASE_PNG" --out "ClipboardX.iconset/icon_${sz}x${sz}.png"
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 "$BASE_PNG" --out "ClipboardX.iconset/icon_${sz}x${sz}@2x.png"
+          done
+          iconutil -c icns ClipboardX.iconset -o AppIcon.icns
+
+          CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          PLIST_VERSION="${CARGO_VER:-0.8.23}-${SHORT_SHA}"
+
+          package_macos_arch() {
+            local arch_tag="$1"
+            local daemon_bin="$2"
+            local ui_bin="$3"
+            rm -rf ClipboardX.app dmg_root
+            mkdir -p ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources dmg_root
+            cp "$daemon_bin" ClipboardX.app/Contents/MacOS/ClipboardX
+            cp "$ui_bin" ClipboardX.app/Contents/MacOS/ClipboardX-ui
+            chmod +x ClipboardX.app/Contents/MacOS/ClipboardX ClipboardX.app/Contents/MacOS/ClipboardX-ui
+            cp AppIcon.icns ClipboardX.app/Contents/Resources/AppIcon.icns
+
+            cat <<EOF > ClipboardX.app/Contents/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>ClipboardX</string>
+            <key>CFBundleDisplayName</key>
+            <string>ClipboardX</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.clipboardx.app</string>
+            <key>CFBundleVersion</key>
+            <string>${PLIST_VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${CARGO_VER:-0.8.23}</string>
+            <key>CFBundleExecutable</key>
+            <string>ClipboardX</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+            codesign --force --sign - ClipboardX.app/Contents/MacOS/ClipboardX-ui
+            codesign --force --sign - ClipboardX.app/Contents/MacOS/ClipboardX
+            codesign --force --sign - ClipboardX.app
+            codesign --verify --deep --strict ClipboardX.app
+            ditto -c -k --sequesterRsrc --keepParent ClipboardX.app "dist/clipboardx-${arch_tag}.zip"
+            cp -R ClipboardX.app dmg_root/
+            ln -s /Applications dmg_root/Applications
+            hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO "dist/clipboardx-${arch_tag}.dmg"
+          }
+
+          package_macos_arch "macos-aarch64" "target/release/clipboardx-daemon" "target/release/clipboardx"
+          if [ "$BUILD_ARCH" = "both" ]; then
+            package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/clipboardx-daemon" "target/x86_64-apple-darwin/release/clipboardx"
+          fi
+
+      - name: Upload macOS DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipboardx-macos-dmg-${{ inputs.arch || 'aarch64' }}-${{ github.sha }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          retention-days: 14
