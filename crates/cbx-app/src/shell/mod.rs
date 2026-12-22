@@ -13,6 +13,7 @@ mod layout_transition;
 pub mod pin_sticker;
 mod popup_coordinator;
 pub mod screenshot;
+mod sticker_image;
 mod sticker_menu;
 mod sticker_ocr;
 mod sticker_view;

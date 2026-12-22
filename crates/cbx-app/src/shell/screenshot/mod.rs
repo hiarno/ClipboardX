@@ -510,7 +510,7 @@ impl ShellController {
         use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
         use crate::shell::pin_sticker::{
             PIN_WINDOW_MARGIN, PinStickerMode, PinStickerPayload, PinStickerView,
-            decode_png_to_bgra, pin_window_total_size,
+            pin_window_total_size,
         };
 
         self.close_hover_preview(cx);
@@ -518,7 +518,7 @@ impl ShellController {
             return;
         };
         let prepared = PreparedPreview::from_item(&item);
-        let source_bgra = decode_png_to_bgra(&png_bytes);
+        let source_dims = crate::image_registry::png_dimensions(&png_bytes);
         let image = self
             .runtime
             .get_or_load_image_full(item_id)
@@ -567,7 +567,8 @@ impl ShellController {
             item: Rc::new(item),
             prepared: Rc::new(prepared),
             image,
-            source_bgra,
+            source_dims,
+            edited_png: None,
             mode: PinStickerMode::FramelessCapture,
             native_handle: None,
             base_w,

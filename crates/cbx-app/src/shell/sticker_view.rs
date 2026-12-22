@@ -634,7 +634,10 @@ impl PinStickerView {
         };
 
         let (font_px, line_px) = compute_note_typography(self.scale);
-        let has_selection = selected_textarea_snippet(&self.note_textarea, cx).is_some();
+        let has_selection = self
+            .note_textarea
+            .as_ref()
+            .is_some_and(|ta| selected_textarea_snippet(ta, cx).is_some());
         let copy_text = if has_selection {
             t!("pin.copy_selected")
         } else {
@@ -774,8 +777,10 @@ impl PinStickerView {
                     cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.code_selecting = true;
-                        let focus = this.note_textarea.read(cx).focus_handle(cx);
-                        focus_raw_handle(&focus, window, cx);
+                        if let Some(ref textarea) = this.note_textarea {
+                            let focus = textarea.read(cx).focus_handle(cx);
+                            focus_raw_handle(&focus, window, cx);
+                        }
                         cx.notify();
                     }),
                 )
@@ -789,9 +794,12 @@ impl PinStickerView {
                 ("pin-note-plain-selectable", ui_font_family())
             };
             let weak_copy = cx.weak_entity();
+            let Some(ref textarea) = self.note_textarea else {
+                return div().into_any_element();
+            };
             let body_el = render_selectable_text_box(
                 box_id,
-                &self.note_textarea,
+                textarea,
                 SelectableTextSpec {
                     font_px,
                     line_px,

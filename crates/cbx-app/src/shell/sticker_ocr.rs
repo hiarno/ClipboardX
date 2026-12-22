@@ -10,7 +10,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use cbx_model::{ClipKind, ClipboardPayload, OcrLayoutMode, OcrRecognitionOptions, OcrTextBlock};
+use cbx_model::{ClipKind, OcrLayoutMode, OcrRecognitionOptions, OcrTextBlock};
 use cbx_platform_shared::screenshot_ops::encode_bgra_to_png_bytes;
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
@@ -115,17 +115,12 @@ impl PinStickerView {
         let generation_id = self.ocr_overlay.generation;
         cx.notify();
 
-        let item_id = self.payload.item.summary.id;
-        let source_bgra = self.payload.source_bgra.clone();
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
-        let fallback_png = if source_bgra.is_none() {
-            match self.runtime.engine.load_paste_payload(item_id, false) {
-                Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
-                _ => None,
-            }
-        } else {
-            None
+        let Some(raw_png) = self.load_source_png_bytes() else {
+            self.ocr_overlay.loading = false;
+            cx.notify();
+            return;
         };
+        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
 
         let registry = Arc::clone(&self.runtime.ocr_registry);
         let cfg = self.runtime.snapshot_config();
@@ -141,7 +136,13 @@ impl PinStickerView {
         let _ = spawn_tracked_task(
             "cbx-sticker-inline-ocr",
             move || {
-                let png_bytes = if let Some((sw, sh, bgra)) = source_bgra {
+                let png_bytes = if rot % 4 != 0 || fh || fv {
+                    let Some((sw, sh, bgra)) =
+                        crate::shell::pin_sticker::decode_png_to_bgra(&raw_png)
+                    else {
+                        let _ = tx.send(Err("sticker PNG decode failed".to_owned()));
+                        return;
+                    };
                     let Some((ow, oh, transformed)) =
                         transform_bgra_pixels(sw, sh, &bgra, rot, fh, fv)
                     else {
@@ -155,11 +156,8 @@ impl PinStickerView {
                             return;
                         }
                     }
-                } else if let Some(raw) = fallback_png {
-                    raw
                 } else {
-                    let _ = tx.send(Err("sticker image bytes unavailable".to_owned()));
-                    return;
+                    raw_png
                 };
 
                 let provider = registry.resolve_provider_for_worker(preferred_plugin.as_deref());

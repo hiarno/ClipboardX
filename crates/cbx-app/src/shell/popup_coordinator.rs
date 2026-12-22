@@ -1126,16 +1126,12 @@ impl ShellController {
         };
 
         let mode = crate::shell::pin_sticker::pin_sticker_mode_for_kind(item.summary.kind);
-        let source_bgra = if item.summary.kind == ClipKind::Image {
-            match self.runtime.engine.load_paste_payload(item_id, false) {
-                Ok(cbx_model::ClipboardPayload::Image { png_bytes, .. }) => {
-                    crate::shell::pin_sticker::decode_png_to_bgra(&png_bytes)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let source_dims =
+            if item.summary.kind == ClipKind::Image && image_dims.0 > 0 && image_dims.1 > 0 {
+                Some(image_dims)
+            } else {
+                None
+            };
         let (base_w, base_h) = if mode
             == crate::shell::pin_sticker::PinStickerMode::FramelessCapture
             && image_dims.0 > 0
@@ -1192,7 +1188,8 @@ impl ShellController {
             item: Rc::new(item),
             prepared: Rc::new(prepared),
             image,
-            source_bgra,
+            source_dims,
+            edited_png: None,
             mode,
             native_handle: None,
             base_w,
