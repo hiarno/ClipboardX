@@ -10,7 +10,9 @@ use cbx_model::{
     AnnotationPoint, AnnotationTool, ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec,
     NativeWindowHandle, SmartSubtype,
 };
-use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
+use cbx_platform_shared::annotation_raster::{
+    composite_annotations_for_preview, composite_annotations_onto_bgra,
+};
 use cbx_platform_shared::screenshot_ops::encode_bgra_to_png_bytes;
 use cbx_shell_fsm::AnnotationFsm;
 use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, sync_readonly_textarea};
@@ -721,7 +723,13 @@ impl PinStickerView {
         };
         let final_bgra = if self.editing_annotations {
             let marks = self.annotations.all_items();
-            composite_annotations_onto_bgra(out_w, out_h, &out_bgra, &marks)
+            composite_annotations_for_preview(
+                out_w,
+                out_h,
+                &out_bgra,
+                &marks,
+                self.annotations.selected_id,
+            )
         } else {
             out_bgra
         };
@@ -1122,37 +1130,39 @@ impl PinStickerView {
             }
         }
         let mut handled = true;
+        if self.editing_annotations {
+            let changed = match key {
+                "z" | "Z" if secondary && ev.keystroke.modifiers.shift => self.annotations.redo(),
+                "z" | "Z" if secondary => self.annotations.undo(),
+                "backspace" | "delete" => self.annotations.delete_selected(),
+                "=" | "+" if !secondary => self.annotations.scale_selected_arrow(1.0),
+                "-" if !secondary => self.annotations.scale_selected_arrow(-1.0),
+                _ => {
+                    handled = false;
+                    false
+                }
+            };
+            if handled {
+                if changed {
+                    self.rebuild_transformed_gpu_image(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            handled = true;
+        }
         match key {
             "space" if !secondary => self.enter_or_toggle_annotation_editor(window, cx),
             "enter" if self.editing_annotations => self.commit_annotations_and_copy(window, cx),
-            "z" | "Z" if self.editing_annotations && secondary && ev.keystroke.modifiers.shift => {
-                if self.annotations.redo() {
-                    self.rebuild_transformed_gpu_image(window, cx);
-                    cx.notify();
-                }
+            "escape" if self.editing_annotations => {
+                self.enter_or_toggle_annotation_editor(window, cx)
             }
-            "z" | "Z" if self.editing_annotations && secondary => {
-                if self.annotations.undo() {
-                    self.rebuild_transformed_gpu_image(window, cx);
-                    cx.notify();
-                }
+            "escape" if self.context_menu_pos.is_some() => {
+                self.context_menu_pos = None;
+                cx.notify();
             }
-            "backspace" | "delete" if self.editing_annotations => {
-                if self.annotations.delete_selected() {
-                    self.rebuild_transformed_gpu_image(window, cx);
-                    cx.notify();
-                }
-            }
-            "escape" => {
-                if self.editing_annotations {
-                    self.enter_or_toggle_annotation_editor(window, cx);
-                } else if self.context_menu_pos.is_some() {
-                    self.context_menu_pos = None;
-                    cx.notify();
-                } else {
-                    self.close_self(window, cx);
-                }
-            }
+            "escape" => self.close_self(window, cx),
             "c" if secondary => self.copy_primary_content(cx),
             "0" if cmd_or_ctrl => self.reset_view(window, cx),
             "r" | "R" if !secondary => self.rotate_90_cw(window, cx),
@@ -1182,7 +1192,9 @@ impl PinStickerView {
         }
         let step_dir = if dy > 0.0 { 1.0 } else { -1.0 };
         if self.editing_annotations {
-            self.annotations.adjust_wheel(step_dir);
+            if self.annotations.adjust_wheel_with_selection(step_dir) {
+                self.rebuild_transformed_gpu_image(window, cx);
+            }
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1391,18 +1403,10 @@ mod tests {
         assert_eq!(PIN_OPACITY_MAX, 1.00);
         assert!((PIN_GHOST_OPACITY - 0.60).abs() < 0.01);
 
-        assert_eq!(
-            pin_sticker_mode_for_kind(ClipKind::Image),
-            PinStickerMode::FramelessCapture
-        );
-        assert_eq!(
-            pin_sticker_mode_for_kind(ClipKind::Text),
-            PinStickerMode::Card
-        );
-        assert_eq!(
-            pin_sticker_mode_for_kind(ClipKind::Files),
-            PinStickerMode::Card
-        );
+        let mode = pin_sticker_mode_for_kind;
+        assert_eq!(mode(ClipKind::Image), PinStickerMode::FramelessCapture);
+        assert_eq!(mode(ClipKind::Text), PinStickerMode::Card);
+        assert_eq!(mode(ClipKind::Files), PinStickerMode::Card);
 
         assert_eq!(step_pin_opacity(1.0, -1.0), 0.9);
         assert_eq!(step_pin_opacity(0.20, -2.0), 0.20);
@@ -1416,17 +1420,11 @@ mod tests {
 
     #[test]
     fn transform_bgra_pixels_rotates_and_flips_accurately() {
-        // 2x1 image: left pixel = [1, 2, 3, 255], right pixel = [10, 20, 30, 255]
         let src = vec![1, 2, 3, 255, 10, 20, 30, 255];
-        let (w90, h90, rot90) = transform_bgra_pixels(2, 1, &src, 1, false, false).unwrap();
-        assert_eq!((w90, h90), (1, 2));
-        assert_eq!(&rot90[0..4], &[1, 2, 3, 255]);
-        assert_eq!(&rot90[4..8], &[10, 20, 30, 255]);
-
-        let (wh, hh, fliph) = transform_bgra_pixels(2, 1, &src, 0, true, false).unwrap();
-        assert_eq!((wh, hh), (2, 1));
-        assert_eq!(&fliph[0..4], &[10, 20, 30, 255]);
-        assert_eq!(&fliph[4..8], &[1, 2, 3, 255]);
+        let rot90 = transform_bgra_pixels(2, 1, &src, 1, false, false).unwrap();
+        assert_eq!(rot90, (1, 2, src.clone()));
+        let fliph = transform_bgra_pixels(2, 1, &src, 0, true, false).unwrap();
+        assert_eq!(fliph, (2, 1, vec![10, 20, 30, 255, 1, 2, 3, 255]));
     }
 
     #[test]
@@ -1452,10 +1450,8 @@ mod tests {
 
         let color_item = make_text_item("#2563EB", SmartSubtype::Color);
         let prepared_color = PreparedPreview::from_item(&color_item);
-        assert_eq!(
-            compute_pin_base_size(&color_item, &prepared_color, (0, 0)),
-            (PIN_COLOR_BASE_W, PIN_COLOR_BASE_H)
-        );
+        let c = compute_pin_base_size(&color_item, &prepared_color, (0, 0));
+        assert_eq!(c, (PIN_COLOR_BASE_W, PIN_COLOR_BASE_H));
     }
 
     #[test]

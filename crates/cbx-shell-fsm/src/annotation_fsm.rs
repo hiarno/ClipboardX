@@ -3,7 +3,7 @@
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
-    AnnotationTool,
+    AnnotationTool, ArrowEndpoint,
 };
 
 pub const ANNOTATION_STROKE_MIN: f32 = 1.0;
@@ -19,6 +19,11 @@ enum ActiveGesture {
     Moving {
         item_id: u64,
         last_pos: AnnotationPoint,
+        pushed_undo: bool,
+    },
+    ResizingArrow {
+        item_id: u64,
+        endpoint: ArrowEndpoint,
         pushed_undo: bool,
     },
 }
@@ -67,6 +72,9 @@ impl AnnotationFsm {
         self.tool = tool;
         self.draft = None;
         self.gesture = None;
+        if tool != AnnotationTool::Select {
+            self.selected_id = None;
+        }
     }
 
     pub fn set_color(&mut self, color: AnnotationColor) {
@@ -86,6 +94,70 @@ impl AnnotationFsm {
             self.stroke_width = (self.stroke_width + delta_steps)
                 .clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX);
         }
+    }
+
+    /// Returns `true` when the currently selected annotation is an `Arrow` or `NumberedArrow`.
+    pub fn is_selected_arrow(&self) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        self.items.iter().any(|it| it.id == sel && it.is_arrow())
+    }
+
+    /// Returns the topmost arrow ID and endpoint handle under `pos`, preferring the active selection.
+    pub fn hit_test_arrow_endpoint(&self, pos: AnnotationPoint) -> Option<(u64, ArrowEndpoint)> {
+        if let Some(sel) = self.selected_id
+            && let Some(item) = self.items.iter().find(|it| it.id == sel)
+            && let Some(ep) = item.hit_test_arrow_endpoint(pos)
+        {
+            return Some((sel, ep));
+        }
+        self.items
+            .iter()
+            .rev()
+            .find_map(|it| it.hit_test_arrow_endpoint(pos).map(|ep| (it.id, ep)))
+    }
+
+    /// Uniformly scales the currently selected arrow (`Arrow` or `NumberedArrow`) about its midpoint.
+    pub fn scale_selected_arrow(&mut self, delta_steps: f32) -> bool {
+        if !self.is_selected_arrow() || delta_steps.abs() <= 0.001 {
+            return false;
+        }
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        let factor = 1.12_f32.powf(delta_steps.clamp(-4.0, 4.0));
+        self.push_undo_snapshot();
+        let mut updated_width = None;
+        let scaled = self
+            .items
+            .iter_mut()
+            .find(|it| it.id == sel)
+            .is_some_and(|item| {
+                let ok = item.scale_arrow(factor);
+                if ok {
+                    updated_width = match item.kind {
+                        AnnotationKind::Arrow { stroke_width, .. }
+                        | AnnotationKind::NumberedArrow { stroke_width, .. } => Some(stroke_width),
+                        _ => None,
+                    };
+                }
+                ok
+            });
+        if let Some(w) = updated_width {
+            self.stroke_width = w;
+        }
+        scaled
+    }
+
+    /// Scales the selected arrow when one is active (returning `true` so callers re-composite the
+    /// preview), or otherwise adjusts the active tool's font size / stroke width.
+    pub fn adjust_wheel_with_selection(&mut self, delta_steps: f32) -> bool {
+        if self.is_selected_arrow() {
+            return self.scale_selected_arrow(delta_steps);
+        }
+        self.adjust_wheel(delta_steps);
+        false
     }
 
     pub fn can_undo(&self) -> bool {
@@ -139,6 +211,15 @@ impl AnnotationFsm {
 
     pub fn pointer_down(&mut self, pos: AnnotationPoint) {
         if self.tool == AnnotationTool::Select {
+            if let Some((item_id, endpoint)) = self.hit_test_arrow_endpoint(pos) {
+                self.selected_id = Some(item_id);
+                self.gesture = Some(ActiveGesture::ResizingArrow {
+                    item_id,
+                    endpoint,
+                    pushed_undo: false,
+                });
+                return;
+            }
             let hit = self
                 .items
                 .iter()
@@ -153,6 +234,24 @@ impl AnnotationFsm {
                     pushed_undo: false,
                 });
             }
+            return;
+        }
+
+        if matches!(
+            self.tool,
+            AnnotationTool::Arrow | AnnotationTool::NumberedArrow
+        ) && let Some(sel) = self.selected_id
+            && let Some(ep) = self
+                .items
+                .iter()
+                .find(|it| it.id == sel)
+                .and_then(|it| it.hit_test_arrow_endpoint(pos))
+        {
+            self.gesture = Some(ActiveGesture::ResizingArrow {
+                item_id: sel,
+                endpoint: ep,
+                pushed_undo: false,
+            });
             return;
         }
 
@@ -339,6 +438,23 @@ impl AnnotationFsm {
                 self.gesture = Some(ActiveGesture::Moving {
                     item_id,
                     last_pos: pos,
+                    pushed_undo: true,
+                });
+            }
+            ActiveGesture::ResizingArrow {
+                item_id,
+                endpoint,
+                pushed_undo,
+            } => {
+                if !pushed_undo {
+                    self.push_undo_snapshot();
+                }
+                if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
+                    let _ = item.set_arrow_endpoint(endpoint, pos);
+                }
+                self.gesture = Some(ActiveGesture::ResizingArrow {
+                    item_id,
+                    endpoint,
                     pushed_undo: true,
                 });
             }
@@ -598,7 +714,7 @@ mod tests {
             .collect();
         assert_eq!(nums, vec![1, 2]);
 
-        // Hit-test badge and shaft, then drag translates both endpoints.
+        // Hit-test badge and shaft, then drag shaft to translate both endpoints.
         assert!(
             fsm.hit_test_item(AnnotationPoint::new(20.0, 20.0))
                 .is_some()
@@ -608,8 +724,8 @@ mod tests {
                 .is_some()
         );
         fsm.set_tool(AnnotationTool::Select);
-        fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
-        fsm.pointer_move(AnnotationPoint::new(30.0, 35.0));
+        fsm.pointer_down(AnnotationPoint::new(70.0, 40.0));
+        fsm.pointer_move(AnnotationPoint::new(80.0, 55.0));
         fsm.pointer_up();
         let (s, e) = match fsm.items[0].kind {
             AnnotationKind::NumberedArrow { start, end, .. } => (start, end),
@@ -628,5 +744,120 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(last_num, 2);
+    }
+
+    #[test]
+    fn scale_selected_arrow_grows_shrinks_and_undoes() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::NumberedArrow);
+        fsm.pointer_down(AnnotationPoint::new(100.0, 100.0));
+        fsm.pointer_move(AnnotationPoint::new(200.0, 100.0));
+        fsm.pointer_up();
+        assert!(fsm.is_selected_arrow());
+
+        let (orig_start, orig_end, orig_w, orig_r) = match fsm.items[0].kind {
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                stroke_width,
+                badge_radius,
+                ..
+            } => (start, end, stroke_width, badge_radius),
+            _ => unreachable!(),
+        };
+        let orig_len = orig_end.x - orig_start.x;
+
+        assert!(fsm.adjust_wheel_with_selection(2.0));
+        let (big_start, big_end, big_w, big_r) = match fsm.items[0].kind {
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                stroke_width,
+                badge_radius,
+                ..
+            } => (start, end, stroke_width, badge_radius),
+            _ => unreachable!(),
+        };
+        assert!(big_end.x - big_start.x > orig_len);
+        assert!(big_w > orig_w);
+        assert!(big_r > orig_r);
+        assert!(((big_start.x + big_end.x) * 0.5 - 150.0).abs() < 0.01);
+
+        assert!(fsm.scale_selected_arrow(-3.0));
+        let (small_start, small_end, small_w, small_r) = match fsm.items[0].kind {
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                stroke_width,
+                badge_radius,
+                ..
+            } => (start, end, stroke_width, badge_radius),
+            _ => unreachable!(),
+        };
+        assert!(small_end.x - small_start.x < orig_len);
+        assert!(small_w < orig_w);
+        assert!(small_r < orig_r);
+
+        // Extreme clamping stays bounded.
+        for _ in 0..40 {
+            assert!(fsm.scale_selected_arrow(-4.0));
+        }
+        let clamped_min = match fsm.items[0].kind {
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                stroke_width,
+                badge_radius,
+                ..
+            } => (end.x - start.x, stroke_width, badge_radius),
+            _ => unreachable!(),
+        };
+        assert!(clamped_min.0 >= 15.9 && clamped_min.1 >= 1.0 && clamped_min.2 >= 10.0);
+
+        // Undo reverts scale cleanly.
+        assert!(fsm.undo());
+        assert!(fsm.is_selected_arrow());
+    }
+
+    #[test]
+    fn dragging_arrow_endpoint_resizes_and_repositions_handle() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_tool(AnnotationTool::Arrow);
+        fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+        fsm.pointer_move(AnnotationPoint::new(140.0, 40.0));
+        fsm.pointer_up();
+
+        // Immediate endpoint drag right after drawing without switching tools.
+        fsm.pointer_down(AnnotationPoint::new(142.0, 42.0));
+        fsm.pointer_move(AnnotationPoint::new(220.0, 90.0));
+        fsm.pointer_up();
+        let (s1, e1) = fsm.items[0].arrow_endpoints().unwrap_or((
+            AnnotationPoint::new(0.0, 0.0),
+            AnnotationPoint::new(0.0, 0.0),
+        ));
+        assert!((s1.x - 40.0).abs() < 0.01 && (s1.y - 40.0).abs() < 0.01);
+        assert!((e1.x - 220.0).abs() < 0.01 && (e1.y - 90.0).abs() < 0.01);
+
+        // In Select mode, dragging Start moves only Start; dragging shaft translates both.
+        fsm.set_tool(AnnotationTool::Select);
+        fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+        fsm.pointer_move(AnnotationPoint::new(20.0, 30.0));
+        fsm.pointer_up();
+        let (s2, e2) = fsm.items[0].arrow_endpoints().unwrap_or((
+            AnnotationPoint::new(0.0, 0.0),
+            AnnotationPoint::new(0.0, 0.0),
+        ));
+        assert!((s2.x - 20.0).abs() < 0.01 && (s2.y - 30.0).abs() < 0.01);
+        assert!((e2.x - 220.0).abs() < 0.01 && (e2.y - 90.0).abs() < 0.01);
+
+        fsm.pointer_down(AnnotationPoint::new(120.0, 60.0));
+        fsm.pointer_move(AnnotationPoint::new(130.0, 70.0));
+        fsm.pointer_up();
+        let (s3, e3) = fsm.items[0].arrow_endpoints().unwrap_or((
+            AnnotationPoint::new(0.0, 0.0),
+            AnnotationPoint::new(0.0, 0.0),
+        ));
+        assert!((s3.x - 30.0).abs() < 0.01 && (s3.y - 40.0).abs() < 0.01);
+        assert!((e3.x - 230.0).abs() < 0.01 && (e3.y - 100.0).abs() < 0.01);
     }
 }

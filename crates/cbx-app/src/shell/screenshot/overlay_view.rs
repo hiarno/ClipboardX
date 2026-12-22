@@ -11,7 +11,7 @@ use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
     DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
-use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
+use cbx_platform_shared::annotation_raster::composite_annotations_for_preview;
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, hit_test_snap_window};
 use cbx_shell_fsm::{
     AnnotationFsm, NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput,
@@ -179,7 +179,13 @@ impl ScreenshotOverlayView {
         let Some((cw, ch, cropped)) = crop_bgra_region(&self.frame, local_rect) else {
             return;
         };
-        let composited = composite_annotations_onto_bgra(cw, ch, &cropped, &marks);
+        let composited = composite_annotations_for_preview(
+            cw,
+            ch,
+            &cropped,
+            &marks,
+            self.annotations.selected_id,
+        );
         if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
             && let Some(old) = self.annotated_preview.replace(next)
         {
@@ -310,7 +316,8 @@ impl ScreenshotOverlayView {
         {
             let wants_annotation = self.annotations.tool != AnnotationTool::Select
                 || (!self.annotations.items.is_empty()
-                    && self.annotations.hit_test_item(pt).is_some());
+                    && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
+                        || self.annotations.hit_test_item(pt).is_some()));
             if wants_annotation {
                 self.annotating_active = true;
                 self.annotations.pointer_down(pt);
@@ -368,10 +375,11 @@ impl ScreenshotOverlayView {
     fn handle_scroll_wheel(
         &mut self,
         ev: &ScrollEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.annotations.tool == AnnotationTool::Select {
+        if self.annotations.tool == AnnotationTool::Select && !self.annotations.is_selected_arrow()
+        {
             return;
         }
         let dy = match ev.delta {
@@ -379,8 +387,12 @@ impl ScreenshotOverlayView {
             ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
         };
         if dy.abs() > 0.01 {
-            self.annotations
-                .adjust_wheel(if dy > 0.0 { 1.0 } else { -1.0 });
+            if self
+                .annotations
+                .adjust_wheel_with_selection(if dy > 0.0 { 1.0 } else { -1.0 })
+            {
+                self.refresh_annotated_preview(window, cx);
+            }
             cx.notify();
             cx.stop_propagation();
         }
@@ -487,6 +499,27 @@ impl ScreenshotOverlayView {
                     self.emit_outcome(ScreenshotOutcome::ColorPicked { text });
                     cx.stop_propagation();
                 }
+            }
+            "=" | "+"
+                if !primary_mod
+                    && !ev.keystroke.modifiers.control
+                    && self.annotations.is_selected_arrow() =>
+            {
+                if self.annotations.scale_selected_arrow(1.0) {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "-" if !primary_mod
+                && !ev.keystroke.modifiers.control
+                && self.annotations.is_selected_arrow() =>
+            {
+                if self.annotations.scale_selected_arrow(-1.0) {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
             }
             "up" => {
                 self.apply_fsm_input(

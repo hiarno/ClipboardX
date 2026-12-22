@@ -201,6 +201,13 @@ pub enum AnnotationKind {
     },
 }
 
+/// Selectable endpoint handle of an [`AnnotationKind::Arrow`] or [`AnnotationKind::NumberedArrow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrowEndpoint {
+    Start,
+    End,
+}
+
 /// An identifiable annotation mark placed on a captured image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnnotationItem {
@@ -209,6 +216,103 @@ pub struct AnnotationItem {
 }
 
 impl AnnotationItem {
+    pub fn is_arrow(&self) -> bool {
+        matches!(
+            self.kind,
+            AnnotationKind::Arrow { .. } | AnnotationKind::NumberedArrow { .. }
+        )
+    }
+
+    pub fn arrow_endpoints(&self) -> Option<(AnnotationPoint, AnnotationPoint)> {
+        match self.kind {
+            AnnotationKind::Arrow { start, end, .. }
+            | AnnotationKind::NumberedArrow { start, end, .. } => Some((start, end)),
+            _ => None,
+        }
+    }
+
+    pub fn hit_test_arrow_endpoint(&self, p: AnnotationPoint) -> Option<ArrowEndpoint> {
+        let (start, end, start_r, end_r) = match self.kind {
+            AnnotationKind::Arrow {
+                start,
+                end,
+                stroke_width,
+                ..
+            } => {
+                let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
+                (start, end, r, r)
+            }
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                stroke_width,
+                badge_radius,
+                ..
+            } => {
+                let end_r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
+                let start_r = (badge_radius + 8.0).max(16.0);
+                (start, end, start_r, end_r)
+            }
+            _ => return None,
+        };
+        let end_dx = p.x - end.x;
+        let end_dy = p.y - end.y;
+        if end_dx * end_dx + end_dy * end_dy <= end_r * end_r {
+            return Some(ArrowEndpoint::End);
+        }
+        let start_dx = p.x - start.x;
+        let start_dy = p.y - start.y;
+        if start_dx * start_dx + start_dy * start_dy <= start_r * start_r {
+            return Some(ArrowEndpoint::Start);
+        }
+        None
+    }
+
+    pub fn set_arrow_endpoint(&mut self, endpoint: ArrowEndpoint, pos: AnnotationPoint) -> bool {
+        match &mut self.kind {
+            AnnotationKind::Arrow { start, end, .. }
+            | AnnotationKind::NumberedArrow { start, end, .. } => {
+                match endpoint {
+                    ArrowEndpoint::Start => *start = pos,
+                    ArrowEndpoint::End => *end = pos,
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn scale_arrow(&mut self, factor: f32) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        match &mut self.kind {
+            AnnotationKind::Arrow {
+                start,
+                end,
+                stroke_width,
+                ..
+            } => {
+                scale_segment_about_midpoint(start, end, factor);
+                *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
+                true
+            }
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                stroke_width,
+                badge_radius,
+                ..
+            } => {
+                scale_segment_about_midpoint(start, end, factor);
+                *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
+                *badge_radius = (*badge_radius * factor).clamp(10.0, 48.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn translate(&mut self, dx: f32, dy: f32) {
         match &mut self.kind {
             AnnotationKind::Rect { rect, .. }
@@ -295,6 +399,27 @@ impl AnnotationItem {
             }
         }
     }
+}
+
+fn scale_segment_about_midpoint(
+    start: &mut AnnotationPoint,
+    end: &mut AnnotationPoint,
+    factor: f32,
+) {
+    let mx = (start.x + end.x) * 0.5;
+    let my = (start.y + end.y) * 0.5;
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return;
+    }
+    let new_len = (len * factor).clamp(16.0, 2400.0);
+    let ratio = new_len / len;
+    start.x = mx - dx * 0.5 * ratio;
+    start.y = my - dy * 0.5 * ratio;
+    end.x = mx + dx * 0.5 * ratio;
+    end.y = my + dy * 0.5 * ratio;
 }
 
 fn point_to_segment_dist_sq(p: AnnotationPoint, a: AnnotationPoint, b: AnnotationPoint) -> f32 {

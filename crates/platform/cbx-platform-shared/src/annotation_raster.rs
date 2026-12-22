@@ -67,6 +67,52 @@ pub fn composite_annotations_onto_bgra(
     out
 }
 
+/// Composites `annotations` for live editor preview, additionally rendering circular endpoint drag
+/// handles when `selected_id` references an `Arrow` or `NumberedArrow`.
+///
+/// Final copy/save/pin exports must use [`composite_annotations_onto_bgra`] so handles are omitted.
+pub fn composite_annotations_for_preview(
+    width: u32,
+    height: u32,
+    src_bgra: &[u8],
+    annotations: &[AnnotationItem],
+    selected_id: Option<u64>,
+) -> Vec<u8> {
+    let mut out = composite_annotations_onto_bgra(width, height, src_bgra, annotations);
+    let Some(sel) = selected_id else {
+        return out;
+    };
+    let Some((start, end)) = annotations
+        .iter()
+        .find(|it| it.id == sel)
+        .and_then(AnnotationItem::arrow_endpoints)
+    else {
+        return out;
+    };
+    if let Some(mut pixmap) = bgra_to_premul_pixmap(width, height, &out) {
+        let fill = make_paint(AnnotationColor::WHITE, None);
+        let stroke_paint = make_paint(AnnotationColor::BLUE, None);
+        let stroke = Stroke {
+            width: 2.0,
+            ..Stroke::default()
+        };
+        for pt in [start, end] {
+            if let Some(circle) = PathBuilder::from_circle(pt.x, pt.y, 5.0) {
+                pixmap.fill_path(
+                    &circle,
+                    &fill,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                pixmap.stroke_path(&circle, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        premul_pixmap_to_bgra(&pixmap, &mut out);
+    }
+    out
+}
+
 fn clip_rect(width: u32, height: u32, rect: AnnotationRect) -> Option<(u32, u32, u32, u32)> {
     let r = rect.normalized();
     if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
@@ -448,7 +494,7 @@ fn draw_arrow(
     }
     let ux = dx / len;
     let uy = dy / len;
-    let head_len = (stroke_width * 4.0).clamp(12.0, 32.0).min(len * 0.6);
+    let head_len = (stroke_width * 4.0).clamp(10.0, 64.0).min(len * 0.55);
     let head_w = head_len * 0.55;
     let base_x = end.x - ux * head_len;
     let base_y = end.y - uy * head_len;
@@ -714,5 +760,26 @@ mod tests {
             &out[shaft_idx..shaft_idx + 3],
             &src[shaft_idx..shaft_idx + 3]
         );
+    }
+
+    #[test]
+    fn preview_composite_draws_handles_for_selected_arrow_only() {
+        let src = vec![200u8; 100 * 60 * 4];
+        let arrow = AnnotationItem {
+            id: 7,
+            kind: AnnotationKind::Arrow {
+                start: AnnotationPoint::new(20.0, 30.0),
+                end: AnnotationPoint::new(80.0, 30.0),
+                color: AnnotationColor::RED,
+                stroke_width: 3.0,
+            },
+        };
+        let exported = composite_annotations_onto_bgra(100, 60, &src, std::slice::from_ref(&arrow));
+        let preview_none =
+            composite_annotations_for_preview(100, 60, &src, std::slice::from_ref(&arrow), None);
+        assert_eq!(exported, preview_none);
+
+        let preview_sel = composite_annotations_for_preview(100, 60, &src, &[arrow], Some(7));
+        assert_ne!(exported, preview_sel);
     }
 }
