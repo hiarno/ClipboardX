@@ -593,6 +593,7 @@ impl ShellController {
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));
                         schedule_pin_sticker_window_bind(opened_native, cx);
+                        shell.persist_pin_stickers(cx);
                     }
                     (Err(err), _) => {
                         if let Some(h) = opened_native {

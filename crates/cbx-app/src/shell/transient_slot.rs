@@ -243,6 +243,7 @@ impl ShellController {
     /// SQLite WAL journals, releases OS hotkey and tray handles, and exits the GPUI application.
     pub(super) fn shutdown_and_quit(&mut self, cx: &mut App) {
         self.runtime.platform.input.set_passive_overlay_wakeup(None);
+        self.persist_pin_stickers(cx);
         self.close_all_pin_stickers(cx);
         self.destroy_hover_preview(cx);
         self.close_tray_menu(cx);

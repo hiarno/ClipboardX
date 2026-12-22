@@ -1098,6 +1098,24 @@ impl ShellController {
     }
 
     pub(super) fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
+        self.open_pin_sticker_inner(item_id, None, cx);
+    }
+
+    pub(super) fn open_pin_sticker_with_restore(
+        &mut self,
+        restored: crate::shell::pin_persistence::PersistedPinSticker,
+        cx: &mut App,
+    ) {
+        self.open_pin_sticker_inner(restored.item_id, Some(restored), cx);
+    }
+
+    fn open_pin_sticker_inner(
+        &mut self,
+        item_id: ClipItemId,
+        restored: Option<crate::shell::pin_persistence::PersistedPinSticker>,
+        cx: &mut App,
+    ) {
+        let is_restore = restored.is_some();
         self.close_hover_preview(cx);
         let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
             return;
@@ -1136,7 +1154,7 @@ impl ShellController {
         } else {
             None
         };
-        let (base_w, base_h) = if mode
+        let (default_base_w, default_base_h) = if mode
             == crate::shell::pin_sticker::PinStickerMode::FramelessCapture
             && image_dims.0 > 0
             && image_dims.1 > 0
@@ -1150,25 +1168,77 @@ impl ShellController {
             let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
             scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale)
         };
-        let (total_w, total_h) = pin_window_total_size(base_w, base_h);
+        let base_w = restored
+            .as_ref()
+            .and_then(|r| r.base_w)
+            .filter(|w| w.is_finite() && *w >= 24.0)
+            .unwrap_or(default_base_w);
+        let base_h = restored
+            .as_ref()
+            .and_then(|r| r.base_h)
+            .filter(|h| h.is_finite() && *h >= 24.0)
+            .unwrap_or(default_base_h);
+        let restored_scale = restored
+            .as_ref()
+            .and_then(|r| r.scale)
+            .filter(|s| s.is_finite() && (0.25..=4.0).contains(s));
+        let restored_opacity = restored
+            .as_ref()
+            .and_then(|r| r.opacity)
+            .filter(|o| o.is_finite() && (0.2..=1.0).contains(o));
+        let eff_scale = restored_scale.unwrap_or(1.0);
+        let (total_w, total_h) = pin_window_total_size(base_w * eff_scale, base_h * eff_scale);
 
         let sticker_id = self.pin_sticker_seq;
         self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
         let (dx, dy) = next_cascade_offset(sticker_id);
 
-        let active_display_id = self.active_window.as_ref().and_then(|(handle, _)| {
-            handle
-                .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
-                .ok()
-                .flatten()
-        });
-        let base_bounds = WindowBounds::centered(active_display_id, size(total_w, total_h), cx);
-        let cascaded_bounds = match base_bounds {
-            WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
-                point(b.origin.x + px(dx), b.origin.y + px(dy)),
-                b.size,
-            )),
-            other => other,
+        let cascaded_bounds = if let Some((ox, oy)) = restored
+            .as_ref()
+            .and_then(|r| r.origin_x.zip(r.origin_y))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+        {
+            let logical_areas: Vec<(f32, f32, f32, f32)> = cx
+                .displays()
+                .into_iter()
+                .map(|d| {
+                    let b = d.visible_bounds();
+                    let l = f32::from(b.origin.x);
+                    let t = f32::from(b.origin.y);
+                    (
+                        l,
+                        t,
+                        l + f32::from(b.size.width),
+                        t + f32::from(b.size.height),
+                    )
+                })
+                .collect();
+            let (cx_x, cx_y) = crate::shell::pin_persistence::clamp_restored_sticker_origin(
+                ox,
+                oy,
+                f32::from(total_w),
+                f32::from(total_h),
+                &logical_areas,
+            );
+            WindowBounds::Windowed(Bounds::new(
+                point(px(cx_x), px(cx_y)),
+                size(total_w, total_h),
+            ))
+        } else {
+            let active_display_id = self.active_window.as_ref().and_then(|(handle, _)| {
+                handle
+                    .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+                    .ok()
+                    .flatten()
+            });
+            let base_bounds = WindowBounds::centered(active_display_id, size(total_w, total_h), cx);
+            match base_bounds {
+                WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
+                    point(b.origin.x + px(dx), b.origin.y + px(dy)),
+                    b.size,
+                )),
+                other => other,
+            }
         };
 
         let compositor = cx.compositor_name();
@@ -1176,7 +1246,7 @@ impl ShellController {
             WindowOptions {
                 window_bounds: Some(cascaded_bounds),
                 app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
-                focus: true,
+                focus: !is_restore,
                 show: true,
                 kind: WindowKind::PopUp,
                 is_movable: true,
@@ -1226,7 +1296,15 @@ impl ShellController {
                 wake_all();
             });
             let view = cx.new(|cx| {
-                PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx)
+                let mut v =
+                    PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx);
+                if let Some(s) = restored_scale {
+                    v.scale = s;
+                }
+                if let Some(o) = restored_opacity {
+                    v.opacity = o;
+                }
+                v
             });
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
@@ -1259,8 +1337,11 @@ impl ShellController {
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));
                         schedule_pin_sticker_window_bind(opened_native, cx);
-                        if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
-                            shell.handle_after_paste(cx);
+                        if !is_restore {
+                            shell.persist_pin_stickers(cx);
+                            if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
+                                shell.handle_after_paste(cx);
+                            }
                         }
                     }
                     (Err(err), _) => {
