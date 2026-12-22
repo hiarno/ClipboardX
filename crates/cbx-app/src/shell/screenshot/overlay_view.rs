@@ -33,9 +33,9 @@ use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    ScreenshotCursorContext, compute_loupe_card_origin, compute_virtual_text_box_metrics,
-    format_color_copy_text, hit_test_resize_handle, resize_handle_cursor,
-    resolve_screenshot_cursor, sample_loupe_grid,
+    ScreenshotCursorContext, accumulate_wheel_steps, compute_loupe_card_origin,
+    compute_virtual_text_box_metrics, format_color_copy_text, hit_test_resize_handle,
+    resize_handle_cursor, resolve_screenshot_cursor, sample_loupe_grid,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
 use crate::t;
@@ -123,6 +123,7 @@ pub(crate) struct ScreenshotOverlayView {
     annotating_active: bool,
     text_input: Entity<TextareaState>,
     editing_text_id: Option<u64>,
+    wheel_pixel_accum: f32,
     _text_input_sub: Subscription,
     pub(super) ocr_panel: OcrPanelState,
     window_rects: Vec<ScreenWindowRect>,
@@ -195,6 +196,7 @@ impl ScreenshotOverlayView {
             annotating_active: false,
             text_input,
             editing_text_id: None,
+            wheel_pixel_accum: 0.0,
             _text_input_sub,
             ocr_panel,
             window_rects,
@@ -267,15 +269,11 @@ impl ScreenshotOverlayView {
         self.editing_text_id = Some(id);
         let val = initial_text.to_owned();
         self.text_input
-            .update(cx, |state, cx| state.set_value(val, window, cx));
+            .update(cx, |s, cx| s.set_value(val, window, cx));
         window.activate_window();
         focus_textarea(&self.text_input, None, window, cx);
-        // Re-apply focus on the next frame after `Textarea::new(&self.text_input)` mounts so the
-        // blinking caret is guaranteed to stay inside the text box and never stolen by root.
         let text_input = self.text_input.clone();
-        window.defer(cx, move |window, cx| {
-            focus_textarea(&text_input, None, window, cx);
-        });
+        window.defer(cx, move |w, cx| focus_textarea(&text_input, None, w, cx));
         self.refresh_annotated_preview(window, cx);
         cx.notify();
     }
@@ -293,7 +291,7 @@ impl ScreenshotOverlayView {
         self.annotations.update_text_by_id(id, live);
         let _ = self.annotations.finalize_empty_text(id);
         self.text_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value("", window, cx));
         focus_raw_handle(&self.focus_handle, window, cx);
         self.refresh_annotated_preview(window, cx);
         cx.notify();
@@ -474,14 +472,16 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(id) = self.editing_text_id {
-            self.annotations.font_size = (self.annotations.font_size + delta_steps * 2.0).clamp(
+            let next_fs = (self.annotations.font_size + delta_steps * 2.0).clamp(
                 cbx_shell_fsm::ANNOTATION_FONT_MIN,
                 cbx_shell_fsm::ANNOTATION_FONT_MAX,
             );
-            let color = self.annotations.color;
-            let fs = self.annotations.font_size;
-            self.annotations.update_text_style_by_id(id, color, fs);
-            focus_textarea(&self.text_input, None, window, cx);
+            self.annotations.font_size = next_fs;
+            self.annotations
+                .update_text_style_by_id(id, self.annotations.color, next_fs);
+            if !self.is_text_input_focused(window, cx) {
+                focus_textarea(&self.text_input, None, window, cx);
+            }
             cx.notify();
             return;
         }
@@ -882,26 +882,28 @@ impl ScreenshotOverlayView {
         }
     }
 
-    fn handle_scroll_wheel(
+    fn consume_scroll_wheel(
         &mut self,
         ev: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) {
-        if self.editing_text_id.is_none()
+    ) -> bool {
+        let editing = self.editing_text_id.is_some();
+        if !editing
             && self.annotations.tool == AnnotationTool::Select
             && !self.annotations.has_scalable_selection()
         {
-            return;
+            return false;
         }
-        let dy = match ev.delta {
-            ScrollDelta::Lines(delta) => delta.y,
-            ScrollDelta::Pixels(delta) => f32::from(delta.y) / 24.0,
+        let (lines_y, pixels_y) = match ev.delta {
+            ScrollDelta::Lines(d) => (Some(d.y), None),
+            ScrollDelta::Pixels(d) => (None, Some(f32::from(d.y))),
         };
-        if dy.abs() > 0.01 {
-            self.step_tool_size(if dy > 0.0 { 1.0 } else { -1.0 }, window, cx);
-            cx.stop_propagation();
+        let steps = accumulate_wheel_steps(&mut self.wheel_pixel_accum, lines_y, pixels_y);
+        if steps.abs() >= 1.0 {
+            self.step_tool_size(steps, window, cx);
         }
+        editing || steps.abs() >= 1.0
     }
 
     fn handle_key_down(
@@ -1248,13 +1250,15 @@ impl ScreenshotOverlayView {
                         |_, _, _| {},
                         move |_, _, window, _| {
                             let view = view_weak.clone();
-                            window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                            window.on_mouse_event(move |ev: &ScrollEvent, phase, win, cx| {
                                 if phase == gpui_kit::DispatchPhase::Capture
-                                    && let Some(entity) = view.upgrade()
+                                    && view.upgrade().is_some_and(|e| {
+                                        e.update(cx, |this, cx| {
+                                            this.consume_scroll_wheel(ev, win, cx)
+                                        })
+                                    })
                                 {
-                                    entity.update(cx, |this, cx| {
-                                        this.handle_scroll_wheel(ev, window, cx)
-                                    });
+                                    cx.stop_propagation();
                                 }
                             });
                         },
@@ -1430,7 +1434,11 @@ impl Render for ScreenshotOverlayView {
                 MouseButton::Right,
                 cx.listener(Self::handle_right_mouse_down),
             )
-            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .on_scroll(cx.listener(|this, ev, window, cx| {
+                if this.consume_scroll_wheel(ev, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(Self::handle_key_down));
 
         if let Some(gpu_img) = &self.gpu_image {
