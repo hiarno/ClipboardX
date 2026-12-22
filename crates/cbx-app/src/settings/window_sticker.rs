@@ -418,7 +418,7 @@ mod tests {
         assert!(vcx.debug_bounds("toggle-follow-cursor-monitor").is_some());
         assert_eq!(
             runtime.snapshot_config().portable.popup_position,
-            WindowPopupPosition::AutoEdge
+            WindowPopupPosition::FollowCaret
         );
         assert!(runtime.snapshot_config().portable.follow_cursor_monitor);
 

@@ -39,9 +39,15 @@ fn property_global_hotkey_table_expands_and_resolves_every_prefix_bijectively()
         let slots = GlobalHotkeySlots::from_config(&cfg);
         validate_global_hotkey_slots(&slots)?;
 
-        let expected_count = if prefix.is_enabled() { 4 + 9 } else { 4 };
-        assert_eq!(slots.core_entries().len(), 4);
+        let expected_count = if prefix.is_enabled() { 5 + 9 } else { 5 };
+        assert_eq!(slots.core_entries().len(), 5);
         assert_eq!(slots.configured_entries().len(), expected_count);
+        assert!(
+            slots
+                .core_entries()
+                .iter()
+                .any(|&(kind, spec)| kind == HotkeyEventKind::ScreenshotPressed && spec == "F13")
+        );
 
         let plan = plan_and_register_global_hotkeys(
             &slots,

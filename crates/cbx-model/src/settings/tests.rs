@@ -8,18 +8,29 @@ fn default_config_is_valid_and_capability_aware() {
         AppConfig::default_for_os(OsKind::MacOs)
             .portable
             .toggle_hotkey,
-        "Cmd+Shift+V"
+        "Alt+V"
+    );
+    assert_eq!(
+        AppConfig::default_for_os(OsKind::MacOs)
+            .portable
+            .queue_paste_hotkey,
+        "Alt+Cmd+C"
     );
     assert_eq!(
         AppConfig::default_for_capabilities(&PlatformCapabilities::macos_cocoa(true))
             .portable
             .toggle_hotkey,
-        "Cmd+Shift+V"
+        "Alt+V"
     );
+    assert_eq!(cfg.portable.screenshot_hotkey, "F13");
+    assert!(cfg.portable.pin_clipboard_hotkey.is_empty());
+    assert!(cfg.portable.screenshot_auto_pin_frameless);
+    assert!(cfg.local.launch_at_startup);
+    assert!(!cfg.local.background_auto_update);
     assert_eq!(cfg.portable.retention.max_days, 30);
     assert_eq!(cfg.portable.retention.max_items, 2000);
     assert!(cfg.portable.ignore_confidential_clipboard);
-    assert!(!cfg.portable.hide_from_screen_capture);
+    assert!(cfg.portable.hide_from_screen_capture);
     assert!(cfg.portable.filter_sensitive_secrets);
     assert!(cfg.portable.ignore_private_browsing);
     assert!(cfg.portable.ignored_window_titles.is_empty());
@@ -48,7 +59,14 @@ fn empty_toml_deserializes_with_privacy_protections_enabled_by_default() {
     assert!(parsed.portable.ignore_confidential_clipboard);
     assert!(parsed.portable.filter_sensitive_secrets);
     assert!(parsed.portable.ignore_private_browsing);
-    assert!(!parsed.portable.hide_from_screen_capture);
+    assert!(parsed.portable.hide_from_screen_capture);
+    assert_eq!(parsed.portable.screenshot_hotkey, "F13");
+    assert!(parsed.portable.sound_on_copy);
+    assert!(parsed.portable.paste_plain_text_by_default);
+    assert_eq!(
+        parsed.portable.popup_position,
+        WindowPopupPosition::FollowCaret
+    );
     assert!(parsed.portable.ignored_window_titles.is_empty());
     assert!(parsed.portable.ignore_regex_rules.is_empty());
     assert!(parsed.portable.app_blacklist.is_empty());
@@ -86,7 +104,7 @@ fn property_privacy_defaults_hold_across_all_platforms_and_explicit_opt_outs() {
         assert!(cfg.portable.ignore_confidential_clipboard);
         assert!(cfg.portable.filter_sensitive_secrets);
         assert!(cfg.portable.ignore_private_browsing);
-        assert!(!cfg.portable.hide_from_screen_capture);
+        assert!(cfg.portable.hide_from_screen_capture);
     }
 
     for conf in [false, true] {
@@ -402,11 +420,11 @@ fn property_effective_blur_behavior_degrades_capsule_only_without_edge_docking_a
 }
 
 #[test]
-fn sound_cues_default_to_disabled_across_all_platforms_and_legacy_toml() {
+fn sound_cues_default_to_enabled_across_all_platforms_and_legacy_toml() {
     for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
         let cfg = AppConfig::default_for_os(os);
-        assert!(!cfg.portable.sound_on_copy);
-        assert!(!cfg.portable.sound_on_paste);
+        assert!(cfg.portable.sound_on_copy);
+        assert!(cfg.portable.sound_on_paste);
     }
     let mut serialized = toml::to_string(&AppConfig::default()).unwrap_or_default();
     serialized = serialized
@@ -417,8 +435,34 @@ fn sound_cues_default_to_disabled_across_all_platforms_and_legacy_toml() {
     let parsed: Option<AppConfig> = toml::from_str(&serialized).ok();
     assert!(parsed.is_some());
     if let Some(cfg) = parsed {
+        assert!(cfg.portable.sound_on_copy);
+        assert!(cfg.portable.sound_on_paste);
+    }
+}
+
+#[test]
+fn counterexample_explicit_sound_and_screenshot_hotkey_survive_new_defaults() {
+    let raw = r#"
+sound_on_copy = false
+sound_on_paste = false
+screenshot_hotkey = ""
+paste_plain_text_by_default = false
+hide_from_screen_capture = false
+popup_position = "auto_edge"
+launch_at_startup = false
+background_auto_update = true
+"#;
+    let parsed: Option<AppConfig> = toml::from_str(raw).ok();
+    assert!(parsed.is_some());
+    if let Some(cfg) = parsed {
         assert!(!cfg.portable.sound_on_copy);
         assert!(!cfg.portable.sound_on_paste);
+        assert!(cfg.portable.screenshot_hotkey.is_empty());
+        assert!(!cfg.portable.paste_plain_text_by_default);
+        assert!(!cfg.portable.hide_from_screen_capture);
+        assert_eq!(cfg.portable.popup_position, WindowPopupPosition::AutoEdge);
+        assert!(!cfg.local.launch_at_startup);
+        assert!(cfg.local.background_auto_update);
     }
 }
 
@@ -484,7 +528,10 @@ fn screen_center_popup_position_and_follow_cursor_monitor_roundtrip_and_preserve
     for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
         let cfg = AppConfig::default_for_os(os);
         assert!(cfg.portable.follow_cursor_monitor);
-        assert_eq!(cfg.portable.popup_position, WindowPopupPosition::AutoEdge);
+        assert_eq!(
+            cfg.portable.popup_position,
+            WindowPopupPosition::FollowCaret
+        );
     }
     // Legacy TOML without `follow_cursor_monitor` defaults to `true`.
     let legacy: AppConfig =

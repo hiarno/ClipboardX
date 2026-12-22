@@ -332,6 +332,18 @@ fn default_queue_paste_hotkey() -> String {
     "Ctrl+Shift+G".to_owned()
 }
 
+fn default_macos_queue_paste_hotkey() -> String {
+    "Alt+Cmd+C".to_owned()
+}
+
+fn default_screenshot_hotkey() -> String {
+    "F13".to_owned()
+}
+
+fn default_popup_position() -> WindowPopupPosition {
+    WindowPopupPosition::FollowCaret
+}
+
 fn default_mouse_hold_threshold_ms() -> u64 {
     320
 }
@@ -446,7 +458,6 @@ pub struct LocalMachineConfig {
     #[serde(default = "default_vault_timeout_minutes")]
     pub vault_timeout_minutes: u32,
     pub active_ocr_plugin: Option<String>,
-    #[serde(default = "default_true")]
     pub background_auto_update: bool,
     pub update_channel: UpdateChannel,
     pub ignored_update_version: Option<String>,
@@ -465,11 +476,11 @@ impl Default for LocalMachineConfig {
     fn default() -> Self {
         Self {
             external_editor_command: String::new(),
-            launch_at_startup: false,
+            launch_at_startup: true,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
             vault_timeout_minutes: default_vault_timeout_minutes(),
             active_ocr_plugin: None,
-            background_auto_update: true,
+            background_auto_update: false,
             update_channel: UpdateChannel::Stable,
             ignored_update_version: None,
             webdav_sync_enabled: false,
@@ -536,7 +547,7 @@ pub struct PortablePreferences {
     pub pause_hotkey: String,
     #[serde(default = "default_queue_paste_hotkey")]
     pub queue_paste_hotkey: String,
-    #[serde(default)]
+    #[serde(default = "default_screenshot_hotkey")]
     pub screenshot_hotkey: String,
     #[serde(default)]
     pub pin_clipboard_hotkey: String,
@@ -552,8 +563,11 @@ pub struct PortablePreferences {
     #[serde(default = "default_mouse_hold_threshold_ms")]
     pub mouse_hold_threshold_ms: u64,
     pub paste_mode: PasteActionMode,
+    #[serde(default = "default_true")]
     pub paste_plain_text_by_default: bool,
+    #[serde(default = "default_true")]
     pub sound_on_copy: bool,
+    #[serde(default = "default_true")]
     pub sound_on_paste: bool,
     #[serde(default = "default_true")]
     pub dual_channel_image_paste: bool,
@@ -566,6 +580,7 @@ pub struct PortablePreferences {
     #[serde(default = "default_true")]
     pub move_to_top_on_use: bool,
     pub blur_behavior: WindowBlurBehavior,
+    #[serde(default = "default_popup_position")]
     pub popup_position: WindowPopupPosition,
     #[serde(default = "default_true")]
     pub follow_cursor_monitor: bool,
@@ -599,6 +614,7 @@ pub struct PortablePreferences {
     pub window_vibrancy: bool,
     #[serde(default = "default_true")]
     pub ignore_confidential_clipboard: bool,
+    #[serde(default = "default_true")]
     pub hide_from_screen_capture: bool,
     #[serde(default = "default_true")]
     pub filter_sensitive_secrets: bool,
@@ -630,13 +646,9 @@ impl Default for PortablePreferences {
 impl PortablePreferences {
     /// Returns the default portable preferences tailored to `os`.
     pub fn default_for_os(os: OsKind) -> Self {
-        let toggle_hotkey = if os.is_macos() {
-            "Cmd+Shift+V".to_owned()
-        } else {
-            default_toggle_hotkey()
-        };
+        let toggle_hotkey = default_toggle_hotkey();
         let queue_paste_hotkey = if os.is_macos() {
-            "Cmd+Shift+G".to_owned()
+            default_macos_queue_paste_hotkey()
         } else {
             default_queue_paste_hotkey()
         };
@@ -647,7 +659,7 @@ impl PortablePreferences {
             compact_hotkey: default_compact_hotkey(),
             pause_hotkey: default_pause_hotkey(),
             queue_paste_hotkey,
-            screenshot_hotkey: String::new(),
+            screenshot_hotkey: default_screenshot_hotkey(),
             pin_clipboard_hotkey: String::new(),
             screenshot_auto_pin_frameless: true,
             screenshot_save_dir: None,
@@ -657,16 +669,16 @@ impl PortablePreferences {
             mouse_trigger_button: MouseTriggerButton::Disabled,
             mouse_hold_threshold_ms: default_mouse_hold_threshold_ms(),
             paste_mode: PasteActionMode::AutoPaste,
-            paste_plain_text_by_default: false,
-            sound_on_copy: false,
-            sound_on_paste: false,
+            paste_plain_text_by_default: true,
+            sound_on_copy: true,
+            sound_on_paste: true,
             dual_channel_image_paste: true,
             show_tray_icon: true,
             tray_click_action: TrayClickAction::StartScreenshot,
             hide_capsule_in_fullscreen: true,
             move_to_top_on_use: true,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
-            popup_position: WindowPopupPosition::AutoEdge,
+            popup_position: default_popup_position(),
             follow_cursor_monitor: true,
             pin_double_click_close: true,
             pin_hide_panel_after_pin: true,
@@ -686,7 +698,7 @@ impl PortablePreferences {
             ui_scale_percent: AppConfig::UI_SCALE_DEFAULT,
             window_vibrancy: false,
             ignore_confidential_clipboard: true,
-            hide_from_screen_capture: false,
+            hide_from_screen_capture: true,
             filter_sensitive_secrets: true,
             ignore_private_browsing: true,
             ignored_window_titles: Vec::new(),
@@ -791,8 +803,8 @@ impl AppConfig {
     pub fn default_for_capabilities(caps: &PlatformCapabilities) -> Self {
         let mut cfg = Self::default_for_os(caps.os_kind());
         if caps.primary_modifier_is_command {
-            cfg.portable.toggle_hotkey = "Cmd+Shift+V".to_owned();
-            cfg.portable.queue_paste_hotkey = "Cmd+Shift+G".to_owned();
+            cfg.portable.toggle_hotkey = default_toggle_hotkey();
+            cfg.portable.queue_paste_hotkey = default_macos_queue_paste_hotkey();
         }
         cfg
     }

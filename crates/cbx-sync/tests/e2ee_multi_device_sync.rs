@@ -377,7 +377,7 @@ fn verify_full_dual_device_scenario(
     let mut cfg_mac_b = AppConfig::default_for_os(OsKind::MacOs);
     cfg_mac_b.window.remembered_window_origin = Some((1240, 88));
     assert_eq!(cfg_win_a.portable.toggle_hotkey, "Alt+V");
-    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Alt+V");
 
     let e2ee_pass = b"zero-trust-multi-device-passphrase-2026";
 
@@ -584,7 +584,7 @@ fn verify_full_dual_device_scenario(
     );
     assert!(!rich_sum_b.meta_json.contains("window_origin"));
     assert!(!rich_sum_b.meta_json.contains("toggle_hotkey"));
-    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Alt+V");
     assert_eq!(cfg_mac_b.window.remembered_window_origin, Some((1240, 88)));
 
     let rich_batch_b =

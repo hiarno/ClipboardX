@@ -47,18 +47,30 @@ pub fn merge_imported_preferences_for_os(
         imported.compact_hotkey = local.portable.compact_hotkey.clone();
         imported.pause_hotkey = local.portable.pause_hotkey.clone();
         imported.queue_paste_hotkey = local.portable.queue_paste_hotkey.clone();
+        imported.screenshot_hotkey = local.portable.screenshot_hotkey.clone();
+        imported.pin_clipboard_hotkey = local.portable.pin_clipboard_hotkey.clone();
     } else {
-        if !is_hotkey_compatible_with_os(&imported.toggle_hotkey, local_os, true) {
+        if !is_hotkey_compatible_with_os(&imported.toggle_hotkey, local_os) {
             imported.toggle_hotkey = local.portable.toggle_hotkey.clone();
         }
-        if !is_hotkey_compatible_with_os(&imported.compact_hotkey, local_os, false) {
+        if !is_hotkey_compatible_with_os(&imported.compact_hotkey, local_os) {
             imported.compact_hotkey = local.portable.compact_hotkey.clone();
         }
-        if !is_hotkey_compatible_with_os(&imported.pause_hotkey, local_os, false) {
+        if !is_hotkey_compatible_with_os(&imported.pause_hotkey, local_os) {
             imported.pause_hotkey = local.portable.pause_hotkey.clone();
         }
-        if !is_hotkey_compatible_with_os(&imported.queue_paste_hotkey, local_os, false) {
+        if !is_hotkey_compatible_with_os(&imported.queue_paste_hotkey, local_os) {
             imported.queue_paste_hotkey = local.portable.queue_paste_hotkey.clone();
+        }
+        if !imported.screenshot_hotkey.trim().is_empty()
+            && !is_hotkey_compatible_with_os(&imported.screenshot_hotkey, local_os)
+        {
+            imported.screenshot_hotkey = local.portable.screenshot_hotkey.clone();
+        }
+        if !imported.pin_clipboard_hotkey.trim().is_empty()
+            && !is_hotkey_compatible_with_os(&imported.pin_clipboard_hotkey, local_os)
+        {
+            imported.pin_clipboard_hotkey = local.portable.pin_clipboard_hotkey.clone();
         }
     }
 
@@ -69,7 +81,7 @@ pub fn merge_imported_preferences_for_os(
     }
 }
 
-fn is_hotkey_compatible_with_os(hotkey: &str, local_os: OsKind, is_toggle_slot: bool) -> bool {
+fn is_hotkey_compatible_with_os(hotkey: &str, local_os: OsKind) -> bool {
     let trimmed = hotkey.trim();
     if trimmed.is_empty() {
         return false;
@@ -83,18 +95,9 @@ fn is_hotkey_compatible_with_os(hotkey: &str, local_os: OsKind, is_toggle_slot: 
         return false;
     }
     match local_os {
-        OsKind::MacOs => {
-            if tokens
-                .iter()
-                .any(|t| matches!(t.as_str(), "win" | "windows" | "super" | "meta"))
-            {
-                return false;
-            }
-            if is_toggle_slot && tokens.as_slice() == ["alt", "v"] {
-                return false;
-            }
-            true
-        }
+        OsKind::MacOs => !tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "win" | "windows" | "super" | "meta")),
         OsKind::Windows | OsKind::Linux => !tokens
             .iter()
             .any(|t| matches!(t.as_str(), "cmd" | "command" | "opt" | "option")),

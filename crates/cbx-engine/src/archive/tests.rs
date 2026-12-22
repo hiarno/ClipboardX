@@ -368,7 +368,7 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
     let src_history = open_test_history(&dir.join("src"))?;
     let dst_history = open_test_history(&dir.join("dst"))?;
 
-    // 1. Archive exported on macOS (`Cmd+Shift+V`) imported onto Windows preserves Windows hotkeys.
+    // 1. Archive exported on macOS (`Alt+V`) imported onto Windows preserves Windows hotkeys.
     let mut mac_cfg = AppConfig::default_for_os(OsKind::MacOs);
     mac_cfg.portable.locale = cbx_model::Locale::EnUs;
     mac_cfg.portable.ui_scale_percent = 120;
@@ -421,17 +421,18 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
         mac_stats.source_os,
         OsKind::MacOs,
     );
-    assert_eq!(merged_same_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(merged_same_mac.portable.toggle_hotkey, "Alt+V");
     assert_eq!(merged_same_mac.portable.compact_hotkey, "Cmd+\\");
     assert_eq!(merged_same_mac.portable.pause_hotkey, "Cmd+Opt+P");
 
-    // 3. Legacy archive without `source_os` carrying Windows `Alt+V` or `Win+V` imported onto macOS
-    //    preserves local macOS `Cmd+Shift+V`; legacy `Cmd+Shift+V` imported onto Linux preserves `Alt+V`.
+    // 3. Legacy archive without `source_os` carrying Windows `Alt+V` imported onto macOS keeps
+    //    `Alt+V`; `Win+V` remains incompatible on macOS. Legacy `Cmd+Shift+V` imported onto Linux
+    //    preserves `Alt+V`.
     let mut legacy_win_prefs = PortablePreferences::default_for_os(OsKind::Windows);
     legacy_win_prefs.pause_hotkey = "Win+Alt+P".to_owned();
     let merged_legacy_on_mac =
         merge_imported_preferences_for_os(&mac_local, legacy_win_prefs, None, OsKind::MacOs);
-    assert_eq!(merged_legacy_on_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(merged_legacy_on_mac.portable.toggle_hotkey, "Alt+V");
     assert_eq!(merged_legacy_on_mac.portable.pause_hotkey, "Ctrl+Alt+P");
 
     let linux_local = AppConfig::default_for_os(OsKind::Linux);

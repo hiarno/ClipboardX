@@ -13,7 +13,7 @@ use cbx_storage::write_bytes_atomic;
 pub const WINDOW_STATE_FILE_NAME: &str = "window-state.toml";
 
 /// Fills omitted top-level hotkey fields in a partial `config.toml` using `os`-native defaults
-/// rather than serde's platform-agnostic struct default so partial macOS configs keep `Cmd+...`.
+/// rather than serde's platform-agnostic struct default so partial macOS configs keep `Alt+Cmd+C`.
 pub fn apply_os_hotkey_defaults_for_missing_keys(cfg: &mut AppConfig, raw_toml: &str, os: OsKind) {
     let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(raw_toml) else {
         return;
@@ -30,6 +30,12 @@ pub fn apply_os_hotkey_defaults_for_missing_keys(cfg: &mut AppConfig, raw_toml: 
     }
     if !table.contains_key("queue_paste_hotkey") {
         cfg.portable.queue_paste_hotkey = os_defaults.portable.queue_paste_hotkey;
+    }
+    if !table.contains_key("screenshot_hotkey") {
+        cfg.portable.screenshot_hotkey = os_defaults.portable.screenshot_hotkey;
+    }
+    if !table.contains_key("pin_clipboard_hotkey") {
+        cfg.portable.pin_clipboard_hotkey = os_defaults.portable.pin_clipboard_hotkey;
     }
 }
 
@@ -386,8 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_partial_macos_config_without_toggle_hotkey_preserves_cmd_shift_v()
-    -> TestResult {
+    fn counterexample_partial_macos_config_without_toggle_hotkey_preserves_alt_v() -> TestResult {
         let dir = std::env::temp_dir().join(format!(
             "cbx_cfg_macos_partial_{}_{}",
             std::process::id(),
@@ -403,8 +408,9 @@ mod tests {
         let macos_defaults = AppConfig::default_for_os(OsKind::MacOs);
         let store = ConfigStore::new(config_path);
         let loaded = store.load_or_default_for_os(OsKind::MacOs)?;
-        assert_eq!(loaded.portable.toggle_hotkey, "Cmd+Shift+V");
-        assert_eq!(loaded.portable.queue_paste_hotkey, "Cmd+Shift+G");
+        assert_eq!(loaded.portable.toggle_hotkey, "Alt+V");
+        assert_eq!(loaded.portable.queue_paste_hotkey, "Alt+Cmd+C");
+        assert_eq!(loaded.portable.screenshot_hotkey, "F13");
         assert_eq!(
             loaded.portable.compact_hotkey,
             macos_defaults.portable.compact_hotkey
@@ -578,6 +584,10 @@ mod tests {
                     } else {
                         os_defaults.portable.queue_paste_hotkey.as_str()
                     }
+                );
+                assert_eq!(
+                    parsed.portable.screenshot_hotkey,
+                    os_defaults.portable.screenshot_hotkey
                 );
             }
         }

@@ -1371,36 +1371,36 @@ mod launch_startup_tests {
             let _ = std::fs::remove_dir_all(&dir);
             panic!("bootstrap headless test runtime failed");
         };
-        assert!(!rt.snapshot_config().local.launch_at_startup);
+        assert!(rt.snapshot_config().local.launch_at_startup);
 
-        let err = rt.set_launch_at_startup_with_backend(true, &desktop);
+        let err = rt.set_launch_at_startup_with_backend(false, &desktop);
         assert!(
             err.is_err(),
             "OS startup failure must propagate to settings UI"
         );
         assert!(
-            !rt.snapshot_config().local.launch_at_startup,
-            "config must stay disabled when OS registration fails"
+            rt.snapshot_config().local.launch_at_startup,
+            "config must stay enabled when OS unregistration fails"
         );
         assert!(!desktop.os_registered.load(Ordering::Acquire));
 
         // Control: once OS backend permits registration, toggle persists cleanly.
         desktop.fail_sync.store(false, Ordering::Release);
         assert!(
-            rt.set_launch_at_startup_with_backend(true, &desktop)
+            rt.set_launch_at_startup_with_backend(false, &desktop)
                 .is_ok()
         );
-        assert!(rt.snapshot_config().local.launch_at_startup);
-        assert!(desktop.os_registered.load(Ordering::Acquire));
+        assert!(!rt.snapshot_config().local.launch_at_startup);
+        assert!(!desktop.os_registered.load(Ordering::Acquire));
 
-        // Disabling failure keeps toggle enabled.
+        // Enabling failure keeps toggle disabled.
         desktop.fail_sync.store(true, Ordering::Release);
         assert!(
-            rt.set_launch_at_startup_with_backend(false, &desktop)
+            rt.set_launch_at_startup_with_backend(true, &desktop)
                 .is_err()
         );
-        assert!(rt.snapshot_config().local.launch_at_startup);
-        assert!(desktop.os_registered.load(Ordering::Acquire));
+        assert!(!rt.snapshot_config().local.launch_at_startup);
+        assert!(!desktop.os_registered.load(Ordering::Acquire));
 
         rt.shutdown_gracefully();
         rt.engine.shutdown();

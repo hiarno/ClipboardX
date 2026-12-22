@@ -752,9 +752,9 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
         "permanent KeepOpen option must not appear in Settings"
     );
 
-    // 7. Settings -> General & Paste exposes opt-in copy & paste sound cue switches (off by default).
-    assert!(!runtime.snapshot_config().portable.sound_on_copy);
-    assert!(!runtime.snapshot_config().portable.sound_on_paste);
+    // 7. Settings -> General & Paste exposes copy & paste sound cue switches (on by default).
+    assert!(runtime.snapshot_config().portable.sound_on_copy);
+    assert!(runtime.snapshot_config().portable.sound_on_paste);
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
             ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx);
@@ -767,19 +767,19 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
 
     click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().portable.sound_on_copy);
-    assert!(!runtime.snapshot_config().portable.sound_on_paste);
-
-    click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
-    redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.snapshot_config().portable.sound_on_copy);
     assert!(runtime.snapshot_config().portable.sound_on_paste);
 
-    click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
     click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
     redraw_headless(&mut vcx);
     assert!(!runtime.snapshot_config().portable.sound_on_copy);
     assert!(!runtime.snapshot_config().portable.sound_on_paste);
+
+    click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
+    click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(runtime.snapshot_config().portable.sound_on_copy);
+    assert!(runtime.snapshot_config().portable.sound_on_paste);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
