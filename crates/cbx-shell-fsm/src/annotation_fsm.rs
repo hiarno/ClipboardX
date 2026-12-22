@@ -103,6 +103,18 @@ impl AnnotationFsm {
         had
     }
 
+    /// Clears all annotations, drafts, undo/redo history, and returns to `Select` when abandoning
+    /// or replacing the active screenshot selection.
+    pub fn reset_for_new_selection(&mut self) {
+        self.tool = AnnotationTool::Select;
+        self.items.clear();
+        self.draft = None;
+        self.selected_id = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.gesture = None;
+    }
+
     pub fn set_color(&mut self, color: AnnotationColor) {
         self.color = color;
         // Reset explicit glow override so the soft halo tracks the newly selected stroke hue.

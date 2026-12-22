@@ -35,7 +35,7 @@ use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
     ScreenshotCursorContext, accumulate_wheel_steps, compute_loupe_card_origin,
     compute_virtual_text_box_metrics, format_color_copy_text, hit_test_resize_handle,
-    resize_handle_cursor, resolve_screenshot_cursor, sample_loupe_grid,
+    render_dim_mask_quads, resize_handle_cursor, resolve_screenshot_cursor, sample_loupe_grid,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
 use crate::t;
@@ -163,7 +163,12 @@ impl ScreenshotOverlayView {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
 
-        let text_input = cx.new(|cx| TextareaState::new(window, cx).submit_on_enter(true));
+        let text_input = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).submit_on_enter(true);
+            state
+                .set_scrollbar_renderer(Some(Rc::new(|_, _, _| div().size_0().into_any_element())));
+            state
+        });
         let _text_input_sub = cx.subscribe_in(
             &text_input,
             window,
@@ -520,7 +525,7 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) {
         self.flush_pending_edits(window, cx);
-        self.apply_fsm_input(ScreenshotInput::CommitAction(action), cx);
+        self.apply_fsm_input(ScreenshotInput::CommitAction(action), window, cx);
     }
 
     fn local_to_annotation_point(&self, lx: f32, ly: f32) -> Option<AnnotationPoint> {
@@ -586,6 +591,11 @@ impl ScreenshotOverlayView {
     #[cfg(test)]
     pub(crate) fn has_gpu_image(&self) -> bool {
         self.gpu_image.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_annotated_preview(&self) -> bool {
+        self.annotated_preview.is_some()
     }
 
     #[cfg(test)]
@@ -686,8 +696,45 @@ impl ScreenshotOverlayView {
         (self.on_outcome)(outcome);
     }
 
-    fn apply_fsm_input(&mut self, input: ScreenshotInput, cx: &mut Context<'_, Self>) {
-        match self.fsm.transition(input) {
+    fn clear_selection_overlays(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.annotating_active = false;
+        self.editing_text_id = None;
+        self.annotations.reset_for_new_selection();
+        if let Some(old) = self.annotated_preview.take() {
+            release_gpu_image(old, Some(window), cx);
+        }
+        if self.ocr_panel.is_open() {
+            self.close_ocr_panel(window, cx);
+        }
+    }
+
+    fn apply_fsm_input(
+        &mut self,
+        input: ScreenshotInput,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let prev_state = self.fsm.state();
+        let effect = self.fsm.transition(input);
+        let next_state = self.fsm.state();
+        if matches!(prev_state, ScreenshotState::Selected { .. })
+            && !matches!(next_state, ScreenshotState::Selected { .. })
+        {
+            self.clear_selection_overlays(window, cx);
+        } else if let (
+            ScreenshotState::Selected {
+                selection: prev, ..
+            },
+            ScreenshotState::Selected {
+                selection: next, ..
+            },
+        ) = (prev_state, next_state)
+            && prev != next
+            && self.annotated_preview.is_some()
+        {
+            self.refresh_annotated_preview(window, cx);
+        }
+        match effect {
             ScreenshotEffect::None => {}
             ScreenshotEffect::Commit { action, selection } => {
                 self.emit_outcome(ScreenshotOutcome::Commit {
@@ -735,6 +782,7 @@ impl ScreenshotOverlayView {
                 snapped_window,
                 shift_held: ev.modifiers.shift,
             },
+            window,
             cx,
         );
     }
@@ -813,7 +861,7 @@ impl ScreenshotOverlayView {
             }
         }
         if ev.click_count >= 2 {
-            self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, cx);
+            self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, window, cx);
             return;
         }
         self.apply_fsm_input(
@@ -822,6 +870,7 @@ impl ScreenshotOverlayView {
                 hit_handle,
                 shift_held: ev.modifiers.shift,
             },
+            window,
             cx,
         );
     }
@@ -848,6 +897,7 @@ impl ScreenshotOverlayView {
                 pos,
                 shift_held: ev.modifiers.shift,
             },
+            window,
             cx,
         );
     }
@@ -863,10 +913,11 @@ impl ScreenshotOverlayView {
         self.cursor_local = Some((lx, ly));
         let pos = self.local_to_physical(lx, ly);
 
-        let inside_selection = self
-            .fsm
-            .active_selection()
-            .is_some_and(|sel| sel.contains_point(pos.0, pos.1));
+        let inside_selection = matches!(self.fsm.state(), ScreenshotState::Selected { .. })
+            && self
+                .fsm
+                .active_selection()
+                .is_some_and(|sel| sel.contains_point(pos.0, pos.1));
 
         if !inside_selection {
             self.trigger_cancel(window, cx);
@@ -956,7 +1007,7 @@ impl ScreenshotOverlayView {
 
         match key {
             "escape" => {
-                self.apply_fsm_input(ScreenshotInput::EscapePressed, cx);
+                self.apply_fsm_input(ScreenshotInput::EscapePressed, window, cx);
                 cx.stop_propagation();
             }
             "enter" => {
@@ -1006,42 +1057,19 @@ impl ScreenshotOverlayView {
                 }
                 cx.stop_propagation();
             }
-            "up" => {
+            "up" | "down" | "left" | "right" => {
+                let direction = match key {
+                    "up" => NudgeDirection::Up,
+                    "down" => NudgeDirection::Down,
+                    "left" => NudgeDirection::Left,
+                    _ => NudgeDirection::Right,
+                };
                 self.apply_fsm_input(
                     ScreenshotInput::ArrowNudge {
-                        direction: NudgeDirection::Up,
+                        direction,
                         shift_held: ev.keystroke.modifiers.shift,
                     },
-                    cx,
-                );
-                cx.stop_propagation();
-            }
-            "down" => {
-                self.apply_fsm_input(
-                    ScreenshotInput::ArrowNudge {
-                        direction: NudgeDirection::Down,
-                        shift_held: ev.keystroke.modifiers.shift,
-                    },
-                    cx,
-                );
-                cx.stop_propagation();
-            }
-            "left" => {
-                self.apply_fsm_input(
-                    ScreenshotInput::ArrowNudge {
-                        direction: NudgeDirection::Left,
-                        shift_held: ev.keystroke.modifiers.shift,
-                    },
-                    cx,
-                );
-                cx.stop_propagation();
-            }
-            "right" => {
-                self.apply_fsm_input(
-                    ScreenshotInput::ArrowNudge {
-                        direction: NudgeDirection::Right,
-                        shift_held: ev.keystroke.modifiers.shift,
-                    },
+                    window,
                     cx,
                 );
                 cx.stop_propagation();
@@ -1056,52 +1084,11 @@ impl ScreenshotOverlayView {
         disp_h: f32,
         active_rect: Option<SelectionRect>,
     ) -> Vec<AnyElement> {
-        let mask_bg = hsla(0.0, 0.0, 0.0, 0.46);
-        let Some(rect) = active_rect else {
-            return vec![div().absolute().inset_0().bg(mask_bg).into_any_element()];
-        };
-        let (x, y, w, h) = self.selection_to_local(rect);
-        let right = (x + w).min(disp_w);
-        let bottom = (y + h).min(disp_h);
-        let top_h = y.max(0.0);
-        let bottom_h = (disp_h - bottom).max(0.0);
-        let left_w = x.max(0.0);
-        let right_w = (disp_w - right).max(0.0);
-
-        vec![
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(0.0))
-                .w(px(disp_w))
-                .h(px(top_h))
-                .bg(mask_bg)
-                .into_any_element(),
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(bottom))
-                .w(px(disp_w))
-                .h(px(bottom_h))
-                .bg(mask_bg)
-                .into_any_element(),
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(top_h))
-                .w(px(left_w))
-                .h(px((bottom - top_h).max(0.0)))
-                .bg(mask_bg)
-                .into_any_element(),
-            div()
-                .absolute()
-                .left(px(right))
-                .top(px(top_h))
-                .w(px(right_w))
-                .h(px((bottom - top_h).max(0.0)))
-                .bg(mask_bg)
-                .into_any_element(),
-        ]
+        render_dim_mask_quads(
+            disp_w,
+            disp_h,
+            active_rect.map(|r| self.selection_to_local(r)),
+        )
     }
 
     fn render_selection_chrome(
@@ -1444,7 +1431,9 @@ impl Render for ScreenshotOverlayView {
             );
         }
 
-        if let (Some(sel), Some(preview)) = (active_rect, &self.annotated_preview) {
+        if matches!(state, ScreenshotState::Selected { .. })
+            && let (Some(sel), Some(preview)) = (active_rect, &self.annotated_preview)
+        {
             let (sx, sy, sw, sh) = self.selection_to_local(sel);
             root = root.child(
                 div()

@@ -6,6 +6,9 @@ use cbx_model::{
     work_span_bounds,
 };
 
+#[cfg(test)]
+use crate::caret_placement::rect_overlap_area;
+use crate::caret_placement::{resolve_caret_popup_origin, resolve_cursor_popup_origin};
 use crate::dock_geometry::{
     DOCK_MARGIN_LOGICAL, HOVER_CARD_GAP, LogicalRect, TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH,
 };
@@ -404,115 +407,6 @@ fn map_remembered_origin_to_target_work_area(
     )
 }
 
-fn rect_overlap_area(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> i64 {
-    let ox = (a.2.min(b.2) - a.0.max(b.0)).max(0);
-    let oy = (a.3.min(b.3) - a.1.max(b.1)).max(0);
-    ox.saturating_mul(oy)
-}
-
-/// Resolves a non-occluding popup origin near `caret_rect` inside `cwork`.
-///
-/// Placement priority:
-/// 1. Below the caret (`cb + gap`) when it fits inside the work area.
-/// 2. Above the caret (`ct - gap - phys_h`) when it fits inside the work area.
-/// 3. To the right of the caret (`cr + gap`) when neither below nor above fits vertically
-///    (common on laptop displays where the input box sits near vertical center).
-/// 4. To the left of the caret (`cl - gap - phys_w`).
-/// 5. Fallback on tiny displays: picks the clamped candidate with minimum overlap area with
-///    `caret_rect`.
-fn resolve_caret_popup_origin(
-    caret_rect: (i32, i32, i32, i32),
-    phys_w: i32,
-    phys_h: i32,
-    cwork: (i32, i32, i32, i32),
-    margin: i32,
-) -> (i32, i32) {
-    let (cl, ct, cr, cb) = caret_rect;
-    let (cwl, cwt, cwr, cwb) = cwork;
-    let (cmin_x, cmax_x) = work_span_bounds(cwl, cwr, phys_w, margin);
-    let (cmin_y, cmax_y) = work_span_bounds(cwt, cwb, phys_h, margin);
-    let gap = (margin.max(0) / 2).clamp(6, 14);
-    let eff_m = i64::from(margin.max(0));
-    let pw = i64::from(phys_w.max(0));
-    let ph = i64::from(phys_h.max(0));
-
-    let x_aligned = cl.clamp(cmin_x, cmax_x);
-    let below_y = i64::from(cb) + i64::from(gap);
-    if below_y + ph <= i64::from(cwb) - eff_m {
-        return (
-            x_aligned,
-            below_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
-        );
-    }
-
-    let above_y = i64::from(ct) - i64::from(gap) - ph;
-    if above_y >= i64::from(cwt) + eff_m {
-        return (
-            x_aligned,
-            above_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
-        );
-    }
-
-    let caret_mid_y = i64::from(ct) + (i64::from(cb) - i64::from(ct)) / 2;
-    let side_y = (caret_mid_y - ph / 2).clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32;
-
-    let right_x = i64::from(cr) + i64::from(gap);
-    if right_x + pw <= i64::from(cwr) - eff_m {
-        return (
-            right_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
-            side_y,
-        );
-    }
-
-    let left_x = i64::from(cl) - i64::from(gap) - pw;
-    if left_x >= i64::from(cwl) + eff_m {
-        return (
-            left_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
-            side_y,
-        );
-    }
-
-    let caret_box = (
-        i64::from(cl),
-        i64::from(ct),
-        i64::from(cr.max(cl.saturating_add(1))),
-        i64::from(cb.max(ct.saturating_add(1))),
-    );
-    let candidates = [
-        (
-            x_aligned,
-            below_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
-        ),
-        (
-            x_aligned,
-            above_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
-        ),
-        (
-            right_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
-            side_y,
-        ),
-        (
-            left_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
-            side_y,
-        ),
-    ];
-
-    candidates
-        .into_iter()
-        .min_by_key(|&(cx, cy)| {
-            rect_overlap_area(
-                (
-                    i64::from(cx),
-                    i64::from(cy),
-                    i64::from(cx) + pw,
-                    i64::from(cy) + ph,
-                ),
-                caret_box,
-            )
-        })
-        .unwrap_or(candidates[0])
-}
-
 /// Computes target physical visual `(x, y)` origin for invoking the main panel according to
 /// `WindowPopupPosition` (`AutoEdge` / `ScreenCenter` / `FollowCursor` / `FollowCaret` /
 /// `RememberLast`) and `follow_cursor_monitor`, always clamped strictly inside an active online
@@ -578,33 +472,8 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
     let (min_y, max_y) = work_span_bounds(wt, wb, phys_h, margin);
 
     let follow_cursor_or_center = || {
-        if let Some((cx, cy)) = cursor_pos {
-            let offset = margin.clamp(8, 18) + 6;
-            let eff_m = i64::from(margin.max(0));
-            let pw = i64::from(phys_w.max(0));
-            let ph = i64::from(phys_h.max(0));
-            let right_x = i64::from(cx) + i64::from(offset);
-            let left_x = i64::from(cx) - i64::from(offset) - pw;
-            let x = if right_x + pw <= i64::from(wr) - eff_m {
-                right_x
-            } else if left_x >= i64::from(wl) + eff_m {
-                left_x
-            } else {
-                right_x
-            }
-            .clamp(i64::from(min_x), i64::from(max_x)) as i32;
-
-            let below_y = i64::from(cy) + i64::from(offset);
-            let above_y = i64::from(cy) - i64::from(offset) - ph;
-            let y = if below_y + ph <= i64::from(wb) - eff_m {
-                below_y
-            } else if above_y >= i64::from(wt) + eff_m {
-                above_y
-            } else {
-                below_y
-            }
-            .clamp(i64::from(min_y), i64::from(max_y)) as i32;
-            (x, y)
+        if let Some(cursor) = cursor_pos {
+            resolve_cursor_popup_origin(cursor, phys_w, phys_h, work, margin)
         } else {
             centered_origin_in_work_area(work, phys_w, phys_h, margin)
         }

@@ -15,7 +15,7 @@ use cbx_model::{
 use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
 use cbx_platform_shared::ocr_preprocess::{OcrPreprocessTransform, preprocess_bgra_for_ocr};
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, encode_bgra_to_png_bytes};
-use gpui_kit::{App, CursorStyle};
+use gpui_kit::{AnyElement, App, CursorStyle, IntoElement, Styled, div, hsla, px};
 
 use crate::runtime::worker_supervisor::spawn_tracked_task;
 use crate::runtime::{AppRuntime, UiEvent};
@@ -324,9 +324,62 @@ pub(crate) fn compute_virtual_text_box_metrics(
         .map(|w| ((*w / inner_w).ceil().max(1.0)) as usize)
         .sum::<usize>()
         .max(1);
-    let text_h = visual_lines as f32 * line_px + 4.0;
+    let text_h = visual_lines as f32 * line_px + 8.0;
     let box_h = text_h + pad_y * 2.0 + 4.0;
     (box_w, text_h, box_h)
+}
+
+/// Builds the 4-quad dark overlay mask surrounding an optional local logical selection rect.
+pub(super) fn render_dim_mask_quads(
+    disp_w: f32,
+    disp_h: f32,
+    local_rect: Option<(f32, f32, f32, f32)>,
+) -> Vec<AnyElement> {
+    let mask_bg = hsla(0.0, 0.0, 0.0, 0.46);
+    let Some((x, y, w, h)) = local_rect else {
+        return vec![div().absolute().inset_0().bg(mask_bg).into_any_element()];
+    };
+    let right = (x + w).min(disp_w);
+    let bottom = (y + h).min(disp_h);
+    let top_h = y.max(0.0);
+    let bottom_h = (disp_h - bottom).max(0.0);
+    let left_w = x.max(0.0);
+    let right_w = (disp_w - right).max(0.0);
+
+    vec![
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w(px(disp_w))
+            .h(px(top_h))
+            .bg(mask_bg)
+            .into_any_element(),
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(bottom))
+            .w(px(disp_w))
+            .h(px(bottom_h))
+            .bg(mask_bg)
+            .into_any_element(),
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(top_h))
+            .w(px(left_w))
+            .h(px((bottom - top_h).max(0.0)))
+            .bg(mask_bg)
+            .into_any_element(),
+        div()
+            .absolute()
+            .left(px(right))
+            .top(px(top_h))
+            .w(px(right_w))
+            .h(px((bottom - top_h).max(0.0)))
+            .bg(mask_bg)
+            .into_any_element(),
+    ]
 }
 
 /// Computes local logical `(x, y)` origin for the floating screenshot action toolbar, placing it

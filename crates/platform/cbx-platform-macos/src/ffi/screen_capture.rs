@@ -206,7 +206,11 @@ mod native {
     const MAX_ACTIVE_DISPLAYS: u32 = 32;
     const K_CG_NULL_WINDOW_ID: u32 = 0;
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CG_BITMAP_ALPHA_INFO_MASK: u32 = 0x1F;
+    const K_CG_BITMAP_BYTE_ORDER_MASK: u32 = 0x7000;
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST: u32 = 2;
+    const K_CG_IMAGE_ALPHA_FIRST: u32 = 4;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
     const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
     const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
     const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
@@ -232,6 +236,8 @@ mod native {
     unsafe extern "C" {
         fn CFNumberGetTypeID() -> usize;
         fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFDataGetLength(the_data: *const c_void) -> isize;
+        fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
     }
 
     #[cfg_attr(
@@ -251,6 +257,12 @@ mod native {
         fn CGImageRelease(image: *mut c_void);
         fn CGImageGetWidth(image: *const c_void) -> usize;
         fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageGetBitsPerComponent(image: *const c_void) -> usize;
+        fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+        fn CGImageGetBitmapInfo(image: *const c_void) -> u32;
+        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
         fn CGColorSpaceRelease(space: *mut c_void);
         fn CGBitmapContextCreate(
@@ -650,6 +662,83 @@ mod native {
         granted
     }
 
+    /// Fast-path direct row copy from a native 32-bit `BGRA8888` `CGImageRef` via
+    /// `CGDataProviderCopyData`, avoiding `CGBitmapContextCreate` zero-fill and CPU redraw.
+    fn try_direct_cg_image_bgra8888(
+        image: &CgImageGuard,
+        width: usize,
+        height: usize,
+        row_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        // SAFETY: Read-only CoreGraphics queries on a live `CGImageRef`.
+        let (src_w, src_h, bpc, bpp, src_bpr, bitmap_info, provider) = unsafe {
+            let ptr = image.as_ptr();
+            (
+                CGImageGetWidth(ptr),
+                CGImageGetHeight(ptr),
+                CGImageGetBitsPerComponent(ptr),
+                CGImageGetBitsPerPixel(ptr),
+                CGImageGetBytesPerRow(ptr),
+                CGImageGetBitmapInfo(ptr),
+                CGImageGetDataProvider(ptr),
+            )
+        };
+        if src_w != width || src_h != height || bpc != 8 || bpp != 32 || src_bpr < row_bytes {
+            return None;
+        }
+        if (bitmap_info & K_CG_BITMAP_BYTE_ORDER_MASK) != K_CG_BITMAP_BYTE_ORDER_32_LITTLE {
+            return None;
+        }
+        let alpha_info = bitmap_info & K_CG_BITMAP_ALPHA_INFO_MASK;
+        let force_opaque = match alpha_info {
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST | K_CG_IMAGE_ALPHA_FIRST => false,
+            K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST => true,
+            _ => return None,
+        };
+        if provider.is_null() {
+            return None;
+        }
+        // SAFETY: `CGDataProviderCopyData` returns an owned `CFDataRef` released by `CfGuard`.
+        let data_guard = unsafe { CfGuard::from_owned(CGDataProviderCopyData(provider)) }?;
+        // SAFETY: Queries byte length and pointer on a live `CFDataRef`.
+        let (len, ptr) = unsafe {
+            (
+                CFDataGetLength(data_guard.as_ptr()),
+                CFDataGetBytePtr(data_guard.as_ptr()),
+            )
+        };
+        if ptr.is_null() || len <= 0 {
+            return None;
+        }
+        let needed = src_bpr
+            .checked_mul(height.saturating_sub(1))?
+            .checked_add(row_bytes)?;
+        let len_usize = usize::try_from(len).ok()?;
+        if len_usize < needed {
+            return None;
+        }
+        // SAFETY: `ptr` points to `len_usize >= needed` immutable bytes owned by `data_guard`.
+        let src = unsafe { std::slice::from_raw_parts(ptr, len_usize) };
+        let total_bytes = row_bytes.checked_mul(height)?;
+        let mut out = if src_bpr == row_bytes {
+            src[..total_bytes].to_vec()
+        } else {
+            let mut buf = Vec::with_capacity(total_bytes);
+            for y in 0..height {
+                let start = y * src_bpr;
+                buf.extend_from_slice(&src[start..start + row_bytes]);
+            }
+            buf
+        };
+        if force_opaque {
+            let (pixels, _) = out.as_chunks_mut::<4>();
+            for px in pixels {
+                px[3] = 0xFF;
+            }
+        }
+        Some(out)
+    }
+
     /// Converts a `CGImageRef` into tightly packed top-down 32-bit `BGRA8888` (`[B, G, R, A]`)
     /// bytes with exact physical pixel dimensions `(width_px, height_px)`.
     pub(super) fn cg_image_to_bgra8888(
@@ -657,6 +746,16 @@ mod native {
         width_px: u32,
         height_px: u32,
     ) -> Option<Vec<u8>> {
+        let width = usize::try_from(width_px).ok()?;
+        let height = usize::try_from(height_px).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let row_bytes = width.checked_mul(4)?;
+        if let Some(direct) = try_direct_cg_image_bgra8888(image, width, height, row_bytes) {
+            return Some(direct);
+        }
+
         // SAFETY: Queries dimensions of a live `CGImageRef`.
         let (src_w, src_h) = unsafe {
             (
@@ -664,12 +763,9 @@ mod native {
                 CGImageGetHeight(image.as_ptr()),
             )
         };
-        if src_w == 0 || src_h == 0 || width_px == 0 || height_px == 0 {
+        if src_w == 0 || src_h == 0 {
             return None;
         }
-        let width = usize::try_from(width_px).ok()?;
-        let height = usize::try_from(height_px).ok()?;
-        let row_bytes = width.checked_mul(4)?;
         let total_bytes = row_bytes.checked_mul(height)?;
         let mut bgra_buf = vec![0u8; total_bytes];
 
@@ -735,12 +831,12 @@ mod native {
         slot.wait_timeout(SCK_COMPLETION_TIMEOUT)
     }
 
-    fn capture_display_with_sck(
+    fn start_capture_display_with_sck(
         content: &ObjcOwnedGuard,
         target: &DisplayCaptureTarget,
         excluded_apps: *mut c_void,
         empty_windows: *mut c_void,
-    ) -> Option<CgImageGuard> {
+    ) -> Option<Arc<CompletionSlot<CgImageGuard>>> {
         let _pool = AutoreleasePool::new();
         // SAFETY: Reads `SCShareableContent.displays`, matches `displayID`, creates an
         // `SCContentFilter` and `SCStreamConfiguration` owned by `ObjcOwnedGuard`, and invokes
@@ -821,7 +917,7 @@ mod native {
         unsafe {
             Arc::decrement_strong_count(slot_raw);
         }
-        slot.wait_timeout(SCK_COMPLETION_TIMEOUT)
+        Some(slot)
     }
 
     fn capture_display_with_cg_fallback(display_id: u32) -> Option<CgImageGuard> {
@@ -905,36 +1001,63 @@ mod native {
             (excluded, empty)
         };
 
-        let mut frames = Vec::with_capacity(targets.len());
-        for target in &targets {
-            let image = sck_content
-                .as_ref()
-                .and_then(|content| {
-                    capture_display_with_sck(content, target, excluded_apps, empty_windows)
+        // Launch ScreenCaptureKit requests for every display concurrently so multi-monitor
+        // captures overlap on `screencapturekitd` instead of serializing XPC roundtrips.
+        let pending_slots: Vec<Option<Arc<CompletionSlot<CgImageGuard>>>> = targets
+            .iter()
+            .map(|target| {
+                sck_content.as_ref().and_then(|content| {
+                    start_capture_display_with_sck(content, target, excluded_apps, empty_windows)
                 })
-                .or_else(|| capture_display_with_cg_fallback(target.display_id));
-            let Some(image) = image else {
-                continue;
-            };
-            let Some(bgra_bytes) = cg_image_to_bgra8888(&image, target.width_px, target.height_px)
-            else {
-                continue;
-            };
-            let frame = CapturedDisplayFrame {
-                display_id: target.display_id,
-                bounds: target.bounds_phys,
-                logical_width: target.logical_width,
-                logical_height: target.logical_height,
-                scale_factor: target.scale_factor,
-                width_px: target.width_px,
-                height_px: target.height_px,
-                bgra_bytes,
-            };
-            if frame.is_valid() {
-                frames.push(frame);
-            }
+            })
+            .collect();
+
+        let captured_images: Vec<(DisplayCaptureTarget, CgImageGuard)> = targets
+            .into_iter()
+            .zip(pending_slots)
+            .filter_map(|(target, slot)| {
+                let image = slot
+                    .and_then(|s| s.wait_timeout(SCK_COMPLETION_TIMEOUT))
+                    .or_else(|| capture_display_with_cg_fallback(target.display_id))?;
+                Some((target, image))
+            })
+            .collect();
+
+        if captured_images.len() <= 1 {
+            return captured_images
+                .into_iter()
+                .filter_map(|(target, image)| build_captured_frame(target, &image))
+                .collect();
         }
-        frames
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = captured_images
+                .into_iter()
+                .map(|(target, image)| scope.spawn(move || build_captured_frame(target, &image)))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        })
+    }
+
+    fn build_captured_frame(
+        target: DisplayCaptureTarget,
+        image: &CgImageGuard,
+    ) -> Option<CapturedDisplayFrame> {
+        let bgra_bytes = cg_image_to_bgra8888(image, target.width_px, target.height_px)?;
+        let frame = CapturedDisplayFrame {
+            display_id: target.display_id,
+            bounds: target.bounds_phys,
+            logical_width: target.logical_width,
+            logical_height: target.logical_height,
+            scale_factor: target.scale_factor,
+            width_px: target.width_px,
+            height_px: target.height_px,
+            bgra_bytes,
+        };
+        frame.is_valid().then_some(frame)
     }
 
     fn cfnumber_to_u64(cf: *const c_void) -> Option<u64> {
