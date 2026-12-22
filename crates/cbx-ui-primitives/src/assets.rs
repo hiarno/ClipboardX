@@ -49,6 +49,7 @@ pub enum AppIcon {
     SsEllipse,
     SsArrow,
     SsTaperedArrow,
+    SsTaperedNumberedArrow,
     SsHighlighter,
     SsMosaic,
     SsBlur,
@@ -92,6 +93,7 @@ impl AppIcon {
         Self::SsEllipse,
         Self::SsArrow,
         Self::SsTaperedArrow,
+        Self::SsTaperedNumberedArrow,
         Self::SsHighlighter,
         Self::SsMosaic,
         Self::SsBlur,
@@ -135,6 +137,7 @@ impl AppIcon {
             Self::SsEllipse => "icons/ss_ellipse.svg",
             Self::SsArrow => "icons/ss_arrow.svg",
             Self::SsTaperedArrow => "icons/ss_tapered_arrow.svg",
+            Self::SsTaperedNumberedArrow => "icons/ss_tapered_numbered_arrow.svg",
             Self::SsHighlighter => "icons/ss_highlighter.svg",
             Self::SsMosaic => "icons/ss_mosaic.svg",
             Self::SsBlur => "icons/ss_blur.svg",
@@ -470,6 +473,10 @@ const APP_SVG_ASSETS: &[(&str, &[u8])] = &[
     (
         AppIcon::SsTaperedArrow.asset_path(),
         include_bytes!("../../../assets/icons/ss_tapered_arrow.svg"),
+    ),
+    (
+        AppIcon::SsTaperedNumberedArrow.asset_path(),
+        include_bytes!("../../../assets/icons/ss_tapered_numbered_arrow.svg"),
     ),
     (
         AppIcon::SsHighlighter.asset_path(),

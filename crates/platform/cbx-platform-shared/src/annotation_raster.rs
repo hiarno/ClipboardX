@@ -727,6 +727,7 @@ fn draw_vector_item(
             color,
             stroke_width,
             badge_radius,
+            tapered,
             glow_color,
         } => {
             let rad = badge_radius.max(10.0);
@@ -744,7 +745,7 @@ fn draw_vector_item(
                     *end,
                     *color,
                     *stroke_width,
-                    false,
+                    *tapered,
                     *glow_color,
                 );
             }
@@ -1220,6 +1221,7 @@ mod tests {
                     color: AnnotationColor::RED,
                     stroke_width: 3.0,
                     badge_radius: 15.0,
+                    tapered: true,
                     glow_color: None,
                 },
             },
@@ -1232,6 +1234,7 @@ mod tests {
                     color: AnnotationColor::WHITE,
                     stroke_width: 3.0,
                     badge_radius: 15.0,
+                    tapered: false,
                     glow_color: None,
                 },
             },

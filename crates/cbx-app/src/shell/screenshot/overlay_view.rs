@@ -84,6 +84,7 @@ pub(super) enum ShapeSubTool {
 pub(super) enum ArrowSubTool {
     Regular,
     Tapered,
+    TaperedNumbered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +189,7 @@ impl ScreenshotOverlayView {
             annotated_preview: None,
             annotations: AnnotationFsm::new(),
             shape_mode: ShapeSubTool::Rect,
-            arrow_mode: ArrowSubTool::Regular,
+            arrow_mode: ArrowSubTool::TaperedNumbered,
             mosaic_mode: MosaicSubTool::Brush,
             annotating_active: false,
             text_input,
@@ -340,14 +341,24 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
+    fn apply_arrow_mode(&mut self) {
+        match self.arrow_mode {
+            ArrowSubTool::Regular => self.annotations.set_arrow_style(false),
+            ArrowSubTool::Tapered => self.annotations.set_arrow_style(true),
+            ArrowSubTool::TaperedNumbered => self.annotations.set_numbered_arrow_style(true),
+        }
+    }
+
     pub(super) fn toggle_arrow_tool(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let is_arrow = self.annotations.tool == AnnotationTool::Arrow;
+        let is_arrow = matches!(
+            self.annotations.tool,
+            AnnotationTool::Arrow | AnnotationTool::NumberedArrow
+        );
         self.flush_pending_edits(window, cx);
         if is_arrow {
             self.annotations.set_tool(AnnotationTool::Select);
         } else {
-            self.annotations
-                .set_arrow_style(self.arrow_mode == ArrowSubTool::Tapered);
+            self.apply_arrow_mode();
         }
         cx.notify();
     }
@@ -360,8 +371,7 @@ impl ScreenshotOverlayView {
     ) {
         self.flush_pending_edits(window, cx);
         self.arrow_mode = mode;
-        self.annotations
-            .set_arrow_style(mode == ArrowSubTool::Tapered);
+        self.apply_arrow_mode();
         cx.notify();
     }
 

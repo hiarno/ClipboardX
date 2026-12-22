@@ -348,12 +348,61 @@ fn headless_screenshot_toolbar_single_row_order_and_subtool_switches(cx: &mut Te
         AnnotationTool::Ellipse
     );
 
-    // Arrow tool switches Regular <-> Tapered and draws a start-narrow / end-wide arrow.
+    // Arrow tool defaults to tapered numbered steps, then switches Regular / Tapered.
     click_selector(&mut vcx, "ss-tool-arrow");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.active_tool()),
-        AnnotationTool::Arrow
+        AnnotationTool::NumberedArrow
     );
+    vcx.simulate_mouse_down(
+        point(px(160.0), px(110.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(250.0), px(150.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(250.0), px(150.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    vcx.simulate_mouse_down(
+        point(px(170.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(270.0), px(210.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(270.0), px(210.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let numbered: Vec<(u32, bool)> = vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .iter()
+            .filter_map(|it| match it.kind {
+                AnnotationKind::NumberedArrow {
+                    number, tapered, ..
+                } => Some((number, tapered)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(
+        numbered,
+        vec![(1, true), (2, true)],
+        "default arrow mode must commit tapered numbered arrows 1 then 2"
+    );
+
     click_selector(&mut vcx, "ss-sub-arrow-tapered");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.active_tool()),

@@ -210,6 +210,9 @@ pub enum AnnotationKind {
         color: AnnotationColor,
         stroke_width: f32,
         badge_radius: f32,
+        /// When `true`, the shaft tapers from a narrow start to a wide arrowhead.
+        #[serde(default)]
+        tapered: bool,
         #[serde(default)]
         glow_color: Option<AnnotationColor>,
     },

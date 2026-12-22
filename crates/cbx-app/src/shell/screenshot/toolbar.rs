@@ -1,7 +1,7 @@
 //! Single-row horizontal screenshot action toolbar and contextual tool property sub-bar.
 //!
 //! Main row strictly follows the ordered horizontal layout:
-//! Shape (Rect/Ellipse), Arrow (Regular/Tapered), Pencil, Highlighter, Mosaic (Mosaic/Gaussian
+//! Shape (Rect/Ellipse), Arrow (Regular/Tapered/Tapered numbered), Pencil, Highlighter, Mosaic (Mosaic/Gaussian
 //! Blur), Text, Eraser, Separator `|`, Undo, Redo, Cancel, Pin, Save, Copy.
 
 use cbx_model::{AnnotationColor, AnnotationTool, ScreenshotAction, SelectionRect};
@@ -182,7 +182,10 @@ impl ScreenshotOverlayView {
 
         let active_tool = self.annotations.tool;
         let shape_active = matches!(active_tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
-        let arrow_active = active_tool == AnnotationTool::Arrow;
+        let arrow_active = matches!(
+            active_tool,
+            AnnotationTool::Arrow | AnnotationTool::NumberedArrow
+        );
         let pencil_active = active_tool == AnnotationTool::Pen;
         let highlighter_active = active_tool == AnnotationTool::Highlighter;
         let mosaic_active = matches!(
@@ -218,6 +221,9 @@ impl ScreenshotOverlayView {
         let arrow_icon = match self.arrow_mode {
             ArrowSubTool::Regular => app_icon(AppIcon::SsArrow, 14.0, arrow_fg),
             ArrowSubTool::Tapered => app_icon(AppIcon::SsTaperedArrow, 14.0, arrow_fg),
+            ArrowSubTool::TaperedNumbered => {
+                app_icon(AppIcon::SsTaperedNumberedArrow, 14.0, arrow_fg)
+            }
         };
 
         let (pen_bg, pen_hover, pen_fg) = tool_style(pencil_active);
@@ -279,7 +285,7 @@ impl ScreenshotOverlayView {
                 shape_icon,
                 cx.listener(|this, _, win, cx| this.toggle_shape_tool(win, cx)),
             ))
-            // 2. 箭头（普通 / 渐宽）
+            // 2. 箭头（普通 / 渐宽 / 渐宽带序号）
             .child(toolbar_icon_btn(
                 ToolbarBtnSpec {
                     id: "ss-tool-arrow",
@@ -532,12 +538,14 @@ impl ScreenshotOverlayView {
             AnnotationTool::Rect
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Arrow
+                | AnnotationTool::NumberedArrow
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
                 | AnnotationTool::Text
         );
         let show_shape_switch = matches!(tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
-        let show_arrow_switch = tool == AnnotationTool::Arrow;
+        let show_arrow_switch =
+            matches!(tool, AnnotationTool::Arrow | AnnotationTool::NumberedArrow);
         let show_mosaic_switch = matches!(
             tool,
             AnnotationTool::MosaicBrush | AnnotationTool::Mosaic | AnnotationTool::Blur
@@ -548,6 +556,7 @@ impl ScreenshotOverlayView {
             AnnotationTool::Rect
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Arrow
+                | AnnotationTool::NumberedArrow
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
         );
@@ -613,12 +622,19 @@ impl ScreenshotOverlayView {
 
         if show_arrow_switch {
             let is_regular = self.arrow_mode == ArrowSubTool::Regular;
+            let is_tapered = self.arrow_mode == ArrowSubTool::Tapered;
+            let is_numbered = self.arrow_mode == ArrowSubTool::TaperedNumbered;
             let regular_fg = if is_regular {
                 palette.accent_blue
             } else {
                 palette.text_secondary
             };
-            let tapered_fg = if !is_regular {
+            let tapered_fg = if is_tapered {
+                palette.accent_blue
+            } else {
+                palette.text_secondary
+            };
+            let numbered_fg = if is_numbered {
                 palette.accent_blue
             } else {
                 palette.text_secondary
@@ -638,10 +654,20 @@ impl ScreenshotOverlayView {
                     "ss-sub-arrow-tapered",
                     t!("screenshot.toolbar.arrow_tapered").into_owned(),
                     app_icon(AppIcon::SsTaperedArrow, 12.0, tapered_fg),
-                    !is_regular,
+                    is_tapered,
                     palette,
                     cx.listener(|this, _, win, cx| {
                         this.select_arrow_mode(ArrowSubTool::Tapered, win, cx)
+                    }),
+                ))
+                .child(subbar_mode_chip(
+                    "ss-sub-arrow-numbered",
+                    t!("screenshot.toolbar.arrow_tapered_numbered").into_owned(),
+                    app_icon(AppIcon::SsTaperedNumberedArrow, 12.0, numbered_fg),
+                    is_numbered,
+                    palette,
+                    cx.listener(|this, _, win, cx| {
+                        this.select_arrow_mode(ArrowSubTool::TaperedNumbered, win, cx)
                     }),
                 ))
                 .child(div().w(px(1.0)).h(px(14.0)).bg(palette.divider_subtle));

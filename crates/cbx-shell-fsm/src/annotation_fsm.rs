@@ -89,6 +89,12 @@ impl AnnotationFsm {
         self.set_tool(AnnotationTool::Arrow);
     }
 
+    /// Selects the numbered step-arrow tool and records whether newly drawn shafts are tapered.
+    pub fn set_numbered_arrow_style(&mut self, tapered: bool) {
+        self.arrow_tapered = tapered;
+        self.set_tool(AnnotationTool::NumberedArrow);
+    }
+
     /// Cancels any uncommitted drawing draft.
     pub fn cancel_draft(&mut self) -> bool {
         let had = self.draft.is_some() || self.gesture.is_some();
@@ -421,6 +427,7 @@ impl AnnotationFsm {
                         color: self.color,
                         stroke_width: self.stroke_width,
                         badge_radius,
+                        tapered: self.arrow_tapered,
                         glow_color,
                     },
                 });
@@ -924,6 +931,20 @@ mod tests {
         fsm.pointer_up();
         match &fsm.items[1].kind {
             AnnotationKind::Arrow { tapered, .. } => assert!(!*tapered),
+            _ => unreachable!(),
+        }
+
+        fsm.set_numbered_arrow_style(true);
+        fsm.pointer_down(AnnotationPoint::new(30.0, 40.0));
+        fsm.pointer_move(AnnotationPoint::new(140.0, 90.0));
+        fsm.pointer_up();
+        match &fsm.items[2].kind {
+            AnnotationKind::NumberedArrow {
+                tapered, number, ..
+            } => {
+                assert!(*tapered);
+                assert_eq!(*number, 1);
+            }
             _ => unreachable!(),
         }
     }
