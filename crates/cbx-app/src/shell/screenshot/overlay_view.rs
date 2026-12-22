@@ -642,7 +642,6 @@ impl ScreenshotOverlayView {
         resolve_screenshot_cursor(self.screenshot_cursor_context())
     }
 
-    #[cfg(test)]
     pub(crate) fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.text_input.read(cx).focus_handle(cx).is_focused(window)
     }
