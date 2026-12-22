@@ -1093,7 +1093,7 @@ impl Render for ScreenshotOverlayView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
-            .on_key_down(cx.listener(Self::handle_key_down));
+            .capture_key_down(cx.listener(Self::handle_key_down));
 
         if let Some(gpu_img) = &self.gpu_image {
             root = root.child(
