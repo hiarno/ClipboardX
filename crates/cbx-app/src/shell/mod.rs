@@ -1050,6 +1050,10 @@ impl ShellController {
 
     fn drain_pending_actions(&mut self, cx: &mut App) {
         while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
+            if closed_sid == pin_persistence::PIN_PERSIST_SIGNAL {
+                self.persist_pin_stickers(cx);
+                continue;
+            }
             if closed_sid == u64::MAX {
                 self.close_all_pin_stickers(cx);
                 self.persist_pin_stickers(cx);

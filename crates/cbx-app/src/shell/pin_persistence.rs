@@ -1,16 +1,32 @@
 //! Persistent session storage for pinned desktop stickers (`pinned_stickers.json`) so pinned
 //! screenshots and clips survive application restarts with their screen coordinates, scale, and
-//! opacity intact.
+//! opacity intact. Also hosts pin gesture helpers (wheel classification, arrow-key nudge delta,
+//! scale/opacity stepping) and the debounced persist scheduler that writes gesture results back
+//! through the shell controller.
 
 use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use cbx_model::ClipItemId;
+use gpui_kit::{Context, Focusable, Window};
 use serde::{Deserialize, Serialize};
 
 use crate::shell::ShellController;
+use crate::shell::pin_sticker::{
+    PIN_OPACITY_MAX, PIN_OPACITY_MIN, PIN_OPACITY_PRESETS, PIN_OPACITY_STEP, PIN_SCALE_MAX,
+    PIN_SCALE_MIN, PIN_SCALE_STEP, PinStickerView,
+};
 
 const PINNED_STICKERS_FILE: &str = "pinned_stickers.json";
 const MAX_PERSISTED_STICKERS: usize = 32;
+
+/// Sentinel `sticker_id` routed through the pin close channel requesting a debounced
+/// persistence snapshot instead of closing any sticker.
+pub(super) const PIN_PERSIST_SIGNAL: u64 = u64::MAX - 1;
+
+/// Debounce window coalescing rapid wheel/keyboard/drag gestures into one persisted snapshot.
+const PIN_PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Serializable snapshot of one open [`crate::shell::pin_sticker::PinStickerView`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -103,6 +119,159 @@ pub(super) fn clamp_restored_sticker_origin(
     (origin_x.clamp(l, max_x), origin_y.clamp(t, max_y))
 }
 
+/// Steps the sticker zoom scale smoothly within `[PIN_SCALE_MIN, PIN_SCALE_MAX]`.
+pub(super) fn step_pin_scale(current: f32, delta_steps: f32) -> f32 {
+    let raw = current + delta_steps * PIN_SCALE_STEP;
+    ((raw * 20.0).round() / 20.0).clamp(PIN_SCALE_MIN, PIN_SCALE_MAX)
+}
+
+/// Steps the sticker opacity smoothly within `[PIN_OPACITY_MIN, PIN_OPACITY_MAX]`.
+pub(super) fn step_pin_opacity(current: f32, delta_steps: f32) -> f32 {
+    let raw = current + delta_steps * PIN_OPACITY_STEP;
+    ((raw * 20.0).round() / 20.0).clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX)
+}
+
+/// Cycles clickable opacity presets `100% -> 80% -> 60% -> 40% -> 100%`.
+pub(super) fn cycle_pin_opacity(current: f32) -> f32 {
+    for preset in PIN_OPACITY_PRESETS {
+        if current > preset + 0.03 {
+            return preset;
+        }
+    }
+    PIN_OPACITY_PRESETS[0]
+}
+
+/// Computes a staggered `(dx, dy)` pixel offset so simultaneous stickers never stack identically.
+pub(super) fn next_cascade_offset(seq: u64) -> (f32, f32) {
+    let slot = (seq % 6) as f32;
+    (slot * 28.0, slot * 28.0)
+}
+
+/// Transient gesture state for debounce scheduling and arrow-key nudging across async native moves.
+#[derive(Debug, Default)]
+pub(super) struct PinGestureState {
+    pub(super) persist_gen: u64,
+    pub(super) nudge_origin: Option<(f32, f32, Instant)>,
+}
+
+/// Snipaste-style interpretation of a scroll-wheel gesture over a pinned sticker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PinWheelAction {
+    Annotation,
+    Opacity,
+    Zoom,
+    Passthrough,
+}
+
+/// Classifies a wheel event: annotation editing wins, then `Shift`/`Ctrl`/`Cmd` adjusts opacity,
+/// then plain wheel zooms directly-zoomable stickers, otherwise the event passes/scrolls through.
+pub(super) const fn classify_pin_wheel(
+    editing_annotations: bool,
+    shift_held: bool,
+    ctrl_or_cmd_held: bool,
+    directly_zoomable: bool,
+) -> PinWheelAction {
+    if editing_annotations {
+        PinWheelAction::Annotation
+    } else if shift_held || ctrl_or_cmd_held {
+        PinWheelAction::Opacity
+    } else if directly_zoomable {
+        PinWheelAction::Zoom
+    } else {
+        PinWheelAction::Passthrough
+    }
+}
+
+/// Logical-point delta for arrow-key pin nudging (`1px`, or `10px` with `Shift` held).
+pub(super) fn pin_nudge_delta(key: &str, shift_held: bool) -> Option<(f32, f32)> {
+    let step = if shift_held { 10.0 } else { 1.0 };
+    match key {
+        "up" => Some((0.0, -step)),
+        "down" => Some((0.0, step)),
+        "left" => Some((-step, 0.0)),
+        "right" => Some((step, 0.0)),
+        _ => None,
+    }
+}
+
+impl PinStickerView {
+    /// Schedules a debounced persistence snapshot: rapid wheel zoom, opacity steps, arrow nudges,
+    /// and drag-end updates collapse into a single shell-side write 400ms after the last gesture.
+    pub(super) fn schedule_pin_persist(&mut self, cx: &mut Context<'_, Self>) {
+        self.gesture_state.persist_gen = self.gesture_state.persist_gen.wrapping_add(1);
+        let generation = self.gesture_state.persist_gen;
+        let on_close = Rc::clone(&self.on_close);
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(PIN_PERSIST_DEBOUNCE).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.gesture_state.persist_gen == generation {
+                    on_close(PIN_PERSIST_SIGNAL, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Moves the pinned window by one arrow-key step via the platform native handle.
+    ///
+    /// Guarded off while editing annotations, while a context menu is open, while the note
+    /// textarea owns caret focus, or when command/control modifiers are held.
+    pub(super) fn nudge_pin_by_key(
+        &mut self,
+        key: &str,
+        shift_held: bool,
+        modifiers_blocked: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if modifiers_blocked
+            || self.editing_annotations
+            || self.context_menu_pos.is_some()
+            || self
+                .note_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return false;
+        }
+        let Some((dx, dy)) = pin_nudge_delta(key, shift_held) else {
+            return false;
+        };
+        let Some(handle) = self.payload.native_handle else {
+            return false;
+        };
+        let logical_origin = match self.gesture_state.nudge_origin {
+            Some((x, y, at)) if at.elapsed() < Duration::from_millis(300) => (x, y),
+            _ => {
+                let b = window.bounds();
+                (f32::from(b.origin.x), f32::from(b.origin.y))
+            }
+        };
+        let next_origin = (logical_origin.0 + dx, logical_origin.1 + dy);
+        let scale_factor = window.scale_factor();
+        let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let phys_x = (next_origin.0 * scale).round() as i32;
+        let phys_y = (next_origin.1 * scale).round() as i32;
+        if !self
+            .runtime
+            .platform
+            .window_frame
+            .move_window_visual_to(handle, phys_x, phys_y)
+        {
+            return false;
+        }
+        self.gesture_state.nudge_origin = Some((next_origin.0, next_origin.1, Instant::now()));
+        self.schedule_pin_persist(cx);
+        cx.notify();
+        true
+    }
+}
+
 impl ShellController {
     /// Snapshots all currently open pin stickers (including latest window origins, scale, and
     /// opacity) to `<data_dir>/pinned_stickers.json`.
@@ -181,6 +350,36 @@ mod tests {
         assert_eq!(
             clamp_restored_sticker_origin(1800.0, 120.0, 300.0, 200.0, &single),
             (1140.0, 120.0)
+        );
+    }
+
+    #[test]
+    fn pin_nudge_delta_and_wheel_classification_follow_snipaste_habits() {
+        assert_eq!(pin_nudge_delta("up", false), Some((0.0, -1.0)));
+        assert_eq!(pin_nudge_delta("right", false), Some((1.0, 0.0)));
+        assert_eq!(pin_nudge_delta("down", true), Some((0.0, 10.0)));
+        assert_eq!(pin_nudge_delta("left", true), Some((-10.0, 0.0)));
+        assert_eq!(pin_nudge_delta("a", false), None);
+
+        assert_eq!(
+            classify_pin_wheel(true, true, false, true),
+            PinWheelAction::Annotation
+        );
+        assert_eq!(
+            classify_pin_wheel(false, true, false, true),
+            PinWheelAction::Opacity
+        );
+        assert_eq!(
+            classify_pin_wheel(false, false, true, false),
+            PinWheelAction::Opacity
+        );
+        assert_eq!(
+            classify_pin_wheel(false, false, false, true),
+            PinWheelAction::Zoom
+        );
+        assert_eq!(
+            classify_pin_wheel(false, false, false, false),
+            PinWheelAction::Passthrough
         );
     }
 }
