@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use cbx_model::{
-    ClipboardAccessPermission, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
-    PlatformError, SecretStorePolicy, SoundCue,
+    ClipboardAccessPermission, OcrError, OcrOutput, OcrProvider, OcrRecognitionOptions,
+    PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
 };
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::spawn_detached_shell_command;
@@ -216,21 +216,32 @@ impl OcrProvider for MacosNativeOcrProvider {
         png_bytes: &[u8],
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
+        self.recognize_png_with_options(png_bytes, lang_hint, OcrRecognitionOptions::default())
+    }
+
+    fn recognize_png_with_options(
+        &self,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
+        options: OcrRecognitionOptions,
+    ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
             return Err(OcrError::Inference("empty image buffer".to_owned()));
         }
         #[cfg(target_os = "macos")]
         {
             let lang_arg = build_macos_vision_lang_arg(lang_hint);
-            let full_text = vision_ocr::recognize_png_native(png_bytes, lang_arg)?;
+            let (full_text, blocks) =
+                vision_ocr::recognize_png_native(png_bytes, lang_arg, options)?;
             Ok(OcrOutput {
                 full_text,
                 provider_id: self.id().to_owned(),
+                blocks,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = lang_hint;
+            let _ = (lang_hint, options);
             Err(OcrError::Unavailable(
                 "macOS Vision OCR requires macOS".to_owned(),
             ))

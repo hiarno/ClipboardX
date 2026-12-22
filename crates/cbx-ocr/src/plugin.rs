@@ -685,10 +685,7 @@ fn send_rpc_request(
         .trim()
         .to_owned();
 
-    Ok(OcrOutput {
-        full_text: text,
-        provider_id: plugin_id.to_owned(),
-    })
+    Ok(OcrOutput::plain(text, plugin_id.to_owned()))
 }
 
 /// Drains startup banner lines from `RapidOCR-json` until the engine signals readiness
@@ -793,15 +790,9 @@ fn send_rapidocr_json_request(
                     }
                 }
             }
-            Ok(OcrOutput {
-                full_text: lines.join("\n"),
-                provider_id: plugin_id.to_owned(),
-            })
+            Ok(OcrOutput::plain(lines.join("\n"), plugin_id.to_owned()))
         }
-        101 => Ok(OcrOutput {
-            full_text: String::new(),
-            provider_id: plugin_id.to_owned(),
-        }),
+        101 => Ok(OcrOutput::plain(String::new(), plugin_id.to_owned())),
         other => {
             let msg = resp["data"]
                 .as_str()

@@ -927,13 +927,7 @@ impl ScreenshotOverlayView {
             return;
         }
 
-        // While the inline OCR result panel is open, Escape closes the panel first while all other
-        // shortcuts (e.g. Cmd/Ctrl+C, Cmd/Ctrl+A) flow naturally to the selectable text box.
-        if self.ocr_panel.is_open() {
-            if key == "escape" {
-                self.close_ocr_panel(window, cx);
-                cx.stop_propagation();
-            }
+        if self.handle_ocr_panel_key_down(key, primary_mod, window, cx) {
             return;
         }
 
@@ -1482,6 +1476,9 @@ impl Render for ScreenshotOverlayView {
         }
 
         if is_selected && let Some(sel) = active_rect {
+            if let Some(ocr_overlay) = self.render_ocr_image_overlay(sel, &palette, cx) {
+                root = root.child(ocr_overlay);
+            }
             root = root.child(self.render_toolbar(sel, disp_h, &palette, cx));
             if let Some(ocr_panel) = self.render_ocr_panel(sel, &palette, cx) {
                 root = root.child(ocr_panel);

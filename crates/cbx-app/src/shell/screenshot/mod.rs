@@ -1,6 +1,7 @@
 //! Multi-display screenshot overlay session coordinator, permission gate, and sticker helpers.
 
 pub mod actions;
+mod ocr_overlay;
 mod ocr_panel;
 pub mod overlay_view;
 #[cfg(test)]

@@ -577,10 +577,7 @@ mod winrt_ocr {
             })));
         }
         let text = String::from_utf8_lossy(&stdout).trim().to_owned();
-        Some(Ok(OcrOutput {
-            full_text: text,
-            provider_id: provider_id.to_owned(),
-        }))
+        Some(Ok(OcrOutput::plain(text, provider_id.to_owned())))
     }
 
     fn create_ocr_engine(lang_hint: Option<&str>) -> Result<OcrEngine, OcrError> {
@@ -656,10 +653,7 @@ mod winrt_ocr {
 
         let text = extract_structured_ocr_lines(&result)?;
 
-        Ok(OcrOutput {
-            full_text: text,
-            provider_id: provider_id.to_owned(),
-        })
+        Ok(OcrOutput::plain(text, provider_id.to_owned()))
     }
 
     fn extract_structured_ocr_lines(result: &OcrResult) -> Result<String, OcrError> {

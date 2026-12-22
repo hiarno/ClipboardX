@@ -1222,3 +1222,118 @@ fn headless_screenshot_text_shift_enter_newline_and_wheel_font_zoom(cx: &mut Tes
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_ocr_overlay_selects_blocks_and_toggles_layout_mode(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_ocr_overlay_select");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(960, 600);
+    let snap_rect = SelectionRect::new(80, 80, 500, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 9,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+    let rt = Rc::clone(&runtime);
+    let frame_arc = Arc::clone(&frame);
+
+    let win = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt,
+            frame_arc,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(200.0), px(180.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(200.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(200.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let blocks = vec![
+        cbx_model::OcrTextBlock {
+            text: "这是一段被自动折行的长中文句子".to_owned(),
+            bounds: cbx_model::OcrNormalizedRect::clamped(0.05, 0.10, 0.88, 0.08),
+            confidence: 0.99,
+        },
+        cbx_model::OcrTextBlock {
+            text: "第二行延续。".to_owned(),
+            bounds: cbx_model::OcrNormalizedRect::clamped(0.05, 0.20, 0.45, 0.08),
+            confidence: 0.98,
+        },
+    ];
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| {
+            ov.seed_ocr_ready_blocks(blocks, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("screenshot-ocr-image-overlay").is_some());
+    assert!(vcx.debug_bounds("ss-ocr-block-0").is_some());
+    assert_eq!(
+        vcx.read_entity(&view, |v, cx| v.ocr_panel_text(cx)),
+        "这是一段被自动折行的长中文句子第二行延续。"
+    );
+
+    // Toggle layout mode to PreserveLines and verify immediate reformatting.
+    let layout_btn = vcx
+        .debug_bounds("ss-ocr-layout-toggle")
+        .expect("missing ss-ocr-layout-toggle");
+    let layout_center = point(
+        layout_btn.origin.x + layout_btn.size.width * 0.5,
+        layout_btn.origin.y + layout_btn.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(layout_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(layout_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, cx| v.ocr_panel_text(cx)),
+        "这是一段被自动折行的长中文句子\n第二行延续。"
+    );
+
+    // Click block 0 directly on the image overlay to select it.
+    let blk0 = vcx
+        .debug_bounds("ss-ocr-block-0")
+        .expect("missing ss-ocr-block-0");
+    let blk0_center = point(
+        blk0.origin.x + blk0.size.width * 0.5,
+        blk0.origin.y + blk0.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(blk0_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(blk0_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.ocr_image_selected_count()),
+        1
+    );
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

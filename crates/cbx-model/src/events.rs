@@ -116,11 +116,104 @@ pub struct DiskReclaimOutcome {
     pub wal_checkpointed_frames: u64,
 }
 
+/// Normalized top-left-origin bounding rectangle in `[0.0, 1.0]` image space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OcrNormalizedRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl OcrNormalizedRect {
+    /// Constructs a normalized rectangle clamped into `[0.0, 1.0]`.
+    pub fn clamped(x: f32, y: f32, width: f32, height: f32) -> Self {
+        let left = x.clamp(0.0, 1.0);
+        let top = y.clamp(0.0, 1.0);
+        let right = (x + width.max(0.0)).clamp(left, 1.0);
+        let bottom = (y + height.max(0.0)).clamp(top, 1.0);
+        Self {
+            x: left,
+            y: top,
+            width: (right - left).max(0.0),
+            height: (bottom - top).max(0.0),
+        }
+    }
+
+    pub fn right(self) -> f32 {
+        (self.x + self.width).min(1.0)
+    }
+
+    pub fn bottom(self) -> f32 {
+        (self.y + self.height).min(1.0)
+    }
+
+    pub fn mid_x(self) -> f32 {
+        self.x + self.width * 0.5
+    }
+
+    pub fn mid_y(self) -> f32 {
+        self.y + self.height * 0.5
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.width <= f32::EPSILON || self.height <= f32::EPSILON
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.bottom()
+            && self.bottom() > other.y
+    }
+
+    pub fn contains_point(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+    }
+}
+
+/// Single recognized text block with normalized top-left bounding box and confidence score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrTextBlock {
+    pub text: String,
+    pub bounds: OcrNormalizedRect,
+    pub confidence: f32,
+}
+
+/// Text layout mode controlling how recognized OCR blocks are joined into readable output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrLayoutMode {
+    /// Smart paragraph merging: joins wrapped lines within a paragraph and normalizes CJK spacing.
+    #[default]
+    SmartParagraph,
+    /// Preserves visual line breaks and indentation (ideal for code, logs, lists, and tables).
+    PreserveLines,
+}
+
+/// Per-request OCR recognition tuning options passed to backends that support them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OcrRecognitionOptions {
+    /// Disables natural-language dictionary correction (improves code, URLs, and serial numbers).
+    pub disable_language_correction: bool,
+}
+
 /// Recognized text payload returned by an OCR provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OcrOutput {
     pub full_text: String,
     pub provider_id: String,
+    pub blocks: Vec<OcrTextBlock>,
+}
+
+impl OcrOutput {
+    /// Constructs a plain text [`OcrOutput`] with no spatial block metadata.
+    pub fn plain(full_text: String, provider_id: String) -> Self {
+        Self {
+            full_text,
+            provider_id,
+            blocks: Vec::new(),
+        }
+    }
 }
 
 /// Pluggable OCR backend port (WinRT / macOS Vision / external JSON-RPC sidecar).
@@ -133,6 +226,17 @@ pub trait OcrProvider: Send + Sync {
         png_bytes: &[u8],
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError>;
+
+    /// Recognizes text from PNG bytes with optional backend tuning flags, defaulting to
+    /// [`Self::recognize_png`] for backends without configurable recognition options.
+    fn recognize_png_with_options(
+        &self,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
+        _options: OcrRecognitionOptions,
+    ) -> Result<OcrOutput, OcrError> {
+        self.recognize_png(png_bytes, lang_hint)
+    }
 }
 
 /// Metadata for an available signed release update.

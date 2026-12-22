@@ -54,10 +54,10 @@ cbx-platform-macos = { path = "crates/platform/cbx-platform-macos" }
 cbx-platform-linux = { path = "crates/platform/cbx-platform-linux" }
 cbx-platform = { path = "crates/platform/cbx-platform" }
 cbx-storage = { path = "crates/cbx-storage" }
-cbx-ocr = { path = "crates/cbx-ocr" }
-cbx-updater = { path = "crates/cbx-updater" }
+cbx-ocr = { path = "crates/cbx-ocr", default-features = false }
+cbx-updater = { path = "crates/cbx-updater", default-features = false }
 cbx-sync = { path = "crates/cbx-sync" }
-cbx-engine = { path = "crates/cbx-engine" }
+cbx-engine = { path = "crates/cbx-engine", default-features = false }
 cbx-shell-fsm = { path = "crates/cbx-shell-fsm" }
 cbx-ui-primitives = { path = "crates/cbx-ui-primitives" }
 

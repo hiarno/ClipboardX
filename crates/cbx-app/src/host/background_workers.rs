@@ -1220,10 +1220,10 @@ mod tests {
                 _png_bytes: &[u8],
                 _lang_hint: Option<&str>,
             ) -> Result<cbx_model::OcrOutput, cbx_model::OcrError> {
-                Ok(cbx_model::OcrOutput {
-                    full_text: "ok".to_owned(),
-                    provider_id: self.id.clone(),
-                })
+                Ok(cbx_model::OcrOutput::plain(
+                    "ok".to_owned(),
+                    self.id.clone(),
+                ))
             }
         }
 

@@ -13,6 +13,7 @@ use cbx_model::{
     ResizeHandle, RgbColor, ScreenPixelGrid, ScreenRect, SelectionRect,
 };
 use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
+use cbx_platform_shared::ocr_preprocess::{OcrPreprocessTransform, preprocess_bgra_for_ocr};
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, encode_bgra_to_png_bytes};
 use gpui_kit::{App, CursorStyle};
 
@@ -50,6 +51,37 @@ pub(crate) fn crop_and_encode_selection(
         png_bytes,
         width,
         height,
+    })
+}
+
+/// Preprocessed PNG output paired with the exact inverse coordinate transform back to `selection`.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedOcrSelection {
+    pub(crate) png_bytes: Vec<u8>,
+    pub(crate) transform: OcrPreprocessTransform,
+}
+
+/// Crops `selection`, composites `annotations`, and runs adaptive OCR preprocessing (bicubic
+/// upscaling for small/non-Retina regions + edge-sampled border padding).
+pub(crate) fn crop_and_preprocess_for_ocr(
+    frame: &CapturedDisplayFrame,
+    selection: SelectionRect,
+    annotations: &[AnnotationItem],
+) -> Result<PreparedOcrSelection, String> {
+    let local_rect = SelectionRect::new(
+        selection.x.saturating_sub(frame.bounds.0),
+        selection.y.saturating_sub(frame.bounds.1),
+        selection.width,
+        selection.height,
+    );
+    let (width, height, bgra) = crop_bgra_region(frame, local_rect)
+        .ok_or_else(|| "screenshot selection outside display frame".to_owned())?;
+    let composited = composite_annotations_onto_bgra(width, height, &bgra, annotations);
+    let prepared = preprocess_bgra_for_ocr(width, height, &composited, frame.scale_factor)
+        .map_err(|err| err.to_string())?;
+    Ok(PreparedOcrSelection {
+        png_bytes: prepared.png_bytes,
+        transform: prepared.transform,
     })
 }
 
@@ -382,16 +414,16 @@ pub(crate) fn execute_ocr_action(
     let _ = spawn_tracked_task(
         "cbx-screenshot-ocr",
         move || {
-            let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
+            let prepared = match crop_and_preprocess_for_ocr(&frame, selection, &annotations) {
                 Ok(res) => res,
                 Err(err) => {
-                    tracing::warn!(error = %err, "screenshot OCR crop/encode failed");
+                    tracing::warn!(error = %err, "screenshot OCR crop/preprocess failed");
                     sink.push_toast(crate::t!("screenshot.ocr_failed", error = err).into_owned());
                     return;
                 }
             };
             let provider = registry.resolve_provider_for_worker(preferred_plugin.as_deref());
-            let output = match provider.recognize_png(&encoded.png_bytes, lang_hint.as_deref()) {
+            let output = match provider.recognize_png(&prepared.png_bytes, lang_hint.as_deref()) {
                 Ok(out) => out,
                 Err(err) => {
                     tracing::warn!(error = %err, "screenshot OCR recognition failed");
