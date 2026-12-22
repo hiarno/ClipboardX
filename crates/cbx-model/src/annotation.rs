@@ -83,7 +83,6 @@ pub enum AnnotationTool {
     Rect,
     Ellipse,
     Arrow,
-    PolylineArrow,
     NumberedArrow,
     Pen,
     Highlighter,
@@ -198,13 +197,9 @@ pub enum AnnotationKind {
         end: AnnotationPoint,
         color: AnnotationColor,
         stroke_width: f32,
+        /// When `true`, the shaft tapers from a narrow start to a wide arrowhead.
         #[serde(default)]
-        glow_color: Option<AnnotationColor>,
-    },
-    PolylineArrow {
-        points: Vec<AnnotationPoint>,
-        color: AnnotationColor,
-        stroke_width: f32,
+        tapered: bool,
         #[serde(default)]
         glow_color: Option<AnnotationColor>,
     },
@@ -281,9 +276,7 @@ impl AnnotationItem {
     pub fn is_arrow(&self) -> bool {
         matches!(
             self.kind,
-            AnnotationKind::Arrow { .. }
-                | AnnotationKind::PolylineArrow { .. }
-                | AnnotationKind::NumberedArrow { .. }
+            AnnotationKind::Arrow { .. } | AnnotationKind::NumberedArrow { .. }
         )
     }
 
@@ -291,11 +284,6 @@ impl AnnotationItem {
         match &self.kind {
             AnnotationKind::Arrow { start, end, .. }
             | AnnotationKind::NumberedArrow { start, end, .. } => Some((*start, *end)),
-            AnnotationKind::PolylineArrow { points, .. } => {
-                let first = *points.first()?;
-                let last = *points.last()?;
-                Some((first, last))
-            }
             _ => None,
         }
     }
@@ -310,16 +298,6 @@ impl AnnotationItem {
             } => {
                 let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
                 (*start, *end, r, r)
-            }
-            AnnotationKind::PolylineArrow {
-                points,
-                stroke_width,
-                ..
-            } => {
-                let first = *points.first()?;
-                let last = *points.last()?;
-                let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
-                (first, last, r, r)
             }
             AnnotationKind::NumberedArrow {
                 start,
@@ -354,24 +332,6 @@ impl AnnotationItem {
                 match endpoint {
                     ArrowEndpoint::Start => *start = pos,
                     ArrowEndpoint::End => *end = pos,
-                }
-                true
-            }
-            AnnotationKind::PolylineArrow { points, .. } => {
-                if points.is_empty() {
-                    return false;
-                }
-                match endpoint {
-                    ArrowEndpoint::Start => {
-                        if let Some(first) = points.first_mut() {
-                            *first = pos;
-                        }
-                    }
-                    ArrowEndpoint::End => {
-                        if let Some(last) = points.last_mut() {
-                            *last = pos;
-                        }
-                    }
                 }
                 true
             }
@@ -443,18 +403,6 @@ impl AnnotationItem {
                 *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
                 true
             }
-            AnnotationKind::PolylineArrow {
-                points,
-                stroke_width,
-                ..
-            } => {
-                if points.len() < 2 {
-                    return false;
-                }
-                scale_points_about_bbox_center(points, factor);
-                *stroke_width = (*stroke_width * factor).clamp(1.0, 24.0);
-                true
-            }
             AnnotationKind::NumberedArrow {
                 start,
                 end,
@@ -511,8 +459,7 @@ impl AnnotationItem {
                 *start = start.translated(dx, dy);
                 *end = end.translated(dx, dy);
             }
-            AnnotationKind::PolylineArrow { points, .. }
-            | AnnotationKind::Freehand { points, .. }
+            AnnotationKind::Freehand { points, .. }
             | AnnotationKind::MosaicStroke { points, .. }
             | AnnotationKind::EraserStroke { points, .. } => {
                 for p in points {
@@ -535,21 +482,6 @@ impl AnnotationItem {
             | AnnotationKind::Spotlight { rect, .. } => rect.contains_with_padding(p, PAD),
             AnnotationKind::Arrow { start, end, .. } => {
                 point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2)
-            }
-            AnnotationKind::PolylineArrow {
-                points,
-                stroke_width,
-                ..
-            } => {
-                let thresh = (stroke_width * 0.5 + PAD + 4.0).powi(2);
-                if points.len() == 1 {
-                    let dx = p.x - points[0].x;
-                    let dy = p.y - points[0].y;
-                    return dx * dx + dy * dy <= thresh;
-                }
-                points
-                    .windows(2)
-                    .any(|w| point_to_segment_dist_sq(p, w[0], w[1]) <= thresh)
             }
             AnnotationKind::NumberedArrow {
                 start,

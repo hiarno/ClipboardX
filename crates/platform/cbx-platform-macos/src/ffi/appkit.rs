@@ -768,7 +768,7 @@ pub(crate) unsafe fn window_frame_rect_phys(win: *mut c_void) -> ScreenRect {
 
 /// Synchronously renders layer-backed GPUI content subviews inside the active `CATransaction`
 /// so Metal `presentsWithTransaction` commits the newly sized drawable atomically with the frame.
-unsafe fn display_window_content_layers_sync(win: *mut c_void) {
+pub(crate) unsafe fn display_window_content_layers_sync(win: *mut c_void) {
     if win.is_null() {
         return;
     }
@@ -800,6 +800,47 @@ unsafe fn display_window_content_layers_sync(win: *mut c_void) {
             if !layer.is_null() {
                 msg_void0(layer, set_needs_display_sel);
                 msg_void0(layer, display_if_needed_sel);
+            }
+        }
+    }
+}
+
+/// Restores the GPUI `NSView` owned by `win` as `firstResponder` after `setStyleMask:` resets
+/// AppKit's responder chain so `keyDown:` and `NSTextInputClient` (text typing & IME) remain live.
+pub(crate) unsafe fn restore_window_first_responder_from_handle(
+    win: *mut c_void,
+    handle: NativeWindowHandle,
+) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*` on the main thread; every candidate
+    // `NSView*` is validated against `win.contentView`'s live subview tree before messaging.
+    unsafe {
+        let content_view = msg_ptr0(win, sel(c"contentView"));
+        if content_view.is_null() {
+            return;
+        }
+        if let NativeWindowHandle::AppKitNsView(nz) = handle {
+            let target_view = nz.get() as *mut c_void;
+            if !target_view.is_null() && view_tree_contains(content_view, target_view, 0) {
+                let _ = msg_bool1_ptr(win, sel(c"makeFirstResponder:"), target_view);
+                return;
+            }
+        }
+        let subviews = msg_ptr0(content_view, sel(c"subviews"));
+        if subviews.is_null() {
+            return;
+        }
+        let count = msg_usize0(subviews, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        let responds_sel = sel(c"respondsToSelector:");
+        let display_layer_sel = sel(c"displayLayer:");
+        for i in 0..count {
+            let subview = msg_ptr1_usize(subviews, obj_at, i);
+            if !subview.is_null() && msg_bool1_ptr(subview, responds_sel, display_layer_sel) {
+                let _ = msg_bool1_ptr(win, sel(c"makeFirstResponder:"), subview);
+                return;
             }
         }
     }

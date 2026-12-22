@@ -1,7 +1,7 @@
 //! Single-row horizontal screenshot action toolbar and contextual tool property sub-bar.
 //!
 //! Main row strictly follows the ordered horizontal layout:
-//! Shape (Rect/Ellipse), Arrow (Straight/Polyline), Pencil, Highlighter, Mosaic (Mosaic/Gaussian
+//! Shape (Rect/Ellipse), Arrow (Regular/Tapered), Pencil, Highlighter, Mosaic (Mosaic/Gaussian
 //! Blur), Text, Eraser, Separator `|`, Undo, Redo, Cancel, Pin, Save, Copy.
 
 use cbx_model::{AnnotationColor, AnnotationTool, ScreenshotAction, SelectionRect};
@@ -182,10 +182,7 @@ impl ScreenshotOverlayView {
 
         let active_tool = self.annotations.tool;
         let shape_active = matches!(active_tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
-        let arrow_active = matches!(
-            active_tool,
-            AnnotationTool::Arrow | AnnotationTool::PolylineArrow
-        );
+        let arrow_active = active_tool == AnnotationTool::Arrow;
         let pencil_active = active_tool == AnnotationTool::Pen;
         let highlighter_active = active_tool == AnnotationTool::Highlighter;
         let mosaic_active = matches!(
@@ -219,8 +216,8 @@ impl ScreenshotOverlayView {
 
         let (arrow_bg, arrow_hover, arrow_fg) = tool_style(arrow_active);
         let arrow_icon = match self.arrow_mode {
-            ArrowSubTool::Straight => app_icon(AppIcon::SsArrow, 14.0, arrow_fg),
-            ArrowSubTool::Polyline => app_icon(AppIcon::SsPolylineArrow, 14.0, arrow_fg),
+            ArrowSubTool::Regular => app_icon(AppIcon::SsArrow, 14.0, arrow_fg),
+            ArrowSubTool::Tapered => app_icon(AppIcon::SsTaperedArrow, 14.0, arrow_fg),
         };
 
         let (pen_bg, pen_hover, pen_fg) = tool_style(pencil_active);
@@ -254,6 +251,7 @@ impl ScreenshotOverlayView {
             .id("screenshot-action-toolbar")
             .debug_selector(|| "screenshot-action-toolbar".to_owned())
             .occlude()
+            .cursor_default()
             .px(px(6.0))
             .py(px(5.0))
             .rounded(px(9.0))
@@ -281,7 +279,7 @@ impl ScreenshotOverlayView {
                 shape_icon,
                 cx.listener(|this, _, win, cx| this.toggle_shape_tool(win, cx)),
             ))
-            // 2. 箭头（直线 / 折线）
+            // 2. 箭头（普通 / 渐宽）
             .child(toolbar_icon_btn(
                 ToolbarBtnSpec {
                     id: "ss-tool-arrow",
@@ -534,14 +532,12 @@ impl ScreenshotOverlayView {
             AnnotationTool::Rect
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Arrow
-                | AnnotationTool::PolylineArrow
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
                 | AnnotationTool::Text
         );
         let show_shape_switch = matches!(tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
-        let show_arrow_switch =
-            matches!(tool, AnnotationTool::Arrow | AnnotationTool::PolylineArrow);
+        let show_arrow_switch = tool == AnnotationTool::Arrow;
         let show_mosaic_switch = matches!(
             tool,
             AnnotationTool::MosaicBrush | AnnotationTool::Mosaic | AnnotationTool::Blur
@@ -552,7 +548,6 @@ impl ScreenshotOverlayView {
             AnnotationTool::Rect
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Arrow
-                | AnnotationTool::PolylineArrow
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
         );
@@ -565,6 +560,7 @@ impl ScreenshotOverlayView {
             .id("screenshot-tool-subbar")
             .debug_selector(|| "screenshot-tool-subbar".to_owned())
             .occlude()
+            .cursor_default()
             .px(px(7.0))
             .py(px(4.0))
             .rounded(px(8.0))
@@ -616,36 +612,36 @@ impl ScreenshotOverlayView {
         }
 
         if show_arrow_switch {
-            let is_straight = tool == AnnotationTool::Arrow;
-            let straight_fg = if is_straight {
+            let is_regular = self.arrow_mode == ArrowSubTool::Regular;
+            let regular_fg = if is_regular {
                 palette.accent_blue
             } else {
                 palette.text_secondary
             };
-            let poly_fg = if !is_straight {
+            let tapered_fg = if !is_regular {
                 palette.accent_blue
             } else {
                 palette.text_secondary
             };
             row = row
                 .child(subbar_mode_chip(
-                    "ss-sub-arrow-straight",
-                    t!("screenshot.toolbar.arrow_straight").into_owned(),
-                    app_icon(AppIcon::SsArrow, 12.0, straight_fg),
-                    is_straight,
+                    "ss-sub-arrow-regular",
+                    t!("screenshot.toolbar.arrow_regular").into_owned(),
+                    app_icon(AppIcon::SsArrow, 12.0, regular_fg),
+                    is_regular,
                     palette,
                     cx.listener(|this, _, win, cx| {
-                        this.select_arrow_mode(ArrowSubTool::Straight, win, cx)
+                        this.select_arrow_mode(ArrowSubTool::Regular, win, cx)
                     }),
                 ))
                 .child(subbar_mode_chip(
-                    "ss-sub-arrow-polyline",
-                    t!("screenshot.toolbar.arrow_polyline").into_owned(),
-                    app_icon(AppIcon::SsPolylineArrow, 12.0, poly_fg),
-                    !is_straight,
+                    "ss-sub-arrow-tapered",
+                    t!("screenshot.toolbar.arrow_tapered").into_owned(),
+                    app_icon(AppIcon::SsTaperedArrow, 12.0, tapered_fg),
+                    !is_regular,
                     palette,
                     cx.listener(|this, _, win, cx| {
-                        this.select_arrow_mode(ArrowSubTool::Polyline, win, cx)
+                        this.select_arrow_mode(ArrowSubTool::Tapered, win, cx)
                     }),
                 ))
                 .child(div().w(px(1.0)).h(px(14.0)).bg(palette.divider_subtle));

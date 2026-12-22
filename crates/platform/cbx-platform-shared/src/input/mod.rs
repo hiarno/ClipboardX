@@ -286,6 +286,12 @@ pub trait InputBackend: Send + Sync {
         self.is_accessibility_trusted()
     }
 
+    /// Explicitly triggers OS Accessibility authorization and jumps directly to the native
+    /// Accessibility privacy settings pane when the user clicks a permission banner button.
+    fn open_accessibility_permission_settings(&self) -> bool {
+        self.request_accessibility_permission_prompt()
+    }
+
     /// Registers the UI wakeup callback invoked with zero latency whenever a passive-overlay
     /// keystroke or global hotkey event is queued from a background input thread.
     fn set_passive_overlay_wakeup(&self, _wakeup: Option<PassiveOverlayWakeupCallback>) {}

@@ -13,6 +13,7 @@ mod hover_guard;
 mod lan_drop_modal;
 mod list_view;
 pub(crate) mod overlays;
+mod permission_banner;
 pub mod preview;
 pub(crate) mod preview_cache;
 pub(crate) mod preview_loader;
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, ListItemStyle,
-    SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
+    PlatformCapabilities, SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::is_native_drag_active;
 use cbx_shell_fsm::{FocusStack, FocusTarget, SearchFocusTrigger, should_focus_search_input};
@@ -319,6 +320,9 @@ pub struct HistoryPanel {
     pub(super) toast_clear_task: Option<Task<()>>,
     pub(super) vault_delete_confirm_task: Option<Task<()>>,
     pub(super) deferred_allocator_trim_task: Option<Task<()>>,
+    pub(super) cached_capabilities: PlatformCapabilities,
+    pub(super) capabilities_checked_at: Instant,
+    pub(super) permission_banner_dismissed: bool,
 }
 
 impl Focusable for HistoryPanel {
@@ -491,6 +495,9 @@ impl HistoryPanel {
             toast_clear_task: None,
             vault_delete_confirm_task: None,
             deferred_allocator_trim_task: None,
+            cached_capabilities: crate::platform_bridge::live_capabilities(),
+            capabilities_checked_at: Instant::now(),
+            permission_banner_dismissed: false,
         };
         actions::ensure_history_panel_key_bindings(cx);
         panel.refresh_items(cx);
@@ -936,6 +943,7 @@ impl Render for HistoryPanel {
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
         self.step_tab_spring_frame(window, cx);
         self.sync_search_placeholder_for_tab(false, window, cx);
+        self.refresh_permission_capabilities_if_stale();
 
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
@@ -1164,6 +1172,7 @@ impl Render for HistoryPanel {
             self.render_batch_manage_header_strip(slim_visual, is_accounts, ui_scale, &palette, cx);
         let paste_queue_banner =
             self.render_paste_queue_banner(slim_visual, ui_scale, &palette, cx);
+        let permission_banner = self.render_permission_banner(slim_visual, ui_scale, &palette, cx);
         let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette);
         let list_body = if show_slim_locked_vault {
             right_pane
@@ -1282,6 +1291,7 @@ impl Render for HistoryPanel {
                             .when_some(quick_tag_strip, |el, strip| el.child(strip))
                             .when_some(batch_header_strip, |el, strip| el.child(strip))
                             .when_some(paste_queue_banner, |el, banner| el.child(banner))
+                            .when_some(permission_banner, |el, banner| el.child(banner))
                             .when_some(update_banner, |el, banner| el.child(banner))
                             .child(
                                 div()

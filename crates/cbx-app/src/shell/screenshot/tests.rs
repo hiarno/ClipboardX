@@ -281,6 +281,20 @@ fn headless_screenshot_toolbar_single_row_order_and_subtool_switches(cx: &mut Te
         Modifiers::none(),
     );
     vcx.run_until_parked();
+    vcx.simulate_mouse_move(point(px(760.0), px(240.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.current_canvas_cursor()),
+        gpui_kit::CursorStyle::ResizeLeftRight,
+        "hovering the right resize handle must show the horizontal resize cursor"
+    );
+    vcx.simulate_mouse_move(point(px(260.0), px(180.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.current_canvas_cursor()),
+        gpui_kit::CursorStyle::OpenHand,
+        "hovering inside a finished selection must show the open-hand cursor"
+    );
 
     // Verify all 15 toolbar elements render in one horizontal row in exact left-to-right order.
     let mut prev_right: Option<f32> = None;
@@ -334,16 +348,16 @@ fn headless_screenshot_toolbar_single_row_order_and_subtool_switches(cx: &mut Te
         AnnotationTool::Ellipse
     );
 
-    // Arrow tool switches Straight <-> Polyline and draws a polyline arrow.
+    // Arrow tool switches Regular <-> Tapered and draws a start-narrow / end-wide arrow.
     click_selector(&mut vcx, "ss-tool-arrow");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.active_tool()),
         AnnotationTool::Arrow
     );
-    click_selector(&mut vcx, "ss-sub-arrow-polyline");
+    click_selector(&mut vcx, "ss-sub-arrow-tapered");
     assert_eq!(
         vcx.read_entity(&view, |v, _| v.active_tool()),
-        AnnotationTool::PolylineArrow
+        AnnotationTool::Arrow
     );
     vcx.simulate_mouse_down(
         point(px(200.0), px(150.0)),
@@ -365,9 +379,9 @@ fn headless_screenshot_toolbar_single_row_order_and_subtool_switches(cx: &mut Te
         vcx.read_entity(&view, |v, _| {
             v.annotation_items()
                 .iter()
-                .any(|it| matches!(it.kind, AnnotationKind::PolylineArrow { .. }))
+                .any(|it| matches!(it.kind, AnnotationKind::Arrow { tapered: true, .. }))
         }),
-        "dragging in polyline arrow mode must commit a PolylineArrow annotation"
+        "dragging in tapered arrow mode must commit a tapered Arrow annotation"
     );
 
     // Mosaic tool defaults to pencil/brush mode and switches Brush <-> Box <-> Gaussian Blur.
@@ -645,6 +659,11 @@ fn headless_screenshot_text_tool_uses_empty_virtual_input_box_and_commits_cleanl
         focused_immediately,
         "clicking with the Text tool must immediately focus the text box caret"
     );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.current_canvas_cursor()),
+        gpui_kit::CursorStyle::IBeam,
+        "text editing must show the I-beam cursor"
+    );
     vcx.simulate_keystrokes("H e l l o");
     vcx.run_until_parked();
     assert_eq!(
@@ -805,6 +824,207 @@ fn headless_screenshot_wheel_scales_last_stroke_and_glow_controls_work(cx: &mut 
     assert!(
         scaled_width > initial_width + 5.0,
         "scrolling mouse wheel right after drawing must scale up the last stroke ({initial_width} -> {scaled_width})"
+    );
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_ocr_copy_exits_overlay_after_clipboard_write(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_ocr_copy_exit");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(960, 600);
+    let snap_rect = SelectionRect::new(120, 80, 640, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 7,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+    let rt = Rc::clone(&runtime);
+    let frame_arc = Arc::clone(&frame);
+
+    let win = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt,
+            frame_arc,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(260.0), px(180.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let ocr_btn = vcx
+        .debug_bounds("ss-btn-ocr")
+        .expect("missing ss-btn-ocr button");
+    let ocr_center = point(
+        ocr_btn.origin.x + ocr_btn.size.width * 0.5,
+        ocr_btn.origin.y + ocr_btn.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(ocr_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(ocr_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.is_ocr_panel_open()));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| {
+            ov.seed_ocr_ready_text("ClipboardX OCR", window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    let copy_btn = vcx
+        .debug_bounds("ss-ocr-copy-btn")
+        .expect("missing ss-ocr-copy-btn");
+    let copy_center = point(
+        copy_btn.origin.x + copy_btn.size.width * 0.5,
+        copy_btn.origin.y + copy_btn.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(copy_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(copy_center, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        outcomes
+            .borrow()
+            .iter()
+            .any(|out| matches!(out, ScreenshotOutcome::Cancelled)),
+        "copying OCR text must exit the screenshot overlay"
+    );
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_selection_shows_loupe_and_moves_with_drag(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_loupe_move");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_synthetic_frame(960, 600);
+    let snap_rect = SelectionRect::new(120, 80, 640, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 7,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+    let rt = Rc::clone(&runtime);
+    let frame_arc = Arc::clone(&frame);
+
+    let win = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            rt,
+            frame_arc,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(260.0), px(180.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("screenshot-loupe").is_some(),
+        "loupe must appear while choosing a screenshot region"
+    );
+
+    vcx.simulate_mouse_down(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(260.0), px(180.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    vcx.simulate_mouse_move(point(px(300.0), px(200.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.current_canvas_cursor()),
+        gpui_kit::CursorStyle::OpenHand,
+        "hovering inside a finished selection must show the move cursor"
+    );
+    assert!(
+        vcx.debug_bounds("screenshot-loupe").is_some(),
+        "moving the mouse inside the screenshot frame must keep the color loupe visible"
+    );
+
+    let before = vcx
+        .read_entity(&view, |v, _| v.active_selection_rect())
+        .expect("selection must exist after confirming the snapped window");
+    vcx.simulate_mouse_down(
+        point(px(300.0), px(200.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(348.0), px(236.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(348.0), px(236.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let after = vcx
+        .read_entity(&view, |v, _| v.active_selection_rect())
+        .expect("selection must remain after dragging");
+    assert_eq!(after.x, before.x + 48);
+    assert_eq!(after.y, before.y + 36);
+    assert_eq!(after.width, before.width);
+    assert_eq!(after.height, before.height);
+
+    vcx.simulate_mouse_move(point(px(40.0), px(40.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("screenshot-loupe").is_none(),
+        "loupe must hide when the cursor leaves the finished screenshot frame"
     );
 
     let _ = vcx.update_window(win.into(), |_, window, cx| {

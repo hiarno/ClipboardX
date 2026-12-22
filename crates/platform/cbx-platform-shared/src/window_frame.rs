@@ -174,6 +174,13 @@ pub trait WindowFrameBackend: Send + Sync {
         }
     }
 
+    /// Returns `true` when screenshot overlay windows should open hidden (`show: false`) and be
+    /// atomically painted and revealed by [`Self::configure_screenshot_overlay_window`] to avoid
+    /// compositor open-animation or pre-borderless frame-resize flashes.
+    fn defers_screenshot_overlay_show(&self) -> bool {
+        false
+    }
+
     /// Configures a native window as a borderless full-display screenshot overlay covering `phys_bounds`.
     fn configure_screenshot_overlay_window(
         &self,

@@ -101,14 +101,16 @@ mod native {
         compute_overlay_cocoa_frame, screenshot_overlay_style_mask,
     };
     use crate::ffi::appkit::{
-        apply_cocoa_frame_in_ca_transaction, apply_transparent_custom_shadow_chrome,
-        bind_role_handle, cursor_screen_pos_phys, dispatch_main_async,
-        ensure_accessory_activation_policy, order_panel_front_and_make_key,
-        resolve_live_nswindow_from_handle, shared_application, snapshot_display_space,
+        apply_transparent_custom_shadow_chrome, bind_role_handle, cursor_screen_pos_phys,
+        dispatch_main_async, display_window_content_layers_sync,
+        ensure_accessory_activation_policy, flush_ca_transaction, order_panel_front_and_make_key,
+        resolve_live_nswindow_from_handle, restore_window_first_responder_from_handle,
+        set_window_becomes_key_only_if_needed, shared_application, snapshot_display_space,
     };
     use crate::ffi::objc::{
-        AutoreleasePool, CgPoint, CgRect, CgSize, msg_rect0, msg_usize0, msg_void0, msg_void1_bool,
-        msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_usize, sel,
+        AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_rect0, msg_usize0, msg_void_set_frame,
+        msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_point, msg_void1_ptr,
+        msg_void1_usize, sel,
     };
 
     struct ConfigureOverlayTask {
@@ -161,6 +163,11 @@ mod native {
             };
             bind_role_handle(WindowRole::ScreenshotOverlay, task.handle);
             ensure_accessory_activation_policy();
+            msg_void1_isize(
+                win,
+                sel(c"setAnimationBehavior:"),
+                NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
+            );
             let cur_style = msg_usize0(win, sel(c"styleMask"));
             msg_void1_usize(
                 win,
@@ -174,17 +181,22 @@ mod native {
                 sel(c"setCollectionBehavior:"),
                 SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR,
             );
-            msg_void1_isize(
-                win,
-                sel(c"setAnimationBehavior:"),
-                NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
-            );
             msg_void1_bool(win, sel(c"setHidesOnDeactivate:"), false);
             msg_void1_bool(win, sel(c"setMovable:"), false);
             msg_void1_bool(win, sel(c"setMovableByWindowBackground:"), false);
             msg_void1_bool(win, sel(c"setIgnoresMouseEvents:"), false);
             msg_void1_bool(win, sel(c"setAcceptsMouseMovedEvents:"), true);
-            apply_cocoa_frame_in_ca_transaction(win, target_frame);
+            set_window_becomes_key_only_if_needed(win, false);
+
+            let ca_tx = cls(c"CATransaction");
+            if !ca_tx.is_null() {
+                msg_void0(ca_tx, sel(c"begin"));
+                msg_void1_bool(ca_tx, sel(c"setDisableActions:"), true);
+            }
+            msg_void_set_frame(win, target_frame, false, false);
+            // Synchronously render GPUI's frozen display frame into CAMetalLayer before ordering
+            // front so WindowServer reveals a completed borderless surface with zero flash.
+            display_window_content_layers_sync(win);
             if cursor_on_this_display {
                 let app = shared_application();
                 if !app.is_null() {
@@ -194,6 +206,13 @@ mod native {
             } else {
                 msg_void0(win, sel(c"orderFrontRegardless"));
             }
+            // `setStyleMask:` resets AppKit's responder chain; restore GPUIView as firstResponder
+            // so keyboard events and NSTextInputClient (text annotation + IME) work immediately.
+            restore_window_first_responder_from_handle(win, task.handle);
+            if !ca_tx.is_null() {
+                msg_void0(ca_tx, sel(c"commit"));
+            }
+            flush_ca_transaction();
         }
     }
 

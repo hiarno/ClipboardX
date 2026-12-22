@@ -118,7 +118,7 @@ pub fn composite_annotations_onto_bgra(
 }
 
 /// Composites `annotations` for live editor preview, additionally rendering circular endpoint drag
-/// handles when `selected_id` references an `Arrow`, `PolylineArrow`, or `NumberedArrow`.
+/// handles when `selected_id` references an `Arrow` or `NumberedArrow`.
 ///
 /// Final copy/save/pin exports must use [`composite_annotations_onto_bgra`] so handles are omitted.
 pub fn composite_annotations_for_preview(
@@ -707,17 +707,18 @@ fn draw_vector_item(
             end,
             color,
             stroke_width,
+            tapered,
             glow_color,
         } => {
-            draw_arrow(pixmap, *start, *end, *color, *stroke_width, *glow_color);
-        }
-        AnnotationKind::PolylineArrow {
-            points,
-            color,
-            stroke_width,
-            glow_color,
-        } => {
-            draw_polyline_arrow(pixmap, points, *color, *stroke_width, *glow_color);
+            draw_arrow(
+                pixmap,
+                *start,
+                *end,
+                *color,
+                *stroke_width,
+                *tapered,
+                *glow_color,
+            );
         }
         AnnotationKind::NumberedArrow {
             start,
@@ -743,6 +744,7 @@ fn draw_vector_item(
                     *end,
                     *color,
                     *stroke_width,
+                    false,
                     *glow_color,
                 );
             }
@@ -876,89 +878,19 @@ fn draw_step_badge(
     }
 }
 
-fn draw_polyline_arrow(
-    pixmap: &mut Pixmap,
-    points: &[AnnotationPoint],
-    color: AnnotationColor,
-    stroke_width: f32,
-    glow_color: Option<AnnotationColor>,
-) {
-    if points.len() < 2 {
-        return;
-    }
-    let end = points[points.len() - 1];
-    // Find the last vertex with non-zero distance to `end` for arrowhead orientation.
-    let Some(prev) = points[..points.len() - 1].iter().rev().copied().find(|p| {
-        let dx = end.x - p.x;
-        let dy = end.y - p.y;
-        dx * dx + dy * dy >= 1.0
-    }) else {
-        return;
-    };
-    let dx = end.x - prev.x;
-    let dy = end.y - prev.y;
-    let last_len = (dx * dx + dy * dy).sqrt();
-    let ux = dx / last_len;
-    let uy = dy / last_len;
-    let head_len = (stroke_width * 4.0).clamp(10.0, 64.0).min(last_len * 0.65);
-    let head_w = head_len * 0.55;
-    let base_x = end.x - ux * head_len;
-    let base_y = end.y - uy * head_len;
-
-    let mut pb = PathBuilder::new();
-    pb.move_to(points[0].x, points[0].y);
-    for p in &points[1..points.len() - 1] {
-        pb.line_to(p.x, p.y);
-    }
-    pb.line_to(base_x, base_y);
-    let shaft = pb.finish();
-
-    let perp_x = -uy * head_w;
-    let perp_y = ux * head_w;
-    let mut head_pb = PathBuilder::new();
-    head_pb.move_to(end.x, end.y);
-    head_pb.line_to(base_x + perp_x, base_y + perp_y);
-    head_pb.line_to(base_x - perp_x, base_y - perp_y);
-    head_pb.close();
-    let head = head_pb.finish();
-
-    let sw = stroke_width.max(1.5);
-    if let Some(ref shaft_path) = shaft {
-        stroke_glow_halo(pixmap, shaft_path, sw, glow_color, false);
-    }
-    if let Some(ref head_path) = head {
-        stroke_glow_halo(pixmap, head_path, (sw * 0.8).max(2.0), glow_color, false);
-    }
-
-    let paint = make_paint(color, None);
-    if let Some(shaft_path) = shaft {
-        let stroke = Stroke {
-            width: sw,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&shaft_path, &paint, &stroke, Transform::identity(), None);
-    }
-    if let Some(head_path) = head {
-        pixmap.fill_path(
-            &head_path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
 fn draw_arrow(
     pixmap: &mut Pixmap,
     start: AnnotationPoint,
     end: AnnotationPoint,
     color: AnnotationColor,
     stroke_width: f32,
+    tapered: bool,
     glow_color: Option<AnnotationColor>,
 ) {
+    if tapered {
+        draw_tapered_arrow(pixmap, start, end, color, stroke_width, glow_color);
+        return;
+    }
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     let len = (dx * dx + dy * dy).sqrt();
@@ -1016,6 +948,55 @@ fn draw_arrow(
             None,
         );
     }
+}
+
+fn draw_tapered_arrow(
+    pixmap: &mut Pixmap,
+    start: AnnotationPoint,
+    end: AnnotationPoint,
+    color: AnnotationColor,
+    stroke_width: f32,
+    glow_color: Option<AnnotationColor>,
+) {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let sw = stroke_width.max(1.5);
+    let head_len = (sw * 4.6).clamp(12.0, 72.0).min(len * 0.48);
+    let start_half = (sw * 0.28).clamp(0.6, 3.2);
+    let neck_half = (sw * 1.05).clamp(2.2, 14.0);
+    let head_half = (head_len * 0.62).max(neck_half + 2.0);
+    let neck_x = end.x - ux * head_len;
+    let neck_y = end.y - uy * head_len;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(start.x + px * start_half, start.y + py * start_half);
+    pb.line_to(neck_x + px * neck_half, neck_y + py * neck_half);
+    pb.line_to(neck_x + px * head_half, neck_y + py * head_half);
+    pb.line_to(end.x, end.y);
+    pb.line_to(neck_x - px * head_half, neck_y - py * head_half);
+    pb.line_to(neck_x - px * neck_half, neck_y - py * neck_half);
+    pb.line_to(start.x - px * start_half, start.y - py * start_half);
+    pb.close();
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    stroke_glow_halo(pixmap, &path, sw, glow_color, false);
+    let paint = make_paint(color, None);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
 }
 
 #[expect(
@@ -1185,6 +1166,7 @@ mod tests {
                     end: AnnotationPoint::new(50.0, 50.0),
                     color: AnnotationColor::RED,
                     stroke_width: 4.0,
+                    tapered: false,
                     glow_color: None,
                 },
             },
@@ -1280,6 +1262,7 @@ mod tests {
                 end: AnnotationPoint::new(80.0, 30.0),
                 color: AnnotationColor::RED,
                 stroke_width: 3.0,
+                tapered: false,
                 glow_color: None,
             },
         };
@@ -1293,26 +1276,35 @@ mod tests {
     }
 
     #[test]
-    fn polyline_arrow_renders_multi_segment_shaft_and_arrowhead() {
-        let src = vec![240u8; 120 * 100 * 4];
-        let poly = AnnotationItem {
+    fn tapered_arrow_is_narrow_at_start_and_wide_near_the_head() {
+        let src = vec![240u8; 160 * 40 * 4];
+        let arrow = AnnotationItem {
             id: 9,
-            kind: AnnotationKind::PolylineArrow {
-                points: vec![
-                    AnnotationPoint::new(15.0, 20.0),
-                    AnnotationPoint::new(90.0, 20.0),
-                    AnnotationPoint::new(90.0, 80.0),
-                ],
+            kind: AnnotationKind::Arrow {
+                start: AnnotationPoint::new(12.0, 20.0),
+                end: AnnotationPoint::new(148.0, 20.0),
                 color: AnnotationColor::RED,
-                stroke_width: 3.0,
+                stroke_width: 6.0,
+                tapered: true,
                 glow_color: None,
             },
         };
-        let out = composite_annotations_onto_bgra(120, 100, &src, &[poly]);
-        let seg1_idx = (20 * 120 + 50) * 4;
-        assert_ne!(&out[seg1_idx..seg1_idx + 3], &src[seg1_idx..seg1_idx + 3]);
-        let seg2_idx = (50 * 120 + 90) * 4;
-        assert_ne!(&out[seg2_idx..seg2_idx + 3], &src[seg2_idx..seg2_idx + 3]);
+        let out = composite_annotations_onto_bgra(160, 40, &src, &[arrow]);
+        let painted_span = |x: usize| -> usize {
+            (0..40)
+                .filter(|&y| {
+                    let idx = (y * 160 + x) * 4;
+                    out[idx..idx + 3] != src[idx..idx + 3]
+                })
+                .count()
+        };
+        let start_span = painted_span(28);
+        let end_span = painted_span(118);
+        assert!(start_span >= 1, "tapered shaft must paint near the start");
+        assert!(
+            end_span > start_span,
+            "tapered arrow must be wider near the head than at the start ({end_span} vs {start_span})"
+        );
     }
 
     #[test]
@@ -1326,6 +1318,7 @@ mod tests {
                     end: AnnotationPoint::new(140.0, 30.0),
                     color: AnnotationColor::RED,
                     stroke_width: 6.0,
+                    tapered: false,
                     glow_color: None,
                 },
             },
@@ -1383,6 +1376,7 @@ mod tests {
                 end: AnnotationPoint::new(80.0, 30.0),
                 color: AnnotationColor::RED,
                 stroke_width: 4.0,
+                tapered: false,
                 glow_color: None,
             },
         };
@@ -1393,6 +1387,7 @@ mod tests {
                 end: AnnotationPoint::new(80.0, 30.0),
                 color: AnnotationColor::RED,
                 stroke_width: 4.0,
+                tapered: false,
                 glow_color: Some(AnnotationColor::RED.default_glow_color()),
             },
         };

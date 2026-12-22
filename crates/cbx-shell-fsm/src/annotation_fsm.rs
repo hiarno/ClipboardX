@@ -16,11 +16,6 @@ enum ActiveGesture {
     Drawing {
         anchor: AnnotationPoint,
     },
-    DrawingPolyline {
-        drag_anchor: AnnotationPoint,
-        dragged: bool,
-    },
-    PlacingPolyline,
     Moving {
         item_id: u64,
         last_pos: AnnotationPoint,
@@ -38,6 +33,7 @@ enum ActiveGesture {
 #[derive(Debug, Clone)]
 pub struct AnnotationFsm {
     pub tool: AnnotationTool,
+    pub arrow_tapered: bool,
     pub color: AnnotationColor,
     pub glow_enabled: bool,
     pub glow_color_override: Option<AnnotationColor>,
@@ -62,6 +58,7 @@ impl AnnotationFsm {
     pub fn new() -> Self {
         Self {
             tool: AnnotationTool::Select,
+            arrow_tapered: false,
             color: AnnotationColor::RED,
             glow_enabled: true,
             glow_color_override: None,
@@ -78,9 +75,6 @@ impl AnnotationFsm {
     }
 
     pub fn set_tool(&mut self, tool: AnnotationTool) {
-        if self.has_active_polyline_draft() {
-            let _ = self.finish_polyline_draft();
-        }
         self.tool = tool;
         self.draft = None;
         self.gesture = None;
@@ -89,49 +83,13 @@ impl AnnotationFsm {
         }
     }
 
-    /// Returns `true` while a multi-point polyline arrow is awaiting additional clicks or finish.
-    pub fn has_active_polyline_draft(&self) -> bool {
-        matches!(
-            self.gesture,
-            Some(ActiveGesture::PlacingPolyline | ActiveGesture::DrawingPolyline { .. })
-        ) && matches!(
-            self.draft.as_ref().map(|d| &d.kind),
-            Some(AnnotationKind::PolylineArrow { .. })
-        )
+    /// Selects the straight arrow tool and records whether newly drawn arrows are tapered.
+    pub fn set_arrow_style(&mut self, tapered: bool) {
+        self.arrow_tapered = tapered;
+        self.set_tool(AnnotationTool::Arrow);
     }
 
-    /// Commits an in-progress multi-point polyline arrow draft when it has meaningful length.
-    pub fn finish_polyline_draft(&mut self) -> bool {
-        self.gesture = None;
-        let Some(mut draft) = self.draft.take() else {
-            return false;
-        };
-        if let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind {
-            // Trim trailing duplicate hover point produced right after a double-click.
-            while points.len() > 2 {
-                let last = points[points.len() - 1];
-                let prev = points[points.len() - 2];
-                let dx = last.x - prev.x;
-                let dy = last.y - prev.y;
-                if dx * dx + dy * dy < 4.0 {
-                    points.pop();
-                } else {
-                    break;
-                }
-            }
-        }
-        if is_meaningful_draft(&draft) {
-            self.push_undo_snapshot();
-            let id = draft.id;
-            self.items.push(draft);
-            self.selected_id = Some(id);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Cancels any uncommitted drawing draft (including an in-progress polyline arrow).
+    /// Cancels any uncommitted drawing draft.
     pub fn cancel_draft(&mut self) -> bool {
         let had = self.draft.is_some() || self.gesture.is_some();
         self.draft = None;
@@ -232,7 +190,6 @@ impl AnnotationFsm {
                 if ok {
                     match item.kind {
                         AnnotationKind::Arrow { stroke_width, .. }
-                        | AnnotationKind::PolylineArrow { stroke_width, .. }
                         | AnnotationKind::NumberedArrow { stroke_width, .. }
                         | AnnotationKind::Rect { stroke_width, .. }
                         | AnnotationKind::Ellipse { stroke_width, .. } => {
@@ -255,8 +212,7 @@ impl AnnotationFsm {
         scaled
     }
 
-    /// Uniformly scales the currently selected arrow (`Arrow`, `PolylineArrow`, or `NumberedArrow`)
-    /// about its center.
+    /// Uniformly scales the currently selected arrow (`Arrow` or `NumberedArrow`) about its center.
     pub fn scale_selected_arrow(&mut self, delta_steps: f32) -> bool {
         if !self.is_selected_arrow() {
             return false;
@@ -365,31 +321,9 @@ impl AnnotationFsm {
             return;
         }
 
-        if self.tool == AnnotationTool::PolylineArrow
-            && matches!(self.gesture, Some(ActiveGesture::PlacingPolyline))
-            && let Some(ref mut draft) = self.draft
-            && let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind
-        {
-            if let Some(last) = points.last_mut() {
-                *last = pos;
-            }
-            let should_add = if points.len() >= 2 {
-                let prev = points[points.len() - 2];
-                let dx = pos.x - prev.x;
-                let dy = pos.y - prev.y;
-                dx * dx + dy * dy >= 9.0
-            } else {
-                true
-            };
-            if should_add {
-                points.push(pos);
-            }
-            return;
-        }
-
         if matches!(
             self.tool,
-            AnnotationTool::Arrow | AnnotationTool::PolylineArrow | AnnotationTool::NumberedArrow
+            AnnotationTool::Arrow | AnnotationTool::NumberedArrow
         ) && let Some(sel) = self.selected_id
             && let Some(ep) = self
                 .items
@@ -469,25 +403,11 @@ impl AnnotationFsm {
                         end: pos,
                         color: self.color,
                         stroke_width: self.stroke_width,
+                        tapered: self.arrow_tapered,
                         glow_color,
                     },
                 });
                 self.gesture = Some(ActiveGesture::Drawing { anchor: pos });
-            }
-            AnnotationTool::PolylineArrow => {
-                self.draft = Some(AnnotationItem {
-                    id,
-                    kind: AnnotationKind::PolylineArrow {
-                        points: vec![pos, pos],
-                        color: self.color,
-                        stroke_width: self.stroke_width,
-                        glow_color,
-                    },
-                });
-                self.gesture = Some(ActiveGesture::DrawingPolyline {
-                    drag_anchor: pos,
-                    dragged: false,
-                });
             }
             AnnotationTool::NumberedArrow => {
                 let number = self.next_step_number();
@@ -600,46 +520,8 @@ impl AnnotationFsm {
                                 points.push(pos);
                             }
                         }
-                        AnnotationKind::PolylineArrow { .. }
-                        | AnnotationKind::Text { .. }
-                        | AnnotationKind::CounterBubble { .. } => {}
+                        AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => {}
                     }
-                }
-            }
-            ActiveGesture::DrawingPolyline {
-                drag_anchor,
-                mut dragged,
-            } => {
-                let dx = pos.x - drag_anchor.x;
-                let dy = pos.y - drag_anchor.y;
-                if dx * dx + dy * dy >= 36.0 {
-                    dragged = true;
-                }
-                if let Some(ref mut draft) = self.draft
-                    && let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind
-                {
-                    if dragged {
-                        let elbow = if dx.abs() >= dy.abs() {
-                            AnnotationPoint::new(pos.x, drag_anchor.y)
-                        } else {
-                            AnnotationPoint::new(drag_anchor.x, pos.y)
-                        };
-                        *points = vec![drag_anchor, elbow, pos];
-                    } else if let Some(last) = points.last_mut() {
-                        *last = pos;
-                    }
-                }
-                self.gesture = Some(ActiveGesture::DrawingPolyline {
-                    drag_anchor,
-                    dragged,
-                });
-            }
-            ActiveGesture::PlacingPolyline => {
-                if let Some(ref mut draft) = self.draft
-                    && let AnnotationKind::PolylineArrow { ref mut points, .. } = draft.kind
-                    && let Some(last) = points.last_mut()
-                {
-                    *last = pos;
                 }
             }
             ActiveGesture::Moving {
@@ -685,17 +567,6 @@ impl AnnotationFsm {
     }
 
     pub fn pointer_up(&mut self) {
-        if let Some(ActiveGesture::DrawingPolyline { dragged, .. }) = self.gesture {
-            if dragged {
-                let _ = self.finish_polyline_draft();
-            } else {
-                self.gesture = Some(ActiveGesture::PlacingPolyline);
-            }
-            return;
-        }
-        if matches!(self.gesture, Some(ActiveGesture::PlacingPolyline)) {
-            return;
-        }
         if let Some(draft) = self.draft.take()
             && is_meaningful_draft(&draft)
         {
@@ -911,14 +782,6 @@ fn is_meaningful_draft(item: &AnnotationItem) -> bool {
             let dy = end.y - start.y;
             dx * dx + dy * dy >= 9.0
         }
-        AnnotationKind::PolylineArrow { points, .. } => {
-            points.len() >= 2
-                && points.windows(2).any(|w| {
-                    let dx = w[1].x - w[0].x;
-                    let dy = w[1].y - w[0].y;
-                    dx * dx + dy * dy >= 9.0
-                })
-        }
         AnnotationKind::Freehand { points, .. }
         | AnnotationKind::MosaicStroke { points, .. }
         | AnnotationKind::EraserStroke { points, .. } => !points.is_empty(),
@@ -1034,41 +897,33 @@ mod tests {
     }
 
     #[test]
-    fn polyline_arrow_supports_drag_elbow_and_multi_click_modes() {
+    fn tapered_arrow_style_is_recorded_on_drawn_marks() {
         let mut fsm = AnnotationFsm::new();
-        fsm.set_tool(AnnotationTool::PolylineArrow);
-
-        // Mode 1: Single drag produces a 3-point L-shaped polyline arrow immediately on pointer_up.
+        fsm.set_arrow_style(true);
         fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
         fsm.pointer_move(AnnotationPoint::new(110.0, 70.0));
         fsm.pointer_up();
         assert_eq!(fsm.items.len(), 1);
         match &fsm.items[0].kind {
-            AnnotationKind::PolylineArrow { points, .. } => {
-                assert_eq!(points.len(), 3);
-                assert!((points[0].x - 10.0).abs() < 0.01);
-                assert!((points[1].x - 110.0).abs() < 0.01 && (points[1].y - 10.0).abs() < 0.01);
-                assert!((points[2].x - 110.0).abs() < 0.01 && (points[2].y - 70.0).abs() < 0.01);
+            AnnotationKind::Arrow {
+                tapered,
+                start,
+                end,
+                ..
+            } => {
+                assert!(*tapered);
+                assert!((start.x - 10.0).abs() < 0.01);
+                assert!((end.x - 110.0).abs() < 0.01 && (end.y - 70.0).abs() < 0.01);
             }
             _ => unreachable!(),
         }
 
-        // Mode 2: Click-click-click then finish commits multi-segment polyline arrow.
-        fsm.pointer_down(AnnotationPoint::new(200.0, 200.0));
+        fsm.set_arrow_style(false);
+        fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+        fsm.pointer_move(AnnotationPoint::new(80.0, 20.0));
         fsm.pointer_up();
-        assert!(fsm.has_active_polyline_draft());
-        fsm.pointer_move(AnnotationPoint::new(280.0, 200.0));
-        fsm.pointer_down(AnnotationPoint::new(280.0, 200.0));
-        fsm.pointer_up();
-        fsm.pointer_move(AnnotationPoint::new(280.0, 290.0));
-        fsm.pointer_down(AnnotationPoint::new(280.0, 290.0));
-        fsm.pointer_up();
-        assert!(fsm.finish_polyline_draft());
-        assert_eq!(fsm.items.len(), 2);
         match &fsm.items[1].kind {
-            AnnotationKind::PolylineArrow { points, .. } => {
-                assert_eq!(points.len(), 3);
-            }
+            AnnotationKind::Arrow { tapered, .. } => assert!(!*tapered),
             _ => unreachable!(),
         }
     }

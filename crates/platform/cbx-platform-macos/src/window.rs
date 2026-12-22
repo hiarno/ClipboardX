@@ -966,6 +966,10 @@ mod macos_impl {
             let _ = wait_vsync;
         }
 
+        fn defers_screenshot_overlay_show(&self) -> bool {
+            true
+        }
+
         fn configure_screenshot_overlay_window(
             &self,
             handle: NativeWindowHandle,
@@ -1090,6 +1094,10 @@ impl WindowFrameBackend for MacosWindowFrameBackend {
     }
 
     fn finish_atomic_window_transition(&self, _wait_vsync: bool) {}
+
+    fn defers_screenshot_overlay_show(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1479,5 +1487,6 @@ mod tests {
             assert!((back.x - start.x).abs() < 1e-9);
             assert!((back.y - start.y).abs() < 1e-9);
         }
+        assert!(MacosWindowFrameBackend::new().defers_screenshot_overlay_show());
     }
 }

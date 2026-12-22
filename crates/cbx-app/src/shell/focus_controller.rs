@@ -56,8 +56,13 @@ pub(super) fn capture_caret_context(
 }
 
 impl ShellController {
+    fn screenshot_session_holds_focus(&self) -> bool {
+        !self.screenshot_overlays.is_empty() || self.screenshot_opening
+    }
+
     pub(super) fn is_quiet_standby(&self, cx: &App) -> bool {
-        if self.tray_menu_window.is_some()
+        if self.screenshot_session_holds_focus()
+            || self.tray_menu_window.is_some()
             || self.context_popup_window.is_some()
             || self.color_loupe_window.is_some()
             || self.hover_preview_visible
@@ -91,7 +96,8 @@ impl ShellController {
     /// Standby check used by idle memory reclamation timers, ignoring passive capture-pulse
     /// feedback so background copies cannot starve 10s light / 60s deep standby reclamation.
     pub(super) fn is_quiet_standby_for_reclaim(&self, cx: &App) -> bool {
-        if self.tray_menu_window.is_some()
+        if self.screenshot_session_holds_focus()
+            || self.tray_menu_window.is_some()
             || self.context_popup_window.is_some()
             || self.color_loupe_window.is_some()
             || self.hover_preview_visible
@@ -512,6 +518,10 @@ impl ShellController {
     /// focus transfers into text inputs) and routes queued passive-overlay keystrokes into
     /// [`crate::history::HistoryPanel`].
     pub(super) fn drain_passive_overlay_keys(&mut self, cx: &mut App) {
+        if self.screenshot_session_holds_focus() {
+            let _ = take_active_input_promotion_request();
+            return;
+        }
         if take_active_input_promotion_request()
             && !self.main_window_hidden
             && self.is_full_panel_visible(cx)
@@ -727,7 +737,8 @@ impl ShellController {
     }
 
     pub(super) fn poll_focus_and_docking(&mut self, cx: &mut App) {
-        if self.tray_menu_window.is_some()
+        if self.screenshot_session_holds_focus()
+            || self.tray_menu_window.is_some()
             || self.color_loupe_window.is_some()
             || self.color_loupe_opening
         {

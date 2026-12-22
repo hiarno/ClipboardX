@@ -12,8 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_model::{
-    CapabilityState, CapturedDisplayFrame, ClipboardPayload, NativeWindowHandle, ScreenshotAction,
-    WindowRole,
+    CapabilityBlockReason, CapabilityState, CapturedDisplayFrame, ClipboardPayload,
+    NativeWindowHandle, ScreenshotAction, WindowRole,
 };
 use cbx_ui_primitives::ensure_embedded_fonts_registered;
 use gpui_kit::{
@@ -64,16 +64,18 @@ impl ShellController {
         match caps.screen_capture_state() {
             CapabilityState::Supported => {}
             CapabilityState::Degraded { reason } => {
-                let _ = self
-                    .runtime
-                    .platform
-                    .display
-                    .request_screen_recording_permission();
-                let detail = crate::i18n::translate(reason.locale_key());
-                self.runtime.push_toast(
-                    crate::t!("screenshot.permission_required_toast", reason = detail).into_owned(),
-                );
-                return;
+                if !self.ensure_screen_recording_permission(reason.locale_key()) {
+                    return;
+                }
+            }
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::MissingScreenRecordingPermission,
+            } => {
+                if !self.ensure_screen_recording_permission(
+                    CapabilityBlockReason::MissingScreenRecordingPermission.locale_key(),
+                ) {
+                    return;
+                }
             }
             CapabilityState::Unsupported { reason } => {
                 let detail = crate::i18n::translate(reason.locale_key());
@@ -144,6 +146,11 @@ impl ShellController {
         } else {
             1.0
         };
+        let defer_show = self
+            .runtime
+            .platform
+            .window_frame
+            .defers_screenshot_overlay_show();
         let logical_bounds = Bounds::new(
             point(
                 px(frame.bounds.0 as f32 / scale),
@@ -159,8 +166,8 @@ impl ShellController {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
                 app_id: resolve_window_role_app_id(compositor, WindowRole::ScreenshotOverlay),
-                focus: focus_this_display,
-                show: true,
+                focus: focus_this_display && !defer_show,
+                show: !defer_show,
                 kind: WindowKind::PopUp,
                 is_movable: false,
                 is_resizable: false,
@@ -270,6 +277,22 @@ impl ShellController {
             });
         })
         .detach();
+    }
+
+    fn ensure_screen_recording_permission(&self, reason_locale_key: &str) -> bool {
+        if self
+            .runtime
+            .platform
+            .display
+            .request_screen_recording_permission()
+        {
+            return true;
+        }
+        let detail = crate::i18n::translate(reason_locale_key);
+        self.runtime.push_toast(
+            crate::t!("screenshot.permission_required_toast", reason = detail).into_owned(),
+        );
+        false
     }
 
     /// Closes every active screenshot overlay window and explicitly releases all frozen GPU

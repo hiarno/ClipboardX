@@ -6,8 +6,8 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    AppConfig, CapabilityState, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton,
-    QuickPasteHotkeyPrefix,
+    AppConfig, CapabilityBlockReason, CapabilityState, HotkeyTriggerMode, LayoutSpec,
+    MouseTriggerButton, QuickPasteHotkeyPrefix,
 };
 use cbx_ui_primitives::{
     ThemePalette, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
@@ -511,11 +511,49 @@ impl SettingsView {
                     None,
                     s,
                     cx.listener(|this, _, _, cx| {
-                        let _ = this
+                        let granted = this
                             .runtime
                             .platform
                             .display
                             .request_screen_recording_permission();
+                        if !granted {
+                            this.runtime.push_toast(
+                                crate::t!("permission.screen_requested_toast").into_owned(),
+                            );
+                        }
+                        this.cached_capabilities = crate::platform_bridge::live_capabilities();
+                        cx.notify();
+                    }),
+                ),
+            ),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::MissingScreenRecordingPermission,
+            } => (
+                crate::t!(
+                    "settings.hotkeys.screen_capture_blocked",
+                    reason = crate::i18n::translate(
+                        CapabilityBlockReason::MissingScreenRecordingPermission.locale_key()
+                    )
+                )
+                .into_owned(),
+                sec_pill_btn(
+                    "settings-request-screen-capture",
+                    &crate::t!("settings.hotkeys.screen_capture_request_btn"),
+                    palette.accent_amber_soft,
+                    palette.accent_amber_ink,
+                    None,
+                    s,
+                    cx.listener(|this, _, _, cx| {
+                        let granted = this
+                            .runtime
+                            .platform
+                            .display
+                            .request_screen_recording_permission();
+                        if !granted {
+                            this.runtime.push_toast(
+                                crate::t!("permission.screen_requested_toast").into_owned(),
+                            );
+                        }
                         this.cached_capabilities = crate::platform_bridge::live_capabilities();
                         cx.notify();
                     }),

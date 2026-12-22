@@ -10,21 +10,22 @@ use std::sync::Arc;
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
-    DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenWindowRect, ScreenshotAction, SelectionRect,
+    DEFAULT_COLOR_PICKER_GRID_RADIUS, ResizeHandle, RgbColor, ScreenWindowRect, ScreenshotAction,
+    SelectionRect,
 };
 use cbx_platform_shared::annotation_raster::composite_annotations_for_preview_excluding;
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, hit_test_snap_window};
 use cbx_shell_fsm::{
     AnnotationFsm, NudgeDirection, ScreenshotEffect, ScreenshotFsm, ScreenshotInput,
-    ScreenshotState,
+    ScreenshotState, SelectionDragOp,
 };
 use cbx_ui_primitives::{ThemePalette, input_shield, mono_font_family, ui_font_family};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Global,
-    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Render, ScrollDelta, ScrollEvent, Subscription, Window, div, hsla, img, px, rgb,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render,
+    ScrollDelta, ScrollEvent, Subscription, Window, div, hsla, img, px, rgb,
 };
 
 use crate::focus_driver::{focus_raw_handle, focus_text_input};
@@ -32,7 +33,8 @@ use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    format_color_copy_text, hit_test_resize_handle, sample_loupe_grid,
+    ScreenshotCursorContext, format_color_copy_text, hit_test_resize_handle, resize_handle_cursor,
+    resolve_screenshot_cursor, sample_loupe_grid,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
 use crate::t;
@@ -80,8 +82,8 @@ pub(super) enum ShapeSubTool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArrowSubTool {
-    Straight,
-    Polyline,
+    Regular,
+    Tapered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +188,7 @@ impl ScreenshotOverlayView {
             annotated_preview: None,
             annotations: AnnotationFsm::new(),
             shape_mode: ShapeSubTool::Rect,
-            arrow_mode: ArrowSubTool::Straight,
+            arrow_mode: ArrowSubTool::Regular,
             mosaic_mode: MosaicSubTool::Brush,
             annotating_active: false,
             text_input,
@@ -294,10 +296,6 @@ impl ScreenshotOverlayView {
         if self.editing_text_id.is_some() {
             self.finish_text_editing(window, cx);
         }
-        if self.annotations.has_active_polyline_draft() {
-            let _ = self.annotations.finish_polyline_draft();
-            self.refresh_annotated_preview(window, cx);
-        }
     }
 
     pub(super) fn active_selection_rect(&self) -> Option<SelectionRect> {
@@ -343,20 +341,14 @@ impl ScreenshotOverlayView {
     }
 
     pub(super) fn toggle_arrow_tool(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let target = match self.arrow_mode {
-            ArrowSubTool::Straight => AnnotationTool::Arrow,
-            ArrowSubTool::Polyline => AnnotationTool::PolylineArrow,
-        };
-        let is_arrow = matches!(
-            self.annotations.tool,
-            AnnotationTool::Arrow | AnnotationTool::PolylineArrow
-        );
+        let is_arrow = self.annotations.tool == AnnotationTool::Arrow;
         self.flush_pending_edits(window, cx);
-        self.annotations.set_tool(if is_arrow {
-            AnnotationTool::Select
+        if is_arrow {
+            self.annotations.set_tool(AnnotationTool::Select);
         } else {
-            target
-        });
+            self.annotations
+                .set_arrow_style(self.arrow_mode == ArrowSubTool::Tapered);
+        }
         cx.notify();
     }
 
@@ -368,11 +360,8 @@ impl ScreenshotOverlayView {
     ) {
         self.flush_pending_edits(window, cx);
         self.arrow_mode = mode;
-        let tool = match mode {
-            ArrowSubTool::Straight => AnnotationTool::Arrow,
-            ArrowSubTool::Polyline => AnnotationTool::PolylineArrow,
-        };
-        self.annotations.set_tool(tool);
+        self.annotations
+            .set_arrow_style(mode == ArrowSubTool::Tapered);
         cx.notify();
     }
 
@@ -519,6 +508,59 @@ impl ScreenshotOverlayView {
         Some(AnnotationPoint::new((lx - sx) * scale, (ly - sy) * scale))
     }
 
+    fn screenshot_cursor_context(&self) -> ScreenshotCursorContext {
+        let state = self.fsm.state();
+        let (dragging_handle, dragging_move, dragging_new) = match state {
+            ScreenshotState::Selected {
+                drag: Some(SelectionDragOp::Resizing { handle, .. }),
+                ..
+            } => (Some(handle), false, false),
+            ScreenshotState::Selected {
+                drag: Some(SelectionDragOp::Moving { .. }),
+                ..
+            } => (None, true, false),
+            ScreenshotState::DraggingNew { .. } => (None, false, true),
+            _ => (None, false, false),
+        };
+        let hovered_handle = self.cursor_local.and_then(|(lx, ly)| {
+            if !matches!(state, ScreenshotState::Selected { drag: None, .. }) {
+                return None;
+            }
+            let pos = self.local_to_physical(lx, ly);
+            let hit_radius_phys = (HANDLE_HIT_RADIUS_LOGICAL * self.safe_scale()).round() as i32;
+            self.fsm
+                .active_selection()
+                .and_then(|sel| hit_test_resize_handle(sel, pos, hit_radius_phys))
+        });
+        let annotation_pt = self
+            .cursor_local
+            .and_then(|(lx, ly)| self.local_to_annotation_point(lx, ly));
+        let hovering_arrow_endpoint =
+            annotation_pt.is_some_and(|pt| self.annotations.hit_test_arrow_endpoint(pt).is_some());
+        let hovering_annotation = annotation_pt.is_some_and(|pt| {
+            self.annotations.hit_test_item(pt).is_some() || hovering_arrow_endpoint
+        });
+        let hovering_inside_selection = match (self.cursor_local, state) {
+            (Some((lx, ly)), ScreenshotState::Selected { selection, .. }) => {
+                let pos = self.local_to_physical(lx, ly);
+                selection.contains_point(pos.0, pos.1)
+            }
+            _ => false,
+        };
+        ScreenshotCursorContext {
+            editing_text: self.editing_text_id.is_some(),
+            tool: self.annotations.tool,
+            hovered_handle,
+            dragging_handle,
+            dragging_move,
+            dragging_new,
+            annotating_active: self.annotating_active,
+            hovering_annotation,
+            hovering_inside_selection,
+            hovering_arrow_endpoint,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_gpu_image(&self) -> bool {
         self.gpu_image.is_some()
@@ -557,6 +599,25 @@ impl ScreenshotOverlayView {
     #[cfg(test)]
     pub(crate) fn ocr_panel_text(&self, cx: &App) -> String {
         self.ocr_panel.textarea.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_ocr_ready_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.ocr_panel.generation = self.ocr_panel.generation.wrapping_add(1);
+        self.ocr_panel.status =
+            crate::shell::screenshot::ocr_panel::OcrPanelStatus::Ready(text.to_owned());
+        cbx_ui_primitives::sync_readonly_textarea(&self.ocr_panel.textarea, text, window, cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_canvas_cursor(&self) -> gpui_kit::CursorStyle {
+        resolve_screenshot_cursor(self.screenshot_cursor_context())
     }
 
     #[cfg(test)]
@@ -637,7 +698,7 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
-        if (self.annotating_active || self.annotations.has_active_polyline_draft())
+        if self.annotating_active
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
             self.annotations.pointer_move(pt);
@@ -671,21 +732,27 @@ impl ScreenshotOverlayView {
             self.finish_text_editing(window, cx);
         }
 
-        if matches!(
+        let pos = self.local_to_physical(lx, ly);
+        let hit_radius_phys = (HANDLE_HIT_RADIUS_LOGICAL * self.safe_scale()).round() as i32;
+        let hit_handle = matches!(
             self.fsm.state(),
             ScreenshotState::Selected { drag: None, .. }
-        ) && let Some(pt) = self.local_to_annotation_point(lx, ly)
-        {
-            // Double-click finishes a multi-point polyline arrow draft cleanly.
-            if ev.click_count >= 2 && self.annotations.has_active_polyline_draft() {
-                if self.annotations.finish_polyline_draft() {
-                    self.refresh_annotated_preview(window, cx);
-                }
-                self.annotating_active = false;
-                cx.notify();
-                return;
-            }
+        )
+        .then(|| {
+            self.fsm
+                .active_selection()
+                .and_then(|sel| hit_test_resize_handle(sel, pos, hit_radius_phys))
+        })
+        .flatten();
+        let resize_takes_priority = hit_handle.is_some();
 
+        if !resize_takes_priority
+            && matches!(
+                self.fsm.state(),
+                ScreenshotState::Selected { drag: None, .. }
+            )
+            && let Some(pt) = self.local_to_annotation_point(lx, ly)
+        {
             // Text tool opens an empty virtual text input box (or re-edits an existing text mark).
             // `window.prevent_default()` + `cx.stop_propagation()` stop the outer root element's
             // `.track_focus(&self.focus_handle)` mouse handler from stealing focus back from Input.
@@ -724,16 +791,10 @@ impl ScreenshotOverlayView {
                 return;
             }
         }
-        let pos = self.local_to_physical(lx, ly);
         if ev.click_count >= 2 {
             self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, cx);
             return;
         }
-        let hit_radius_phys = (HANDLE_HIT_RADIUS_LOGICAL * self.safe_scale()).round() as i32;
-        let hit_handle = self
-            .fsm
-            .active_selection()
-            .and_then(|sel| hit_test_resize_handle(sel, pos, hit_radius_phys));
         self.apply_fsm_input(
             ScreenshotInput::PointerDown {
                 pos,
@@ -792,12 +853,9 @@ impl ScreenshotOverlayView {
             return;
         }
 
-        // Inside the highlight selection, right-click only cancels an unfinished polyline draft.
-        if self.annotations.has_active_polyline_draft() {
-            if self.annotations.cancel_draft() {
-                self.refresh_annotated_preview(window, cx);
-                cx.notify();
-            }
+        if self.annotations.draft.is_some() && self.annotations.cancel_draft() {
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
             cx.stop_propagation();
         }
     }
@@ -854,25 +912,6 @@ impl ScreenshotOverlayView {
                 cx.stop_propagation();
             }
             return;
-        }
-
-        if self.annotations.has_active_polyline_draft() {
-            if key == "enter" {
-                if self.annotations.finish_polyline_draft() {
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-                return;
-            }
-            if key == "escape" {
-                if self.annotations.cancel_draft() {
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
-                cx.stop_propagation();
-                return;
-            }
         }
 
         match key {
@@ -1101,7 +1140,7 @@ impl ScreenshotOverlayView {
                 (x, y + h),
                 (x, mid_y),
             ];
-            for (hx, hy) in coords {
+            for (handle, (hx, hy)) in ResizeHandle::ALL.iter().copied().zip(coords) {
                 els.push(
                     div()
                         .absolute()
@@ -1113,6 +1152,7 @@ impl ScreenshotOverlayView {
                         .bg(rgb(0xFFFFFF))
                         .border_1()
                         .border_color(palette.accent_blue)
+                        .cursor(resize_handle_cursor(handle))
                         .into_any_element(),
                 );
             }
@@ -1252,6 +1292,7 @@ impl ScreenshotOverlayView {
 
         Some(
             div()
+                .id("screenshot-loupe")
                 .absolute()
                 .left(px(card_x))
                 .top(px(card_y))
@@ -1299,6 +1340,7 @@ impl ScreenshotOverlayView {
                         .text_color(hsla(0.0, 0.0, 0.82, 0.85))
                         .child(t!("screenshot.loupe_copy_hint").into_owned()),
                 )
+                .debug_selector(|| "screenshot-loupe".to_owned())
                 .into_any_element(),
         )
     }
@@ -1322,12 +1364,16 @@ impl Render for ScreenshotOverlayView {
             ScreenshotState::Idle => None,
         };
         let is_selected = matches!(state, ScreenshotState::Selected { drag: None, .. });
-        let show_loupe = !is_selected;
-        let canvas_cursor = match self.annotations.tool {
-            AnnotationTool::Text => CursorStyle::IBeam,
-            AnnotationTool::Eraser => CursorStyle::PointingHand,
-            _ => CursorStyle::Crosshair,
+        let hovering_inside_selection = self.screenshot_cursor_context().hovering_inside_selection;
+        let show_loupe = if is_selected {
+            hovering_inside_selection
+                && !self.annotating_active
+                && self.editing_text_id.is_none()
+                && !self.ocr_panel.is_open()
+        } else {
+            !matches!(state, ScreenshotState::Selected { .. })
         };
+        let canvas_cursor = resolve_screenshot_cursor(self.screenshot_cursor_context());
 
         let mut root = div()
             .id("screenshot-overlay-root")

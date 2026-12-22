@@ -118,7 +118,7 @@ ClipboardX 已经具备截图与贴图最核心的一半底层基建，**无需�
 
 ### 5.1 Crate 落位映射表
 
-> 注：未创建的新规划文件省略 `crates/` 前缀以兼容 `crates/cbx-model/tests/axioms/docs_sync.rs` 路径校验；已有文件保留完整 `crates/...` 路径。
+> 注：未创建的新规划文件省略 `crates/` 前缀以兼容 `crates/cbx-model/tests/axioms/docs_sync.rs` 路径校验；已有文件保留完整 crates 路径。
 
 | Crate | 修改的已有文件 | 规划新增文件（尚未创建） | 核心职责 |
 | :--- | :--- | :--- | :--- |

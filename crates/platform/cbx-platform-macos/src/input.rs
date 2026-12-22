@@ -58,6 +58,10 @@ pub const K_CG_EVENT_SUPPRESSION_STATE_SUPPRESSION_INTERVAL: u32 = 0;
 pub const K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG: u32 = 1;
 /// CoreGraphics HID system event source state (`kCGEventSourceStateHIDSystemState = 1`).
 pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+/// macOS System Settings deep link opening Privacy & Security -> Accessibility.
+pub const MACOS_ACCESSIBILITY_PREFS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
 /// Cooldown window throttling consecutive `AXIsProcessTrustedWithOptions` native dialogs.
 pub const ACCESSIBILITY_PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -375,6 +379,19 @@ impl InputBackend for MacosInputBackend {
         }
     }
 
+    fn open_accessibility_permission_settings(&self) -> bool {
+        if ax_cg::is_accessibility_trusted() {
+            return true;
+        }
+        let granted = ax_cg::request_accessibility_trust_prompt();
+        if !granted {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg(MACOS_ACCESSIBILITY_PREFS_URL);
+            let _ = cbx_platform_shared::spawn_detached_shell_command(&mut cmd);
+        }
+        granted
+    }
+
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
@@ -677,5 +694,13 @@ mod tests {
         assert!(!slot.ensure_single_dispatcher());
         drop(new_sub);
         assert!(slot.ensure_single_dispatcher());
+    }
+
+    #[test]
+    fn accessibility_prefs_url_targets_privacy_accessibility_pane() {
+        assert_eq!(
+            MACOS_ACCESSIBILITY_PREFS_URL,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        );
     }
 }

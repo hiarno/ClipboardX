@@ -9,12 +9,12 @@ use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    AnnotationItem, CapturedClipboardEvent, CapturedDisplayFrame, ClipboardPayload, ResizeHandle,
-    RgbColor, ScreenPixelGrid, ScreenRect, SelectionRect,
+    AnnotationItem, AnnotationTool, CapturedClipboardEvent, CapturedDisplayFrame, ClipboardPayload,
+    ResizeHandle, RgbColor, ScreenPixelGrid, ScreenRect, SelectionRect,
 };
 use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
 use cbx_platform_shared::screenshot_ops::{crop_bgra_region, encode_bgra_to_png_bytes};
-use gpui_kit::App;
+use gpui_kit::{App, CursorStyle};
 
 use crate::runtime::worker_supervisor::spawn_tracked_task;
 use crate::runtime::{AppRuntime, UiEvent};
@@ -107,6 +107,65 @@ pub(crate) fn format_color_copy_text(color: RgbColor, rgb_mode: bool) -> String 
         format!("rgb({}, {}, {})", color.r, color.g, color.b)
     } else {
         color.to_hex_uppercase()
+    }
+}
+
+/// Snapshot of overlay interaction state used to pick the matching mouse cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScreenshotCursorContext {
+    pub editing_text: bool,
+    pub tool: AnnotationTool,
+    pub hovered_handle: Option<ResizeHandle>,
+    pub dragging_handle: Option<ResizeHandle>,
+    pub dragging_move: bool,
+    pub dragging_new: bool,
+    pub annotating_active: bool,
+    pub hovering_annotation: bool,
+    pub hovering_inside_selection: bool,
+    pub hovering_arrow_endpoint: bool,
+}
+
+/// Maps a selection resize handle to the matching directional resize cursor.
+pub(crate) const fn resize_handle_cursor(handle: ResizeHandle) -> CursorStyle {
+    match handle {
+        ResizeHandle::TopLeft | ResizeHandle::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeHandle::TopRight | ResizeHandle::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+        ResizeHandle::Top | ResizeHandle::Bottom => CursorStyle::ResizeUpDown,
+        ResizeHandle::Left | ResizeHandle::Right => CursorStyle::ResizeLeftRight,
+    }
+}
+
+/// Resolves the overlay canvas cursor from the current tool, drag, hover, and text-edit state.
+pub(crate) fn resolve_screenshot_cursor(ctx: ScreenshotCursorContext) -> CursorStyle {
+    if ctx.editing_text {
+        return CursorStyle::IBeam;
+    }
+    if let Some(handle) = ctx.dragging_handle {
+        return resize_handle_cursor(handle);
+    }
+    if ctx.dragging_move || ctx.annotating_active {
+        return CursorStyle::ClosedHand;
+    }
+    if ctx.dragging_new {
+        return CursorStyle::Crosshair;
+    }
+    if let Some(handle) = ctx.hovered_handle {
+        return resize_handle_cursor(handle);
+    }
+    if ctx.hovering_arrow_endpoint {
+        return CursorStyle::PointingHand;
+    }
+    match ctx.tool {
+        AnnotationTool::Text => CursorStyle::IBeam,
+        AnnotationTool::Eraser => CursorStyle::PointingHand,
+        AnnotationTool::Select => {
+            if ctx.hovering_annotation || ctx.hovering_inside_selection {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::Crosshair
+            }
+        }
+        _ => CursorStyle::Crosshair,
     }
 }
 
@@ -612,5 +671,107 @@ mod tests {
             Some(ResizeHandle::Left)
         );
         assert_eq!(hit_test_resize_handle(sel, (300, 400), 8), None);
+    }
+
+    #[test]
+    fn resize_handle_cursor_matches_all_eight_directions() {
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::TopLeft),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::BottomRight),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::TopRight),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::BottomLeft),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::Top),
+            CursorStyle::ResizeUpDown
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::Bottom),
+            CursorStyle::ResizeUpDown
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::Left),
+            CursorStyle::ResizeLeftRight
+        );
+        assert_eq!(
+            resize_handle_cursor(ResizeHandle::Right),
+            CursorStyle::ResizeLeftRight
+        );
+    }
+
+    #[test]
+    fn resolve_screenshot_cursor_tracks_edit_resize_select_and_drag_states() {
+        let idle = ScreenshotCursorContext {
+            editing_text: false,
+            tool: AnnotationTool::Select,
+            hovered_handle: None,
+            dragging_handle: None,
+            dragging_move: false,
+            dragging_new: false,
+            annotating_active: false,
+            hovering_annotation: false,
+            hovering_inside_selection: false,
+            hovering_arrow_endpoint: false,
+        };
+        assert_eq!(resolve_screenshot_cursor(idle), CursorStyle::Crosshair);
+
+        let editing = ScreenshotCursorContext {
+            editing_text: true,
+            tool: AnnotationTool::Text,
+            ..idle
+        };
+        assert_eq!(resolve_screenshot_cursor(editing), CursorStyle::IBeam);
+
+        let hover_handle = ScreenshotCursorContext {
+            hovered_handle: Some(ResizeHandle::Right),
+            hovering_inside_selection: true,
+            ..idle
+        };
+        assert_eq!(
+            resolve_screenshot_cursor(hover_handle),
+            CursorStyle::ResizeLeftRight
+        );
+
+        let dragging_handle = ScreenshotCursorContext {
+            dragging_handle: Some(ResizeHandle::BottomLeft),
+            ..idle
+        };
+        assert_eq!(
+            resolve_screenshot_cursor(dragging_handle),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+
+        let selected_hover = ScreenshotCursorContext {
+            hovering_inside_selection: true,
+            ..idle
+        };
+        assert_eq!(
+            resolve_screenshot_cursor(selected_hover),
+            CursorStyle::OpenHand
+        );
+
+        let moving = ScreenshotCursorContext {
+            dragging_move: true,
+            hovering_inside_selection: true,
+            ..idle
+        };
+        assert_eq!(resolve_screenshot_cursor(moving), CursorStyle::ClosedHand);
+
+        let text_tool = ScreenshotCursorContext {
+            tool: AnnotationTool::Text,
+            hovering_inside_selection: true,
+            ..idle
+        };
+        assert_eq!(resolve_screenshot_cursor(text_tool), CursorStyle::IBeam);
     }
 }

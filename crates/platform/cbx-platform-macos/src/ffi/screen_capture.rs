@@ -7,6 +7,10 @@ use cbx_model::{ScreenRect, ScreenWindowRect};
 
 use super::cocoa_display::CocoaMultiDisplaySpace;
 
+/// macOS System Settings deep link opening Privacy & Security -> Screen & System Audio Recording.
+pub(crate) const MACOS_SCREEN_CAPTURE_PREFS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
 /// Minimum logical width and height (in Cocoa points) required for a window to participate in
 /// hover-snap targeting.
 pub(crate) const MIN_SNAP_WINDOW_DIM_PTS: f64 = 16.0;
@@ -635,8 +639,15 @@ mod native {
     }
 
     pub(super) fn request_screen_capture_access() -> bool {
-        // SAFETY: `CGRequestScreenCaptureAccess` queries and requests macOS Screen Recording access.
-        unsafe { CGRequestScreenCaptureAccess() }
+        // SAFETY: `CGRequestScreenCaptureAccess` registers the app in macOS TCC Screen Recording
+        // and displays the native system prompt when first requested.
+        let granted = unsafe { CGRequestScreenCaptureAccess() };
+        if !granted {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg(super::MACOS_SCREEN_CAPTURE_PREFS_URL);
+            let _ = cbx_platform_shared::spawn_detached_shell_command(&mut cmd);
+        }
+        granted
     }
 
     /// Converts a `CGImageRef` into tightly packed top-down 32-bit `BGRA8888` (`[B, G, R, A]`)
@@ -1196,6 +1207,14 @@ mod tests {
         assert_eq!(
             select_capture_strategy(false),
             ScreenCaptureStrategy::CoreGraphicsFallback
+        );
+    }
+
+    #[test]
+    fn screen_capture_prefs_url_targets_privacy_screen_capture_pane() {
+        assert_eq!(
+            MACOS_SCREEN_CAPTURE_PREFS_URL,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         );
     }
 }

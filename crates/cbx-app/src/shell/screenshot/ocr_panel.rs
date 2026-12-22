@@ -224,7 +224,7 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
-    pub(super) fn copy_ocr_panel_text(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn copy_ocr_panel_text(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let selected = selected_textarea_snippet(&self.ocr_panel.textarea, cx);
         let text = match selected {
             Some(sel) if !sel.is_empty() => sel,
@@ -254,8 +254,7 @@ impl ScreenshotOverlayView {
         self.runtime.event_sink().notify_ui(UiEvent::HistoryUpdated);
         self.runtime
             .push_toast(t!("screenshot.ocr_copied_toast").into_owned());
-        self.ocr_panel.copied_feedback = true;
-        cx.notify();
+        self.trigger_cancel(window, cx);
     }
 
     pub(super) fn render_ocr_panel(
@@ -427,9 +426,9 @@ impl ScreenshotOverlayView {
                             .justify_center()
                             .gap(px(5.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if has_copyable_text {
-                                    this.copy_ocr_panel_text(cx);
+                                    this.copy_ocr_panel_text(window, cx);
                                 }
                                 cx.stop_propagation();
                             }))
