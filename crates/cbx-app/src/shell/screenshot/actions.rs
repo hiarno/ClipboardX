@@ -85,26 +85,76 @@ pub(crate) fn crop_and_preprocess_for_ocr(
     })
 }
 
-/// Samples a `(2 * radius + 1)` square pixel grid around `(local_x, local_y)` (logical coordinates
-/// inside `frame`) directly from the frozen BGRA buffer.
-pub(crate) fn sample_loupe_grid(
-    frame: &CapturedDisplayFrame,
+/// Crops `local_phys_rect` out of a tightly packed top-down 32-bit BGRA slice without requiring
+/// an owned `CapturedDisplayFrame` copy.
+pub(crate) fn crop_bgra_from_slice(
+    width_px: u32,
+    height_px: u32,
+    bgra_bytes: &[u8],
+    local_phys_rect: SelectionRect,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width_px == 0 || height_px == 0 || local_phys_rect.is_empty() {
+        return None;
+    }
+    let fw = i64::from(width_px);
+    let fh = i64::from(height_px);
+    let sl = i64::from(local_phys_rect.x);
+    let st = i64::from(local_phys_rect.y);
+    let sr = sl.checked_add(i64::from(local_phys_rect.width))?;
+    let sb = st.checked_add(i64::from(local_phys_rect.height))?;
+    let cl = sl.max(0);
+    let ct = st.max(0);
+    let cr = sr.min(fw);
+    let cb = sb.min(fh);
+    if cr <= cl || cb <= ct {
+        return None;
+    }
+    let out_w_u32 = u32::try_from(cr - cl).ok()?;
+    let out_h_u32 = u32::try_from(cb - ct).ok()?;
+    let out_w = usize::try_from(out_w_u32).ok()?;
+    let out_h = usize::try_from(out_h_u32).ok()?;
+    let src_stride = usize::try_from(width_px).ok()?.checked_mul(4)?;
+    let dst_row_bytes = out_w.checked_mul(4)?;
+    let out_total_bytes = dst_row_bytes.checked_mul(out_h)?;
+    let start_col_bytes = usize::try_from(cl).ok()?.checked_mul(4)?;
+    let start_row = usize::try_from(ct).ok()?;
+
+    let mut cropped = Vec::with_capacity(out_total_bytes);
+    for row_idx in 0..out_h {
+        let src_row = start_row.checked_add(row_idx)?;
+        let row_offset = src_row
+            .checked_mul(src_stride)?
+            .checked_add(start_col_bytes)?;
+        let row_end = row_offset.checked_add(dst_row_bytes)?;
+        let slice = bgra_bytes.get(row_offset..row_end)?;
+        cropped.extend_from_slice(slice);
+    }
+    Some((out_w_u32, out_h_u32, cropped))
+}
+
+/// Samples a `(2 * radius + 1)` square pixel grid around `(local_x, local_y)` directly from a
+/// read-only BGRA8888 slice (zero framebuffer cloning).
+pub(crate) fn sample_loupe_grid_from_slice(
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f32,
+    bgra_bytes: &[u8],
     local_x: f32,
     local_y: f32,
     radius: u32,
 ) -> Option<(ScreenPixelGrid, RgbColor)> {
-    if frame.width_px == 0 || frame.height_px == 0 {
+    if width_px == 0 || height_px == 0 {
         return None;
     }
-    let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
-        frame.scale_factor
+    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
     } else {
         1.0
     };
     let cx = (local_x * scale).round() as i32;
     let cy = (local_y * scale).round() as i32;
-    let max_x = frame.width_px.saturating_sub(1) as i32;
-    let max_y = frame.height_px.saturating_sub(1) as i32;
+    let max_x = width_px.saturating_sub(1) as i32;
+    let max_y = height_px.saturating_sub(1) as i32;
     let r_usize = radius as usize;
     let side = r_usize.saturating_mul(2).saturating_add(1);
     let mut pixels = Vec::with_capacity(side.saturating_mul(side));
@@ -115,10 +165,10 @@ pub(crate) fn sample_loupe_grid(
         for dx in -(radius as i32)..=(radius as i32) {
             let px = cx.saturating_add(dx).clamp(0, max_x) as usize;
             let idx = py
-                .saturating_mul(frame.width_px as usize)
+                .saturating_mul(width_px as usize)
                 .saturating_add(px)
                 .saturating_mul(4);
-            let color = match frame.bgra_bytes.get(idx..idx.saturating_add(3)) {
+            let color = match bgra_bytes.get(idx..idx.saturating_add(3)) {
                 Some([b, g, r]) => RgbColor::new(*r, *g, *b),
                 _ => RgbColor::new(0, 0, 0),
             };

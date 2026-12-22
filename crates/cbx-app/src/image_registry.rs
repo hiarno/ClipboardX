@@ -123,6 +123,15 @@ impl CachedGpuImage {
         Some(Self::Render(Arc::new(RenderImage::new([Frame::new(rgba)]))))
     }
 
+    /// Returns a zero-copy read-only slice of the underlying BGRA8888 pixel buffer for
+    /// [`Self::Render`] handles, avoiding redundant multi-megabyte framebuffer clones.
+    pub fn as_bgra_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Render(render_img) => render_img.as_bytes(0),
+            Self::Encoded(_) => None,
+        }
+    }
+
     /// Returns `true` when both handles point to the exact same underlying image allocation.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {

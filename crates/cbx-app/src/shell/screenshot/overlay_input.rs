@@ -11,7 +11,7 @@ use gpui_kit::{
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::shell::screenshot::actions::{
-    accumulate_wheel_steps, format_color_copy_text, hit_test_resize_handle, sample_loupe_grid,
+    accumulate_wheel_steps, format_color_copy_text, hit_test_resize_handle,
 };
 use crate::shell::screenshot::overlay_view::{
     HANDLE_HIT_RADIUS_LOGICAL, ScreenshotOutcome, ScreenshotOverlayView,
@@ -37,7 +37,7 @@ impl ScreenshotOverlayView {
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
             self.annotations.pointer_move(pt);
-            self.refresh_annotated_preview(window, cx);
+            self.refresh_annotated_preview_throttled(window, cx);
             cx.notify();
             return;
         }
@@ -371,7 +371,7 @@ impl ScreenshotOverlayView {
             "c" | "C" if !primary_mod => {
                 if let Some((lx, ly)) = self.cursor_local
                     && let Some((_, center)) =
-                        sample_loupe_grid(&self.frame, lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)
+                        self.sample_loupe_at(lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)
                 {
                     let text = format_color_copy_text(center, self.rgb_mode);
                     self.emit_outcome(ScreenshotOutcome::ColorPicked { text });

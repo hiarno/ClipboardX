@@ -7,13 +7,13 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
-    ScreenWindowRect, ScreenshotAction, SelectionRect,
+    RgbColor, ScreenPixelGrid, ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
 use cbx_platform_shared::annotation_raster::composite_annotations_for_preview_excluding;
-use cbx_platform_shared::screenshot_ops::crop_bgra_region;
 use cbx_shell_fsm::{
     AnnotationFsm, ScreenshotEffect, ScreenshotFsm, ScreenshotInput, ScreenshotState,
     SelectionDragOp,
@@ -30,7 +30,8 @@ use crate::focus_driver::{focus_raw_handle, focus_textarea};
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    ScreenshotCursorContext, hit_test_resize_handle, resolve_screenshot_cursor,
+    ScreenshotCursorContext, crop_bgra_from_slice, hit_test_resize_handle,
+    resolve_screenshot_cursor, sample_loupe_grid_from_slice,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
 
@@ -97,12 +98,26 @@ pub(crate) enum ScreenshotOutcome {
     Cancelled,
 }
 
+const ANNOTATION_DRAG_PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
+
+struct AnnotationBaseCache {
+    local_rect: SelectionRect,
+    committed_items: Vec<AnnotationItem>,
+    selected_id: Option<u64>,
+    editing_text_id: Option<u64>,
+    width: u32,
+    height: u32,
+    base_bgra: Vec<u8>,
+}
+
 /// Interactive fullscreen selection overlay bound to one [`CapturedDisplayFrame`].
 pub(crate) struct ScreenshotOverlayView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) frame: Arc<CapturedDisplayFrame>,
     gpu_image: Option<CachedGpuImage>,
     annotated_preview: Option<CachedGpuImage>,
+    annotation_base_cache: Option<AnnotationBaseCache>,
+    last_annotation_preview_at: Option<Instant>,
     pub(super) annotations: AnnotationFsm,
     pub(super) shape_mode: ShapeSubTool,
     pub(super) arrow_mode: ArrowSubTool,
@@ -130,6 +145,7 @@ impl Focusable for ScreenshotOverlayView {
 }
 
 impl ScreenshotOverlayView {
+    #[cfg(test)]
     pub(crate) fn new(
         runtime: Rc<AppRuntime>,
         frame: Arc<CapturedDisplayFrame>,
@@ -143,6 +159,29 @@ impl ScreenshotOverlayView {
             frame.height_px,
             frame.bgra_bytes.clone(),
         );
+        Self::new_with_gpu_image(
+            runtime,
+            frame,
+            gpu_image,
+            window_rects,
+            on_outcome,
+            window,
+            cx,
+        )
+    }
+
+    /// Zero-copy constructor taking ownership of a pre-built [`CachedGpuImage`] whose internal
+    /// BGRA buffer serves both GPU presentation and read-only loupe/crop queries without cloning
+    /// the full-display framebuffer.
+    pub(crate) fn new_with_gpu_image(
+        runtime: Rc<AppRuntime>,
+        frame: Arc<CapturedDisplayFrame>,
+        gpu_image: Option<CachedGpuImage>,
+        window_rects: Vec<ScreenWindowRect>,
+        on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let mut fsm = ScreenshotFsm::new();
         let _ = fsm.transition(ScreenshotInput::StartSession {
             display_bounds: frame.bounds,
@@ -182,6 +221,8 @@ impl ScreenshotOverlayView {
             frame,
             gpu_image,
             annotated_preview: None,
+            annotation_base_cache: None,
+            last_annotation_preview_at: None,
             annotations: AnnotationFsm::new(),
             shape_mode: ShapeSubTool::Rect,
             arrow_mode: ArrowSubTool::TaperedNumbered,
@@ -217,6 +258,92 @@ impl ScreenshotOverlayView {
         }
     }
 
+    /// Zero-copy read-only view over the frozen display BGRA8888 pixels.
+    pub(super) fn frame_bgra_slice(&self) -> &[u8] {
+        if !self.frame.bgra_bytes.is_empty() {
+            &self.frame.bgra_bytes
+        } else {
+            self.gpu_image
+                .as_ref()
+                .and_then(CachedGpuImage::as_bgra_bytes)
+                .unwrap_or(&[])
+        }
+    }
+
+    /// Samples the live pixel loupe directly from the zero-copy display buffer.
+    pub(super) fn sample_loupe_at(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        radius: u32,
+    ) -> Option<(ScreenPixelGrid, RgbColor)> {
+        sample_loupe_grid_from_slice(
+            self.frame.width_px,
+            self.frame.height_px,
+            self.frame.scale_factor,
+            self.frame_bgra_slice(),
+            local_x,
+            local_y,
+            radius,
+        )
+    }
+
+    /// Materializes a compact [`CapturedDisplayFrame`] scoped strictly to `selection` when the
+    /// full-screen buffer lives inside `gpu_image` (zero full-display clone on commit or OCR).
+    pub(super) fn snapshot_frame_for_selection(
+        &self,
+        selection: SelectionRect,
+    ) -> Arc<CapturedDisplayFrame> {
+        if !self.frame.bgra_bytes.is_empty() {
+            return Arc::clone(&self.frame);
+        }
+        let local_rect = SelectionRect::new(
+            selection.x.saturating_sub(self.frame.bounds.0),
+            selection.y.saturating_sub(self.frame.bounds.1),
+            selection.width,
+            selection.height,
+        );
+        let Some((cw, ch, cropped)) = crop_bgra_from_slice(
+            self.frame.width_px,
+            self.frame.height_px,
+            self.frame_bgra_slice(),
+            local_rect,
+        ) else {
+            return Arc::clone(&self.frame);
+        };
+        let scale = self.safe_scale();
+        Arc::new(CapturedDisplayFrame {
+            display_id: self.frame.display_id,
+            bounds: (
+                selection.x,
+                selection.y,
+                selection.x.saturating_add(cw as i32),
+                selection.y.saturating_add(ch as i32),
+            ),
+            logical_width: cw as f32 / scale,
+            logical_height: ch as f32 / scale,
+            scale_factor: self.frame.scale_factor,
+            width_px: cw,
+            height_px: ch,
+            bgra_bytes: cropped,
+        })
+    }
+
+    /// Throttled preview update for high-frequency pointer drag (`~60fps` cap) while reusing the
+    /// cached committed-annotation base layer so prior heavy marks (mosaic/blur) are not re-rasterized.
+    pub(super) fn refresh_annotated_preview_throttled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(last) = self.last_annotation_preview_at
+            && last.elapsed() < ANNOTATION_DRAG_PREVIEW_INTERVAL
+        {
+            return;
+        }
+        self.refresh_annotated_preview(window, cx);
+    }
+
     pub(super) fn refresh_annotated_preview(
         &mut self,
         window: &mut Window,
@@ -228,6 +355,7 @@ impl ScreenshotOverlayView {
         let marks = self.annotations.all_items();
         let has_visible_marks = marks.iter().any(|it| self.editing_text_id != Some(it.id));
         if !has_visible_marks {
+            self.annotation_base_cache = None;
             if let Some(old) = self.annotated_preview.take() {
                 release_gpu_image(old, Some(window), cx);
             }
@@ -239,18 +367,63 @@ impl ScreenshotOverlayView {
             sel.width,
             sel.height,
         );
-        let Some((cw, ch, cropped)) = crop_bgra_region(&self.frame, local_rect) else {
+
+        let cache_hit = self.annotation_base_cache.as_ref().is_some_and(|c| {
+            c.local_rect == local_rect
+                && c.selected_id == self.annotations.selected_id
+                && c.editing_text_id == self.editing_text_id
+                && c.committed_items == self.annotations.items
+        });
+        if !cache_hit {
+            let Some((cw, ch, cropped)) = crop_bgra_from_slice(
+                self.frame.width_px,
+                self.frame.height_px,
+                self.frame_bgra_slice(),
+                local_rect,
+            ) else {
+                return;
+            };
+            let base_bgra = if self.annotations.items.is_empty() {
+                cropped
+            } else {
+                composite_annotations_for_preview_excluding(
+                    cw,
+                    ch,
+                    &cropped,
+                    &self.annotations.items,
+                    self.annotations.selected_id,
+                    self.editing_text_id,
+                )
+            };
+            self.annotation_base_cache = Some(AnnotationBaseCache {
+                local_rect,
+                committed_items: self.annotations.items.clone(),
+                selected_id: self.annotations.selected_id,
+                editing_text_id: self.editing_text_id,
+                width: cw,
+                height: ch,
+                base_bgra,
+            });
+        }
+
+        let Some(ref cache) = self.annotation_base_cache else {
             return;
         };
-        let composited = composite_annotations_for_preview_excluding(
-            cw,
-            ch,
-            &cropped,
-            &marks,
-            self.annotations.selected_id,
-            self.editing_text_id,
-        );
-        if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
+        let composited = if let Some(ref draft) = self.annotations.draft {
+            composite_annotations_for_preview_excluding(
+                cache.width,
+                cache.height,
+                &cache.base_bgra,
+                std::slice::from_ref(draft),
+                self.annotations.selected_id,
+                self.editing_text_id,
+            )
+        } else {
+            cache.base_bgra.clone()
+        };
+
+        self.last_annotation_preview_at = Some(Instant::now());
+        if let Some(next) = CachedGpuImage::from_bgra_image(cache.width, cache.height, composited)
             && let Some(old) = self.annotated_preview.replace(next)
         {
             release_gpu_image(old, Some(window), cx);
@@ -730,10 +903,11 @@ impl ScreenshotOverlayView {
         match effect {
             ScreenshotEffect::None => {}
             ScreenshotEffect::Commit { action, selection } => {
+                let commit_frame = self.snapshot_frame_for_selection(selection);
                 self.emit_outcome(ScreenshotOutcome::Commit {
                     action,
                     selection,
-                    frame: Arc::clone(&self.frame),
+                    frame: commit_frame,
                     annotations: self.annotations.items.clone(),
                 });
             }

@@ -24,6 +24,7 @@ use gpui_kit::{
     point, px, size,
 };
 
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, extract_native_window_handle, live_capabilities,
     mount_borderless_window_root, resolve_window_role_app_id,
@@ -36,6 +37,7 @@ use self::actions::{
 pub(crate) use self::overlay_view::{ScreenshotOutcome, ScreenshotOverlayView};
 
 /// Shared launch parameters across all per-display screenshot overlay windows in one session.
+#[derive(Clone)]
 struct OverlayLaunchContext {
     window_rects: Vec<cbx_model::ScreenWindowRect>,
     compositor: &'static str,
@@ -93,14 +95,19 @@ impl ShellController {
         self.close_external_context_menu(cx);
         self.close_tray_menu(cx);
 
-        let mut frames = self.runtime.platform.display.capture_all_displays(true);
+        let display = Arc::clone(&self.runtime.platform.display);
+        let (mut frames, window_rects) = std::thread::scope(|scope| {
+            let rects_handle = scope.spawn(|| display.visible_window_rects(true));
+            let captured = display.capture_all_displays(true);
+            let rects = rects_handle.join().unwrap_or_default();
+            (captured, rects)
+        });
         if frames.is_empty() {
             tracing::warn!("capture_all_displays returned zero frames");
             self.runtime
                 .push_toast(crate::t!("screenshot.capture_empty_toast").into_owned());
             return;
         }
-        let window_rects = self.runtime.platform.display.visible_window_rects(true);
 
         self.screenshot_opening = true;
         let session_gen = self.screenshot_session_gen.get().wrapping_add(1);
@@ -130,19 +137,51 @@ impl ShellController {
             session_gen,
             pending_count,
         };
-        for (idx, raw_frame) in frames.into_iter().enumerate() {
-            let frame = Arc::new(raw_frame);
-            self.open_single_display_overlay(frame, &launch, idx == 0, cx);
+        let mut frame_iter = frames.into_iter();
+        if let Some(primary_frame) = frame_iter.next() {
+            self.open_single_display_overlay(primary_frame, &launch, true, cx);
+        }
+        let secondary_frames: Vec<CapturedDisplayFrame> = frame_iter.collect();
+        if !secondary_frames.is_empty() {
+            let weak_ctrl = self.weak_self.clone();
+            let deferred_launch = launch.clone();
+            cx.defer(move |cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                if shell.screenshot_session_gen.get() != deferred_launch.session_gen {
+                    let remaining = deferred_launch
+                        .pending_count
+                        .get()
+                        .saturating_sub(secondary_frames.len());
+                    deferred_launch.pending_count.set(remaining);
+                    if remaining == 0 {
+                        shell.screenshot_opening = false;
+                    }
+                    return;
+                }
+                for raw_frame in secondary_frames {
+                    shell.open_single_display_overlay(raw_frame, &deferred_launch, false, cx);
+                }
+            });
         }
     }
 
     fn open_single_display_overlay(
         &mut self,
-        frame: Arc<CapturedDisplayFrame>,
+        mut raw_frame: CapturedDisplayFrame,
         launch: &OverlayLaunchContext,
         focus_this_display: bool,
         cx: &mut App,
     ) {
+        let bgra = std::mem::take(&mut raw_frame.bgra_bytes);
+        let gpu_image = if bgra.is_empty() {
+            None
+        } else {
+            CachedGpuImage::from_bgra_image(raw_frame.width_px, raw_frame.height_px, bgra)
+        };
+        let frame = Arc::new(raw_frame);
         let window_rects = launch.window_rects.clone();
         let compositor = launch.compositor;
         let session_gen = launch.session_gen;
@@ -202,7 +241,15 @@ impl ShellController {
                 wake();
             });
             let view = cx.new(|cx| {
-                ScreenshotOverlayView::new(runtime, frame, window_rects, on_outcome, window, cx)
+                ScreenshotOverlayView::new_with_gpu_image(
+                    runtime,
+                    frame,
+                    gpu_image,
+                    window_rects,
+                    on_outcome,
+                    window,
+                    cx,
+                )
             });
             *built_view_writer.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, 0.0, window, cx)

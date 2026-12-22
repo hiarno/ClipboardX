@@ -11,7 +11,7 @@ use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, ScrollEvent, div, h
 
 use crate::shell::screenshot::actions::{
     compute_loupe_card_origin, compute_virtual_text_box_metrics, format_color_copy_text,
-    render_dim_mask_quads, resize_handle_cursor, sample_loupe_grid,
+    render_dim_mask_quads, resize_handle_cursor,
 };
 use crate::shell::screenshot::overlay_view::ScreenshotOverlayView;
 use crate::t;
@@ -214,8 +214,7 @@ impl ScreenshotOverlayView {
 
     pub(super) fn render_loupe(&self, disp_w: f32, disp_h: f32) -> Option<AnyElement> {
         let (lx, ly) = self.cursor_local?;
-        let (grid, center) =
-            sample_loupe_grid(&self.frame, lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)?;
+        let (grid, center) = self.sample_loupe_at(lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)?;
         let side = grid.side_len as usize;
         let center_idx = side / 2;
 

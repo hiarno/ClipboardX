@@ -180,7 +180,7 @@ mod native {
     use std::ffi::{c_char, c_void};
     use std::ptr::{null, null_mut};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use cbx_model::{CapturedDisplayFrame, ScreenWindowRect};
 
@@ -215,8 +215,16 @@ mod native {
     const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
     const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
     const SCK_COMPLETION_TIMEOUT: Duration = Duration::from_secs(4);
+    const SCK_CONTENT_CACHE_TTL: Duration = Duration::from_secs(15);
+
+    struct CachedSckContent {
+        content: ObjcOwnedGuard,
+        display_ids: Vec<u32>,
+        fetched_at: Instant,
+    }
 
     static SCK_FRAMEWORK_LOADED: OnceLock<bool> = OnceLock::new();
+    static SCK_CONTENT_CACHE: OnceLock<Mutex<Option<CachedSckContent>>> = OnceLock::new();
 
     #[cfg_attr(target_vendor = "apple", link(name = "System"))]
     unsafe extern "C" {
@@ -831,6 +839,52 @@ mod native {
         slot.wait_timeout(SCK_COMPLETION_TIMEOUT)
     }
 
+    fn sck_content_cache() -> &'static Mutex<Option<CachedSckContent>> {
+        SCK_CONTENT_CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn invalidate_sck_content_cache() {
+        let mut guard = match sck_content_cache().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
+
+    fn fetch_shareable_content_cached(
+        active_display_ids: &[u32],
+    ) -> (Option<ObjcOwnedGuard>, bool) {
+        {
+            let guard = match sck_content_cache().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(ref cached) = *guard
+                && cached.fetched_at.elapsed() < SCK_CONTENT_CACHE_TTL
+                && cached.display_ids == active_display_ids
+                && let Some(retained) = ObjcOwnedGuard::retain(cached.content.as_ptr())
+            {
+                return (Some(retained), true);
+            }
+        }
+
+        let Some(fresh) = fetch_shareable_content() else {
+            return (None, false);
+        };
+        if let Some(for_cache) = ObjcOwnedGuard::retain(fresh.as_ptr()) {
+            let mut guard = match sck_content_cache().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = Some(CachedSckContent {
+                content: for_cache,
+                display_ids: active_display_ids.to_vec(),
+                fetched_at: Instant::now(),
+            });
+        }
+        (Some(fresh), false)
+    }
+
     fn start_capture_display_with_sck(
         content: &ObjcOwnedGuard,
         target: &DisplayCaptureTarget,
@@ -961,10 +1015,12 @@ mod native {
         }
 
         let strategy = select_capture_strategy(is_sc_screenshot_manager_available());
-        let sck_content = if strategy == ScreenCaptureStrategy::ScreenCaptureKit {
-            fetch_shareable_content()
+        let active_display_ids: Vec<u32> = targets.iter().map(|t| t.display_id).collect();
+        let (sck_content, used_cached_sck) = if strategy == ScreenCaptureStrategy::ScreenCaptureKit
+        {
+            fetch_shareable_content_cached(&active_display_ids)
         } else {
-            None
+            (None, false)
         };
 
         let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
@@ -1012,16 +1068,24 @@ mod native {
             })
             .collect();
 
+        let mut sck_succeeded = 0usize;
         let captured_images: Vec<(DisplayCaptureTarget, CgImageGuard)> = targets
             .into_iter()
             .zip(pending_slots)
             .filter_map(|(target, slot)| {
-                let image = slot
-                    .and_then(|s| s.wait_timeout(SCK_COMPLETION_TIMEOUT))
-                    .or_else(|| capture_display_with_cg_fallback(target.display_id))?;
+                let image = match slot.and_then(|s| s.wait_timeout(SCK_COMPLETION_TIMEOUT)) {
+                    Some(img) => {
+                        sck_succeeded += 1;
+                        img
+                    }
+                    None => capture_display_with_cg_fallback(target.display_id)?,
+                };
                 Some((target, image))
             })
             .collect();
+        if used_cached_sck && sck_succeeded == 0 {
+            invalidate_sck_content_cache();
+        }
 
         if captured_images.len() <= 1 {
             return captured_images
