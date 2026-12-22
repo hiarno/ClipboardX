@@ -1475,14 +1475,10 @@ impl Render for ScreenshotOverlayView {
             }
         }
 
-        if is_selected
-            && let Some(sel) = active_rect
-            && let Some(text_box) = self.render_virtual_text_input_box(sel, &palette, cx)
-        {
-            root = root.child(text_box);
-        }
-
         if is_selected && let Some(sel) = active_rect {
+            if let Some(text_box) = self.render_virtual_text_input_box(sel, &palette, cx) {
+                root = root.child(text_box);
+            }
             if let Some(ocr_overlay) = self.render_ocr_image_overlay(sel, &palette, cx) {
                 root = root.child(ocr_overlay);
             }
