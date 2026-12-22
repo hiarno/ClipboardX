@@ -37,6 +37,28 @@ pub(crate) fn finalize_vision_blocks(blocks: Vec<OcrTextBlock>) -> (String, Vec<
     (full_text, cleaned)
 }
 
+/// Appends detected barcode / QR code observations into `text_blocks`, skipping empty payloads
+/// and payloads already verbatim present in an existing recognized text block.
+pub(crate) fn merge_barcode_blocks(
+    mut text_blocks: Vec<OcrTextBlock>,
+    barcode_blocks: Vec<OcrTextBlock>,
+) -> Vec<OcrTextBlock> {
+    for barcode in barcode_blocks {
+        let payload = barcode.text.trim();
+        if payload.is_empty() {
+            continue;
+        }
+        let already_present = text_blocks.iter().any(|existing| {
+            let existing_trimmed = existing.text.trim();
+            existing_trimmed == payload || existing_trimmed.contains(payload)
+        });
+        if !already_present {
+            text_blocks.push(barcode);
+        }
+    }
+    text_blocks
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::ffi::c_void;
@@ -45,12 +67,13 @@ mod native {
     use cbx_model::{OcrError, OcrRecognitionOptions, OcrTextBlock};
 
     use super::{
-        finalize_vision_blocks, ocr_block_from_bottom_left, resolve_vision_recognition_languages,
+        finalize_vision_blocks, merge_barcode_blocks, ocr_block_from_bottom_left,
+        resolve_vision_recognition_languages,
     };
     use crate::ffi::objc::{
-        AutoreleasePool, cls, is_nsarray_instance, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize,
-        msg_rect0, msg_usize0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
-        nsstring_to_rust_trimmed, rust_to_nsstring, sel, slice_to_nsdata,
+        AutoreleasePool, cls, is_nsarray_instance, msg_ptr0, msg_ptr1_usize, msg_rect0, msg_usize0,
+        msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr, nsstring_to_rust_trimmed,
+        rust_to_nsstring, sel, slice_to_nsdata,
     };
     use crate::ffi::objc_abi::ObjcBool;
 
@@ -209,11 +232,23 @@ mod native {
             }
             let handler = OwnedObjc(handler_raw);
 
-            let requests = msg_ptr1_ptr(cls(c"NSArray"), sel(c"arrayWithObject:"), req.0);
+            let barcode_req_cls = cls(c"VNDetectBarcodesRequest");
+            let barcode_req = if !barcode_req_cls.is_null() {
+                let raw = msg_ptr0(msg_ptr0(barcode_req_cls, sel(c"alloc")), sel(c"init"));
+                (!raw.is_null()).then_some(OwnedObjc(raw))
+            } else {
+                None
+            };
+
+            let requests = msg_ptr0(cls(c"NSMutableArray"), sel(c"array"));
             if requests.is_null() {
                 return Err(OcrError::Inference(
                     "failed to build Vision request NSArray".to_owned(),
                 ));
+            }
+            msg_void1_ptr(requests, sel(c"addObject:"), req.0);
+            if let Some(ref b_req) = barcode_req {
+                msg_void1_ptr(requests, sel(c"addObject:"), b_req.0);
             }
 
             let mut err_ptr: *mut c_void = null_mut();
@@ -228,49 +263,83 @@ mod native {
                 return Err(OcrError::Inference(format!("Vision OCR failed: {desc}")));
             }
 
-            let results = msg_ptr0(req.0, sel(c"results"));
-            if !is_nsarray_instance(results) {
-                return Ok((String::new(), Vec::new()));
-            }
-
-            let count = msg_usize0(results, sel(c"count"));
             let obj_at_sel = sel(c"objectAtIndex:");
             let top_cand_sel = sel(c"topCandidates:");
             let string_sel = sel(c"string");
             let conf_sel = sel(c"confidence");
             let bbox_sel = sel(c"boundingBox");
 
-            let mut blocks = Vec::with_capacity(count);
-            for idx in 0..count {
-                let obs = msg_ptr1_usize(results, obj_at_sel, idx);
-                if obs.is_null() {
-                    continue;
+            let mut blocks = Vec::new();
+            let results = msg_ptr0(req.0, sel(c"results"));
+            if is_nsarray_instance(results) {
+                let count = msg_usize0(results, sel(c"count"));
+                blocks.reserve(count);
+                for idx in 0..count {
+                    let obs = msg_ptr1_usize(results, obj_at_sel, idx);
+                    if obs.is_null() {
+                        continue;
+                    }
+                    let candidates = msg_ptr1_usize(obs, top_cand_sel, 1);
+                    if !is_nsarray_instance(candidates)
+                        || msg_usize0(candidates, sel(c"count")) == 0
+                    {
+                        continue;
+                    }
+                    let top = msg_ptr1_usize(candidates, obj_at_sel, 0);
+                    if top.is_null() {
+                        continue;
+                    }
+                    let ns_text = msg_ptr0(top, string_sel);
+                    let Some(text) = nsstring_to_rust_trimmed(ns_text) else {
+                        continue;
+                    };
+                    let confidence = msg_f32_0(top, conf_sel);
+                    let bbox = msg_rect0(obs, bbox_sel);
+                    blocks.push(ocr_block_from_bottom_left(
+                        text,
+                        bbox.origin.x,
+                        bbox.origin.y,
+                        bbox.size.width,
+                        bbox.size.height,
+                        confidence,
+                    ));
                 }
-                let candidates = msg_ptr1_usize(obs, top_cand_sel, 1);
-                if !is_nsarray_instance(candidates) || msg_usize0(candidates, sel(c"count")) == 0 {
-                    continue;
-                }
-                let top = msg_ptr1_usize(candidates, obj_at_sel, 0);
-                if top.is_null() {
-                    continue;
-                }
-                let ns_text = msg_ptr0(top, string_sel);
-                let Some(text) = nsstring_to_rust_trimmed(ns_text) else {
-                    continue;
-                };
-                let confidence = msg_f32_0(top, conf_sel);
-                let bbox = msg_rect0(obs, bbox_sel);
-                blocks.push(ocr_block_from_bottom_left(
-                    text,
-                    bbox.origin.x,
-                    bbox.origin.y,
-                    bbox.size.width,
-                    bbox.size.height,
-                    confidence,
-                ));
             }
 
-            Ok(finalize_vision_blocks(blocks))
+            let mut barcode_blocks = Vec::new();
+            if let Some(ref b_req) = barcode_req {
+                let b_results = msg_ptr0(b_req.0, sel(c"results"));
+                if is_nsarray_instance(b_results) {
+                    let b_count = msg_usize0(b_results, sel(c"count"));
+                    let payload_sel = sel(c"payloadStringValue");
+                    for idx in 0..b_count {
+                        let obs = msg_ptr1_usize(b_results, obj_at_sel, idx);
+                        if obs.is_null() {
+                            continue;
+                        }
+                        let Some(payload) = nsstring_to_rust_trimmed(msg_ptr0(obs, payload_sel))
+                        else {
+                            continue;
+                        };
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        let confidence = msg_f32_0(obs, conf_sel);
+                        let bbox = msg_rect0(obs, bbox_sel);
+                        barcode_blocks.push(ocr_block_from_bottom_left(
+                            payload,
+                            bbox.origin.x,
+                            bbox.origin.y,
+                            bbox.size.width,
+                            bbox.size.height,
+                            confidence,
+                        ));
+                    }
+                }
+            }
+
+            let merged = merge_barcode_blocks(blocks, barcode_blocks);
+            Ok(finalize_vision_blocks(merged))
         }
     }
 }
@@ -306,5 +375,32 @@ mod tests {
         let (text, cleaned) = finalize_vision_blocks(blocks);
         assert_eq!(cleaned.len(), 4);
         assert_eq!(text, "Hello World\n\nSecond line\n\nThird");
+    }
+
+    #[test]
+    fn merge_barcode_blocks_appends_unique_qr_payloads_and_deduplicates_existing_text() {
+        let text_blocks = vec![ocr_block_from_bottom_left(
+            "Order 123456".to_owned(),
+            0.10,
+            0.80,
+            0.40,
+            0.05,
+            0.98,
+        )];
+        let barcode_blocks = vec![
+            ocr_block_from_bottom_left("123456".to_owned(), 0.10, 0.50, 0.25, 0.25, 1.0),
+            ocr_block_from_bottom_left(
+                "https://clipboardx.dev/qr".to_owned(),
+                0.50,
+                0.20,
+                0.30,
+                0.30,
+                1.0,
+            ),
+            ocr_block_from_bottom_left("   ".to_owned(), 0.0, 0.0, 0.1, 0.1, 0.9),
+        ];
+        let merged = merge_barcode_blocks(text_blocks, barcode_blocks);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].text, "https://clipboardx.dev/qr");
     }
 }

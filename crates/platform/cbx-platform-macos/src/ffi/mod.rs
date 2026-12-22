@@ -6,6 +6,7 @@
 pub(crate) mod appkit;
 #[cfg(target_os = "macos")]
 pub(crate) mod ax_cg;
+pub(crate) mod ax_ui_snap;
 #[cfg(target_os = "macos")]
 pub(crate) mod capsule;
 pub(crate) mod cocoa_display;

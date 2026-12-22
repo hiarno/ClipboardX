@@ -1,7 +1,7 @@
 //! Pointer, scroll-wheel, and keyboard input handlers for [`ScreenshotOverlayView`].
 
 use cbx_model::{AnnotationTool, DEFAULT_COLOR_PICKER_GRID_RADIUS, ScreenshotAction};
-use cbx_platform_shared::screenshot_ops::hit_test_snap_window;
+use cbx_platform_shared::screenshot_ops::{collect_snap_candidates_at, hit_test_snap_window};
 use cbx_shell_fsm::{NudgeDirection, ScreenshotInput, ScreenshotState};
 use gpui_kit::{
     Context, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
@@ -42,6 +42,7 @@ impl ScreenshotOverlayView {
             return;
         }
         let pos = self.local_to_physical(lx, ly);
+        self.snap_cycle_index = 0;
         let snapped_window = hit_test_snap_window(&self.window_rects, pos, self.frame.bounds);
         self.apply_fsm_input(
             ScreenshotInput::PointerMove {
@@ -52,6 +53,72 @@ impl ScreenshotOverlayView {
             window,
             cx,
         );
+    }
+
+    /// Cycles through nested UI element and enclosing window snap candidates under the current
+    /// cursor while in [`ScreenshotState::HoverSnap`].
+    pub(super) fn cycle_hover_snap_candidate(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !matches!(self.fsm.state(), ScreenshotState::HoverSnap { .. }) {
+            return false;
+        }
+        let Some((lx, ly)) = self.cursor_local else {
+            return false;
+        };
+        let pos = self.local_to_physical(lx, ly);
+        let candidates = collect_snap_candidates_at(&self.window_rects, pos, self.frame.bounds);
+        if candidates.len() <= 1 {
+            return false;
+        }
+        let len = candidates.len() as isize;
+        let next = ((self.snap_cycle_index as isize + delta).rem_euclid(len)) as usize;
+        self.snap_cycle_index = next;
+        let chosen = candidates.get(next).copied();
+        self.apply_fsm_input(ScreenshotInput::SetHoverSnapOverride(chosen), window, cx);
+        true
+    }
+
+    /// Nudges the virtual pixel-aiming cursor by 1 physical pixel in `HoverSnap` or `DraggingNew`
+    /// state (Snipaste-style W/A/S/D fine cursor aiming with live pixel magnifier feedback).
+    fn nudge_cursor_by_physical_px(
+        &mut self,
+        dx_phys: i32,
+        dy_phys: i32,
+        shift_held: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !matches!(
+            self.fsm.state(),
+            ScreenshotState::HoverSnap { .. } | ScreenshotState::DraggingNew { .. }
+        ) {
+            return false;
+        }
+        let scale = self.safe_scale();
+        let (cur_lx, cur_ly) = self.cursor_local.unwrap_or((
+            self.frame.logical_width * 0.5,
+            self.frame.logical_height * 0.5,
+        ));
+        let next_lx = (cur_lx + dx_phys as f32 / scale).clamp(0.0, self.frame.logical_width);
+        let next_ly = (cur_ly + dy_phys as f32 / scale).clamp(0.0, self.frame.logical_height);
+        self.cursor_local = Some((next_lx, next_ly));
+        self.snap_cycle_index = 0;
+        let pos = self.local_to_physical(next_lx, next_ly);
+        let snapped_window = hit_test_snap_window(&self.window_rects, pos, self.frame.bounds);
+        self.apply_fsm_input(
+            ScreenshotInput::PointerMove {
+                pos,
+                snapped_window,
+                shift_held,
+            },
+            window,
+            cx,
+        );
+        true
     }
 
     pub(super) fn handle_mouse_down(
@@ -206,16 +273,24 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         let editing = self.editing_text_id.is_some();
+        let (lines_y, pixels_y) = match ev.delta {
+            ScrollDelta::Lines(d) => (Some(d.y), None),
+            ScrollDelta::Pixels(d) => (None, Some(f32::from(d.y))),
+        };
+        if !editing && matches!(self.fsm.state(), ScreenshotState::HoverSnap { .. }) {
+            let steps = accumulate_wheel_steps(&mut self.wheel_pixel_accum, lines_y, pixels_y);
+            if steps.abs() >= 1.0 {
+                let dir = if steps > 0.0 { 1 } else { -1 };
+                return self.cycle_hover_snap_candidate(dir, window, cx);
+            }
+            return false;
+        }
         if !editing
             && self.annotations.tool == AnnotationTool::Select
             && !self.annotations.has_scalable_selection()
         {
             return false;
         }
-        let (lines_y, pixels_y) = match ev.delta {
-            ScrollDelta::Lines(d) => (Some(d.y), None),
-            ScrollDelta::Pixels(d) => (None, Some(f32::from(d.y))),
-        };
         let steps = accumulate_wheel_steps(&mut self.wheel_pixel_accum, lines_y, pixels_y);
         if steps.abs() >= 1.0 {
             self.step_tool_size(steps, window, cx);
@@ -324,6 +399,40 @@ impl ScreenshotOverlayView {
                 }
                 cx.stop_propagation();
             }
+            "w" | "W" if !primary_mod && !ev.keystroke.modifiers.control => {
+                if self.nudge_cursor_by_physical_px(0, -1, ev.keystroke.modifiers.shift, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }
+            "s" | "S" if !primary_mod && !ev.keystroke.modifiers.control => {
+                if self.nudge_cursor_by_physical_px(0, 1, ev.keystroke.modifiers.shift, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }
+            "a" | "A" if !primary_mod && !ev.keystroke.modifiers.control => {
+                if self.nudge_cursor_by_physical_px(-1, 0, ev.keystroke.modifiers.shift, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }
+            "d" | "D" if !primary_mod && !ev.keystroke.modifiers.control => {
+                if self.nudge_cursor_by_physical_px(1, 0, ev.keystroke.modifiers.shift, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }
+            "," | "[" if !primary_mod => {
+                if self.cycle_hover_snap_candidate(-1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+            "." | "]" if !primary_mod => {
+                if self.cycle_hover_snap_candidate(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
             "up" | "down" | "left" | "right" => {
                 let direction = match key {
                     "up" => NudgeDirection::Up,
@@ -331,14 +440,23 @@ impl ScreenshotOverlayView {
                     "left" => NudgeDirection::Left,
                     _ => NudgeDirection::Right,
                 };
-                self.apply_fsm_input(
+                let input = if ev.keystroke.modifiers.alt {
+                    ScreenshotInput::FineEdgeNudge {
+                        direction,
+                        step_px: 1,
+                    }
+                } else if primary_mod {
+                    ScreenshotInput::FastMoveNudge {
+                        direction,
+                        step_px: 10,
+                    }
+                } else {
                     ScreenshotInput::ArrowNudge {
                         direction,
                         shift_held: ev.keystroke.modifiers.shift,
-                    },
-                    window,
-                    cx,
-                );
+                    }
+                };
+                self.apply_fsm_input(input, window, cx);
                 cx.stop_propagation();
             }
             _ => {}

@@ -149,10 +149,6 @@ impl PinStickerView {
         let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
         let scale_pct = (self.scale * 100.0).round() as u32;
         let opacity_pct = (self.opacity * 100.0).round() as u32;
-        let ocr_text = self.payload.item.summary.ocr_text.trim().to_owned();
-        let ocr_text_top = ocr_text.clone();
-        let has_ocr = !ocr_text.is_empty();
-        let item_id = self.payload.item.summary.id;
         let toast = self.copied_feedback.as_ref().map(|(m, _)| m.clone());
         let compact_bar = w < 268.0;
         let can_zoom_out = self.scale > PIN_SCALE_MIN + 0.001;
@@ -216,13 +212,8 @@ impl PinStickerView {
                             .line_height(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_tertiary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if has_ocr {
-                                    this.copy_plain_snippet(ocr_text_top.clone(), cx);
-                                } else {
-                                    this.runtime.trigger_ocr_now(item_id);
-                                    this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
-                                }
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_sticker_ocr_overlay(cx);
                             }))
                             .child("OCR"),
                     )
@@ -357,13 +348,8 @@ impl PinStickerView {
                         palette.accent_purple,
                         true,
                         palette,
-                        cx.listener(move |this, _, _, cx| {
-                            if has_ocr {
-                                this.copy_plain_snippet(ocr_text.clone(), cx);
-                            } else {
-                                this.runtime.trigger_ocr_now(item_id);
-                                this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
-                            }
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_sticker_ocr_overlay(cx);
                         }),
                     ))
                     .child(pin_action_chip(
@@ -876,7 +862,7 @@ impl Render for PinStickerView {
         } else {
             card
         };
-        let card_radius = if is_frameless { 2.0 } else { style.card_radius };
+        let card_radius = if is_frameless { 0.0 } else { style.card_radius };
 
         let mut shell = div()
             .id("pin-sticker-shell")
@@ -910,10 +896,16 @@ impl Render for PinStickerView {
         if self.editing_annotations {
             shell = shell.child(self.render_annotation_toolbar(w, &palette, cx));
         }
+        if self.ocr_overlay.active {
+            shell = shell.child(self.render_sticker_ocr_overlay(w, h, &palette, cx));
+        }
         if let Some((mx, my)) = self.context_menu_pos {
             shell = shell.child(self.render_context_menu(mx, my, w, h, &palette, cx));
         }
-        if style.uses_native_drag_control_area && !self.editing_annotations {
+        if style.uses_native_drag_control_area
+            && !self.editing_annotations
+            && !self.ocr_overlay.active
+        {
             shell = shell.window_control_area(WindowControlArea::Drag);
         }
 
@@ -933,26 +925,38 @@ impl Render for PinStickerView {
 }
 
 impl PinStickerView {
-    /// Renders a frameless 1:1 image capture sticker with no title bar, 1px border, and soft shadow.
+    /// Renders a pure borderless 1:1 image capture sticker with zero title bar or frame chrome.
     fn render_frameless_capture_sticker(
         &self,
         w: f32,
         h: f32,
         palette: &ThemePalette,
     ) -> AnyElement {
-        let mut root = div()
-            .relative()
-            .w(px(w))
-            .h(px(h))
-            .border_1()
-            .border_color(palette.divider_subtle)
-            .bg(palette.bg_window);
+        let mut root = div().relative().w(px(w)).h(px(h)).bg(palette.bg_window);
 
         if let Some(ref image) = self.payload.image {
             root = root.child(
                 img(image.clone().into_image_source())
                     .size_full()
                     .object_fit(ObjectFit::Fill),
+            );
+        }
+        if self.click_through {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(6.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(palette.bg_window)
+                    .border_1()
+                    .border_color(palette.divider_subtle)
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_purple)
+                    .child(t!("pin.ghost_badge").into_owned()),
             );
         }
         if let Some((ref msg, _)) = self.copied_feedback {
@@ -1168,174 +1172,6 @@ impl PinStickerView {
         )
         .into_any_element()
     }
-
-    /// Renders the right-click context menu for pinned stickers.
-    fn render_context_menu(
-        &self,
-        mx: f32,
-        my: f32,
-        card_w: f32,
-        card_h: f32,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let is_image = self.payload.item.summary.kind == ClipKind::Image;
-        let row_count = if is_image { 8.0_f32 } else { 5.0_f32 };
-        let menu_w = 152.0_f32.min((card_w - 8.0).max(116.0));
-        let natural_h = row_count * 22.0 + (row_count - 1.0) * 1.0 + 8.0;
-        let max_h = (card_h - 8.0).max(96.0);
-        let menu_h = natural_h.min(max_h);
-        let left = mx.min((card_w - menu_w - 4.0).max(4.0)).max(4.0);
-        let top = my.min((card_h - menu_h - 4.0).max(4.0)).max(4.0);
-
-        let mut menu = div()
-            .id("pin-sticker-context-menu")
-            .occlude()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(menu_w))
-            .max_h(px(max_h))
-            .overflow_y_scroll()
-            .p(px(4.0))
-            .rounded(px(8.0))
-            .bg(palette.bg_window)
-            .border_1()
-            .border_color(palette.divider_subtle)
-            .shadow(pin_sticker_shadows(palette.is_dark))
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(pin_menu_row(
-                "pin-ctx-copy",
-                t!("pin.ctx_copy").into_owned(),
-                palette,
-                false,
-                cx.listener(|this, _, _, cx| {
-                    this.context_menu_pos = None;
-                    this.copy_primary_content(cx);
-                }),
-            ));
-
-        if is_image {
-            menu = menu
-                .child(pin_menu_row(
-                    "pin-ctx-ocr",
-                    t!("pin.ctx_ocr").into_owned(),
-                    palette,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.context_menu_pos = None;
-                        this.trigger_ocr(cx);
-                    }),
-                ))
-                .child(pin_menu_row(
-                    "pin-ctx-save-png",
-                    t!("pin.ctx_save_png").into_owned(),
-                    palette,
-                    false,
-                    cx.listener(|this, _, _, cx| {
-                        this.context_menu_pos = None;
-                        this.save_png_to_disk(cx);
-                    }),
-                ))
-                .child(pin_menu_row(
-                    "pin-ctx-rotate",
-                    t!("pin.ctx_rotate").into_owned(),
-                    palette,
-                    false,
-                    cx.listener(|this, _, win, cx| {
-                        this.context_menu_pos = None;
-                        this.rotate_90_cw(win, cx);
-                    }),
-                ));
-        }
-
-        let ghost_label = if self.click_through {
-            t!("pin.ctx_click_through_off").into_owned()
-        } else {
-            t!("pin.ctx_click_through").into_owned()
-        };
-        menu = menu
-            .child(pin_menu_row(
-                "pin-ctx-ghost",
-                ghost_label,
-                palette,
-                false,
-                cx.listener(|this, _, _, cx| {
-                    let next = !this.click_through;
-                    this.context_menu_pos = None;
-                    this.set_click_through(next, cx);
-                }),
-            ))
-            .child(pin_menu_row(
-                "pin-ctx-reset",
-                t!("pin.ctx_reset").into_owned(),
-                palette,
-                false,
-                cx.listener(|this, _, win, cx| {
-                    this.context_menu_pos = None;
-                    this.reset_view(win, cx);
-                }),
-            ))
-            .child(pin_menu_row(
-                "pin-ctx-close",
-                t!("pin.ctx_close_this").into_owned(),
-                palette,
-                false,
-                cx.listener(|this, _, win, cx| {
-                    this.context_menu_pos = None;
-                    this.close_self(win, cx);
-                }),
-            ))
-            .child(pin_menu_row(
-                "pin-ctx-close-all",
-                t!("pin.ctx_close_all").into_owned(),
-                palette,
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.context_menu_pos = None;
-                    this.close_all_stickers(cx);
-                }),
-            ));
-
-        menu.into_any_element()
-    }
-}
-
-fn pin_menu_row(
-    id: &'static str,
-    label: String,
-    palette: &ThemePalette,
-    danger: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let fg = if danger {
-        palette.accent_red
-    } else {
-        palette.text_primary
-    };
-    div()
-        .id(id)
-        .cursor_pointer()
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .text_size(px(10.5))
-        .text_color(fg)
-        .hover(|s| {
-            if danger {
-                s.bg(palette.accent_red_soft)
-            } else {
-                s.bg(palette.bg_surface)
-            }
-        })
-        .on_click(on_click)
-        .child(label)
-        .into_any_element()
 }
 
 fn format_compact_rgb_chip(raw_rgb: &str) -> String {

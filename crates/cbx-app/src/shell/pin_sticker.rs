@@ -29,6 +29,7 @@ use crate::history::preview::PreparedPreview;
 use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image};
 use crate::platform_bridge::start_sticker_window_drag;
 use crate::runtime::AppRuntime;
+use crate::shell::sticker_ocr::StickerOcrState;
 use crate::t;
 
 /// Logical outer transparent margin around pinned sticker windows reserved for subtle elevation.
@@ -526,6 +527,7 @@ pub struct PinStickerView {
     pub(super) editing_annotations: bool,
     pub(super) annotation_dragging: bool,
     pub(super) annotations: AnnotationFsm,
+    pub(super) ocr_overlay: StickerOcrState,
     pub(super) card_hovered: bool,
     pub(super) toolbar_hovered: bool,
     pub(super) code_selecting: bool,
@@ -597,6 +599,7 @@ impl PinStickerView {
             editing_annotations: false,
             annotation_dragging: false,
             annotations: AnnotationFsm::new(),
+            ocr_overlay: StickerOcrState::default(),
             card_hovered: false,
             toolbar_hovered: false,
             code_selecting: false,
@@ -675,7 +678,7 @@ impl PinStickerView {
         )
     }
 
-    fn apply_window_size(&self, window: &mut Window) {
+    pub(super) fn apply_window_size(&self, window: &mut Window) {
         let (w, h) = self.visual_size();
         let (total_w, total_h) = pin_window_total_size(w, h);
         window.resize(size(total_w, total_h));
@@ -733,6 +736,9 @@ impl PinStickerView {
         } else {
             out_bgra
         };
+        if !self.editing_annotations {
+            self.ocr_overlay.invalidate_cache();
+        }
         if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, final_bgra)
             && let Some(old_img) = self.payload.image.replace(next_img)
         {
@@ -930,16 +936,6 @@ impl PinStickerView {
         if changed {
             self.apply_window_size(window);
             cx.notify();
-        }
-    }
-
-    pub(super) fn trigger_ocr(&mut self, cx: &mut Context<'_, Self>) {
-        let ocr_text = self.payload.item.summary.ocr_text.trim().to_owned();
-        if !ocr_text.is_empty() {
-            self.copy_plain_snippet(ocr_text, cx);
-        } else {
-            self.runtime.trigger_ocr_now(self.payload.item.summary.id);
-            self.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
         }
     }
 
@@ -1158,12 +1154,25 @@ impl PinStickerView {
             "escape" if self.editing_annotations => {
                 self.enter_or_toggle_annotation_editor(window, cx)
             }
+            "escape" if self.ocr_overlay.active => {
+                self.ocr_overlay.close();
+                cx.notify();
+            }
             "escape" if self.context_menu_pos.is_some() => {
                 self.context_menu_pos = None;
                 cx.notify();
             }
             "escape" => self.close_self(window, cx),
+            "c" if secondary && self.ocr_overlay.active => {
+                let _ = self.copy_sticker_ocr_selection(cx);
+            }
             "c" if secondary => self.copy_primary_content(cx),
+            "s" if secondary && self.payload.item.summary.kind == ClipKind::Image => {
+                self.save_png_to_disk(cx);
+            }
+            "o" | "O" if !secondary => self.toggle_sticker_ocr_overlay(cx),
+            "b" | "B" if !secondary => self.toggle_frameless_mode(window, cx),
+            "x" | "X" if !secondary => self.set_click_through(!self.click_through, cx),
             "0" if cmd_or_ctrl => self.reset_view(window, cx),
             "r" | "R" if !secondary => self.rotate_90_cw(window, cx),
             "h" | "H" if !secondary => self.toggle_flip_h(window, cx),

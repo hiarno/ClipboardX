@@ -61,19 +61,19 @@ pub fn crop_bgra_region(
     Some((out_w_u32, out_h_u32, cropped))
 }
 
-/// Finds the topmost visible window (lowest `z_order`) under `cursor_phys` and clips its
-/// rectangle strictly to `display_bounds`.
-pub fn hit_test_snap_window(
+/// Collects all visible window / UI-element snap rectangles under `cursor_phys`, ordered from
+/// lowest `z_order` (most specific / topmost) to highest, clipped to `display_bounds` and deduped.
+pub fn collect_snap_candidates_at(
     windows: &[ScreenWindowRect],
     cursor_phys: ScreenPoint,
     display_bounds: ScreenRect,
-) -> Option<ScreenRect> {
+) -> Vec<ScreenRect> {
     let (dl, dt, dr, db) = display_bounds;
     if dr <= dl || db <= dt || !point_in_rect(display_bounds, cursor_phys.0, cursor_phys.1) {
-        return None;
+        return Vec::new();
     }
 
-    windows
+    let mut hits: Vec<(u32, ScreenRect)> = windows
         .iter()
         .filter_map(|win| {
             let (wl, wt, wr, wb) = win.bounds;
@@ -86,8 +86,28 @@ pub fn hit_test_snap_window(
             let cb = wb.min(db);
             (cr > cl && cb > ct).then_some((win.z_order, (cl, ct, cr, cb)))
         })
-        .min_by_key(|&(z_order, _)| z_order)
-        .map(|(_, rect)| rect)
+        .collect();
+    hits.sort_by_key(|&(z_order, _)| z_order);
+
+    let mut out: Vec<ScreenRect> = Vec::with_capacity(hits.len());
+    for (_, rect) in hits {
+        if !out.contains(&rect) {
+            out.push(rect);
+        }
+    }
+    out
+}
+
+/// Finds the topmost visible window or UI element (lowest `z_order`) under `cursor_phys` and clips
+/// its rectangle strictly to `display_bounds`.
+pub fn hit_test_snap_window(
+    windows: &[ScreenWindowRect],
+    cursor_phys: ScreenPoint,
+    display_bounds: ScreenRect,
+) -> Option<ScreenRect> {
+    collect_snap_candidates_at(windows, cursor_phys, display_bounds)
+        .into_iter()
+        .next()
 }
 
 /// Encodes a tightly packed top-down 32-bit `BGRA` pixel buffer into lossless `RGBA8` PNG bytes.
@@ -273,5 +293,31 @@ mod tests {
                 prop_assert_eq!(out.len(), (w as usize) * (h as usize) * 4);
             }
         }
+    }
+
+    #[test]
+    fn collect_snap_candidates_returns_z_ordered_unique_nested_rects() {
+        let windows = vec![
+            ScreenWindowRect {
+                bounds: (100, 100, 900, 700),
+                z_order: 2,
+                window_id: 1,
+                owner_app: None,
+            },
+            ScreenWindowRect {
+                bounds: (120, 120, 220, 160),
+                z_order: 0,
+                window_id: 1,
+                owner_app: None,
+            },
+            ScreenWindowRect {
+                bounds: (120, 120, 220, 160),
+                z_order: 1,
+                window_id: 1,
+                owner_app: None,
+            },
+        ];
+        let candidates = collect_snap_candidates_at(&windows, (150, 140), (0, 0, 1000, 800));
+        assert_eq!(candidates, vec![(120, 120, 220, 160), (100, 100, 900, 700)]);
     }
 }

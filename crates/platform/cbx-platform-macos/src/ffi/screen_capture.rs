@@ -1151,7 +1151,22 @@ mod native {
         }
 
         let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
-        filter_and_map_cg_windows(&raw_windows, &space, own_pid, exclude_own_windows)
+        let windows = filter_and_map_cg_windows(&raw_windows, &space, own_pid, exclude_own_windows);
+        let window_pids: Vec<i32> = windows
+            .iter()
+            .map(|w| {
+                raw_windows
+                    .iter()
+                    .find(|raw| raw.window_id == w.window_id)
+                    .map_or(0, |raw| raw.owner_pid)
+            })
+            .collect();
+        let elements_by_window = crate::ffi::ax_ui_snap::collect_ax_ui_element_rects_for_windows(
+            &windows,
+            &window_pids,
+            &space,
+        );
+        crate::ffi::ax_ui_snap::merge_window_and_ui_element_rects(&windows, &elements_by_window)
     }
 }
 

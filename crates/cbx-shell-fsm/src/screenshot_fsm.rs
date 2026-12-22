@@ -76,6 +76,19 @@ pub enum ScreenshotInput {
         direction: NudgeDirection,
         shift_held: bool,
     },
+    /// Nudges the top/left edge of the active selection by `step_px` (Alt/Option + Arrow).
+    FineEdgeNudge {
+        direction: NudgeDirection,
+        step_px: i32,
+    },
+    /// Translates the active selection by `step_px` (Cmd/Ctrl + Arrow fast step).
+    FastMoveNudge {
+        direction: NudgeDirection,
+        step_px: i32,
+    },
+    /// Overrides the highlighted snap rectangle while in [`ScreenshotState::HoverSnap`]
+    /// (used when cycling nested UI element / window snap candidates).
+    SetHoverSnapOverride(Option<ScreenRect>),
     CommitAction(ScreenshotAction),
     EscapePressed,
 }
@@ -177,6 +190,18 @@ impl ScreenshotFsm {
                 shift_held,
             } => {
                 self.handle_arrow_nudge(direction, shift_held);
+                ScreenshotEffect::None
+            }
+            ScreenshotInput::FineEdgeNudge { direction, step_px } => {
+                self.handle_fine_edge_nudge(direction, step_px);
+                ScreenshotEffect::None
+            }
+            ScreenshotInput::FastMoveNudge { direction, step_px } => {
+                self.handle_fast_move_nudge(direction, step_px);
+                ScreenshotEffect::None
+            }
+            ScreenshotInput::SetHoverSnapOverride(rect) => {
+                self.handle_hover_snap_override(rect);
                 ScreenshotEffect::None
             }
             ScreenshotInput::CommitAction(action) => self.handle_commit_action(action),
@@ -450,6 +475,63 @@ impl ScreenshotFsm {
         };
     }
 
+    fn handle_fine_edge_nudge(&mut self, direction: NudgeDirection, step_px: i32) {
+        let ScreenshotState::Selected {
+            selection,
+            drag: None,
+        } = self.state
+        else {
+            return;
+        };
+        if !has_non_empty_bounds(self.display_bounds) || selection.is_empty() {
+            return;
+        }
+        let step = i64::from(step_px.max(1));
+        let next = nudge_resize_top_left_clamped(selection, direction, step, self.display_bounds);
+        self.state = ScreenshotState::Selected {
+            selection: next,
+            drag: None,
+        };
+    }
+
+    fn handle_fast_move_nudge(&mut self, direction: NudgeDirection, step_px: i32) {
+        let ScreenshotState::Selected {
+            selection,
+            drag: None,
+        } = self.state
+        else {
+            return;
+        };
+        if !has_non_empty_bounds(self.display_bounds) || selection.is_empty() {
+            return;
+        }
+        let step = i64::from(step_px.max(1));
+        let (dx, dy) = match direction {
+            NudgeDirection::Up => (0, -step),
+            NudgeDirection::Down => (0, step),
+            NudgeDirection::Left => (-step, 0),
+            NudgeDirection::Right => (step, 0),
+        };
+        let next = translate_selection_clamped(selection, dx, dy, self.display_bounds);
+        self.state = ScreenshotState::Selected {
+            selection: next,
+            drag: None,
+        };
+    }
+
+    fn handle_hover_snap_override(&mut self, candidate: Option<ScreenRect>) {
+        if !has_non_empty_bounds(self.display_bounds) {
+            return;
+        }
+        if matches!(self.state, ScreenshotState::HoverSnap { .. }) {
+            let snapped_rect = candidate
+                .and_then(SelectionRect::from_screen_rect)
+                .map(|r| r.clamp_to_bounds(self.display_bounds))
+                .filter(|r| !r.is_empty());
+            self.state = ScreenshotState::HoverSnap { snapped_rect };
+        }
+    }
+
     fn handle_commit_action(&mut self, action: ScreenshotAction) -> ScreenshotEffect {
         if action == ScreenshotAction::Cancel {
             if self.state == ScreenshotState::Idle {
@@ -704,6 +786,46 @@ fn nudge_resize_clamped(
         y: clamped.y,
         width: u32::try_from(w).unwrap_or(u32::MAX),
         height: u32::try_from(h).unwrap_or(u32::MAX),
+    }
+}
+
+fn nudge_resize_top_left_clamped(
+    selection: SelectionRect,
+    direction: NudgeDirection,
+    step: i64,
+    bounds: ScreenRect,
+) -> SelectionRect {
+    let clamped = selection.clamp_to_bounds(bounds);
+    if clamped.is_empty() {
+        return clamped;
+    }
+    let dl = i64::from(bounds.0);
+    let dt = i64::from(bounds.1);
+    let mut l = i64::from(clamped.x);
+    let mut t = i64::from(clamped.y);
+    let r = l + i64::from(clamped.width);
+    let b = t + i64::from(clamped.height);
+
+    match direction {
+        NudgeDirection::Left => {
+            l = (l - step).max(dl);
+        }
+        NudgeDirection::Right => {
+            l = (l + step).min(r - 1);
+        }
+        NudgeDirection::Up => {
+            t = (t - step).max(dt);
+        }
+        NudgeDirection::Down => {
+            t = (t + step).min(b - 1);
+        }
+    }
+
+    SelectionRect {
+        x: l as i32,
+        y: t as i32,
+        width: u32::try_from((r - l).max(1)).unwrap_or(u32::MAX),
+        height: u32::try_from((b - t).max(1)).unwrap_or(u32::MAX),
     }
 }
 
@@ -1059,5 +1181,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fine_edge_fast_move_and_hover_snap_override_respect_display_bounds() {
+        let mut fsm = ScreenshotFsm::new();
+        fsm.transition(ScreenshotInput::StartSession {
+            display_bounds: (0, 0, 800, 600),
+        });
+        fsm.transition(ScreenshotInput::SetHoverSnapOverride(Some((
+            100, 100, 300, 260,
+        ))));
+        assert_eq!(
+            fsm.active_selection(),
+            Some(SelectionRect::new(100, 100, 200, 160))
+        );
+
+        // Commit snap via click (down + up at same point) -> Selected
+        fsm.transition(ScreenshotInput::PointerDown {
+            pos: (150, 150),
+            hit_handle: None,
+            shift_held: false,
+        });
+        fsm.transition(ScreenshotInput::PointerUp {
+            pos: (150, 150),
+            shift_held: false,
+        });
+
+        // Alt+Left expands left edge by 1px; Alt+Up expands top edge by 1px
+        fsm.transition(ScreenshotInput::FineEdgeNudge {
+            direction: NudgeDirection::Left,
+            step_px: 1,
+        });
+        fsm.transition(ScreenshotInput::FineEdgeNudge {
+            direction: NudgeDirection::Up,
+            step_px: 1,
+        });
+        assert_eq!(
+            fsm.active_selection(),
+            Some(SelectionRect::new(99, 99, 201, 161))
+        );
+
+        // Cmd+Right translates whole selection right by 10px
+        fsm.transition(ScreenshotInput::FastMoveNudge {
+            direction: NudgeDirection::Right,
+            step_px: 10,
+        });
+        assert_eq!(
+            fsm.active_selection(),
+            Some(SelectionRect::new(109, 99, 201, 161))
+        );
     }
 }

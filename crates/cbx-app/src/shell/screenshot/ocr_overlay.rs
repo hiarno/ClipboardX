@@ -23,18 +23,18 @@ const DRAG_ACTIVATION_NORM: f32 = 0.006;
 
 /// Pure interactive state for on-image OCR text block selection.
 #[derive(Debug, Default, Clone)]
-pub(super) struct OcrImageSelectionState {
-    pub(super) blocks: Vec<OcrTextBlock>,
-    pub(super) selected_indices: Vec<usize>,
-    pub(super) hovered_index: Option<usize>,
-    pub(super) anchor_index: Option<usize>,
-    pub(super) drag_origin: Option<(f32, f32)>,
-    pub(super) drag_current: Option<(f32, f32)>,
-    pub(super) dragging: bool,
+pub(crate) struct OcrImageSelectionState {
+    pub(crate) blocks: Vec<OcrTextBlock>,
+    pub(crate) selected_indices: Vec<usize>,
+    pub(crate) hovered_index: Option<usize>,
+    pub(crate) anchor_index: Option<usize>,
+    pub(crate) drag_origin: Option<(f32, f32)>,
+    pub(crate) drag_current: Option<(f32, f32)>,
+    pub(crate) dragging: bool,
 }
 
 impl OcrImageSelectionState {
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.blocks.clear();
         self.selected_indices.clear();
         self.hovered_index = None;
@@ -45,7 +45,7 @@ impl OcrImageSelectionState {
     }
 
     /// Replaces `blocks` in deterministic reading order and clears any stale selection state.
-    pub(super) fn set_blocks(&mut self, blocks: Vec<OcrTextBlock>) {
+    pub(crate) fn set_blocks(&mut self, blocks: Vec<OcrTextBlock>) {
         let order = sort_ocr_block_indices(&blocks);
         let ordered: Vec<OcrTextBlock> = order
             .into_iter()
@@ -60,21 +60,21 @@ impl OcrImageSelectionState {
         self.dragging = false;
     }
 
-    pub(super) fn has_blocks(&self) -> bool {
+    pub(crate) fn has_blocks(&self) -> bool {
         !self.blocks.is_empty()
     }
 
-    pub(super) fn selected_count(&self) -> usize {
+    pub(crate) fn selected_count(&self) -> usize {
         self.selected_indices.len()
     }
 
-    pub(super) fn is_selected(&self, idx: usize) -> bool {
+    pub(crate) fn is_selected(&self, idx: usize) -> bool {
         self.selected_indices.binary_search(&idx).is_ok()
     }
 
     /// Formats the currently selected blocks according to `mode`, returning `None` when no block
     /// is selected on the image.
-    pub(super) fn selected_text(&self, mode: OcrLayoutMode) -> Option<String> {
+    pub(crate) fn selected_text(&self, mode: OcrLayoutMode) -> Option<String> {
         if self.selected_indices.is_empty() {
             return None;
         }
@@ -89,7 +89,7 @@ impl OcrImageSelectionState {
 
     /// Hit-tests normalized `(nx, ny)` in `[0.0, 1.0]` against recognized blocks with a small
     /// tolerance margin to make thin single lines easy to click.
-    pub(super) fn hit_test(&self, nx: f32, ny: f32) -> Option<usize> {
+    pub(crate) fn hit_test(&self, nx: f32, ny: f32) -> Option<usize> {
         if let Some(exact) = self
             .blocks
             .iter()
@@ -124,7 +124,7 @@ impl OcrImageSelectionState {
     /// When both endpoints hit recognized blocks across multiple lines, selects the contiguous
     /// reading-order span between them (like Live Text); otherwise selects every block whose
     /// bounding box intersects the drag rectangle.
-    pub(super) fn compute_drag_selection(
+    pub(crate) fn compute_drag_selection(
         &self,
         origin: (f32, f32),
         current: (f32, f32),
@@ -153,7 +153,7 @@ impl OcrImageSelectionState {
 
     /// Applies a single click at normalized `(nx, ny)`, respecting Shift range selection and
     /// primary-modifier toggle selection.
-    pub(super) fn apply_click(&mut self, nx: f32, ny: f32, toggle_mod: bool, shift_mod: bool) {
+    pub(crate) fn apply_click(&mut self, nx: f32, ny: f32, toggle_mod: bool, shift_mod: bool) {
         let Some(hit) = self.hit_test(nx, ny) else {
             if !toggle_mod && !shift_mod {
                 self.selected_indices.clear();
@@ -182,7 +182,7 @@ impl OcrImageSelectionState {
         }
     }
 
-    pub(super) fn drag_rect_normalized(&self) -> Option<OcrNormalizedRect> {
+    pub(crate) fn drag_rect_normalized(&self) -> Option<OcrNormalizedRect> {
         if !self.dragging {
             return None;
         }

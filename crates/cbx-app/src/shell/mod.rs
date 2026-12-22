@@ -13,6 +13,8 @@ mod layout_transition;
 pub mod pin_sticker;
 mod popup_coordinator;
 pub mod screenshot;
+mod sticker_menu;
+mod sticker_ocr;
 mod sticker_view;
 mod transient_slot;
 pub mod tray_menu;
