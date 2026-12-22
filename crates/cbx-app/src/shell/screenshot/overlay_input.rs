@@ -1,0 +1,347 @@
+//! Pointer, scroll-wheel, and keyboard input handlers for [`ScreenshotOverlayView`].
+
+use cbx_model::{AnnotationTool, DEFAULT_COLOR_PICKER_GRID_RADIUS, ScreenshotAction};
+use cbx_platform_shared::screenshot_ops::hit_test_snap_window;
+use cbx_shell_fsm::{NudgeDirection, ScreenshotInput, ScreenshotState};
+use gpui_kit::{
+    Context, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    Window,
+};
+
+use crate::focus_driver::focus_raw_handle;
+use crate::platform_bridge::primary_modifier_is_command;
+use crate::shell::screenshot::actions::{
+    accumulate_wheel_steps, format_color_copy_text, hit_test_resize_handle, sample_loupe_grid,
+};
+use crate::shell::screenshot::overlay_view::{
+    HANDLE_HIT_RADIUS_LOGICAL, ScreenshotOutcome, ScreenshotOverlayView,
+};
+
+impl ScreenshotOverlayView {
+    pub(super) fn handle_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.editing_text_id.is_none()
+            && !self.ocr_panel.is_open()
+            && !self.focus_handle.is_focused(window)
+        {
+            focus_raw_handle(&self.focus_handle, window, cx);
+        }
+        let lx = f32::from(ev.position.x);
+        let ly = f32::from(ev.position.y);
+        self.cursor_local = Some((lx, ly));
+        if self.annotating_active
+            && let Some(pt) = self.local_to_annotation_point(lx, ly)
+        {
+            self.annotations.pointer_move(pt);
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+            return;
+        }
+        let pos = self.local_to_physical(lx, ly);
+        let snapped_window = hit_test_snap_window(&self.window_rects, pos, self.frame.bounds);
+        self.apply_fsm_input(
+            ScreenshotInput::PointerMove {
+                pos,
+                snapped_window,
+                shift_held: ev.modifiers.shift,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handle_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let lx = f32::from(ev.position.x);
+        let ly = f32::from(ev.position.y);
+        self.cursor_local = Some((lx, ly));
+
+        if self.editing_text_id.is_some() {
+            self.finish_text_editing(window, cx);
+        }
+
+        let pos = self.local_to_physical(lx, ly);
+        let hit_radius_phys = (HANDLE_HIT_RADIUS_LOGICAL * self.safe_scale()).round() as i32;
+        let hit_handle = matches!(
+            self.fsm.state(),
+            ScreenshotState::Selected { drag: None, .. }
+        )
+        .then(|| {
+            self.fsm
+                .active_selection()
+                .and_then(|sel| hit_test_resize_handle(sel, pos, hit_radius_phys))
+        })
+        .flatten();
+        let resize_takes_priority = hit_handle.is_some();
+
+        if !resize_takes_priority
+            && matches!(
+                self.fsm.state(),
+                ScreenshotState::Selected { drag: None, .. }
+            )
+            && let Some(pt) = self.local_to_annotation_point(lx, ly)
+        {
+            // Text tool opens an empty virtual text input box (or re-edits an existing text mark).
+            // `window.prevent_default()` + `cx.stop_propagation()` stop the outer root element's
+            // `.track_focus(&self.focus_handle)` mouse handler from stealing focus back from Input.
+            if self.annotations.tool == AnnotationTool::Text {
+                if let Some(existing_id) = self.annotations.hit_test_text_item(pt)
+                    && let Some((_, existing_text, existing_color, existing_fs)) =
+                        self.annotations.text_item_by_id(existing_id)
+                {
+                    let copied = existing_text.to_owned();
+                    self.annotations.selected_id = Some(existing_id);
+                    self.annotations.color = existing_color;
+                    self.annotations.font_size = existing_fs;
+                    self.begin_text_editing(existing_id, &copied, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                self.annotations.pointer_down(pt);
+                if let Some(new_id) = self.annotations.selected_id {
+                    self.begin_text_editing(new_id, "", window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+
+            let wants_annotation = self.annotations.tool != AnnotationTool::Select
+                || (!self.annotations.items.is_empty()
+                    && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
+                        || self.annotations.hit_test_item(pt).is_some()));
+            if wants_annotation {
+                self.annotating_active = true;
+                self.annotations.pointer_down(pt);
+                self.refresh_annotated_preview(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if ev.click_count >= 2 {
+            self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, window, cx);
+            return;
+        }
+        self.apply_fsm_input(
+            ScreenshotInput::PointerDown {
+                pos,
+                hit_handle,
+                shift_held: ev.modifiers.shift,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handle_mouse_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let lx = f32::from(ev.position.x);
+        let ly = f32::from(ev.position.y);
+        self.cursor_local = Some((lx, ly));
+        if self.annotating_active {
+            self.annotating_active = false;
+            self.annotations.pointer_up();
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+            return;
+        }
+        let pos = self.local_to_physical(lx, ly);
+        self.apply_fsm_input(
+            ScreenshotInput::PointerUp {
+                pos,
+                shift_held: ev.modifiers.shift,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handle_right_mouse_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let lx = f32::from(ev.position.x);
+        let ly = f32::from(ev.position.y);
+        self.cursor_local = Some((lx, ly));
+        let pos = self.local_to_physical(lx, ly);
+
+        let inside_selection = matches!(self.fsm.state(), ScreenshotState::Selected { .. })
+            && self
+                .fsm
+                .active_selection()
+                .is_some_and(|sel| sel.contains_point(pos.0, pos.1));
+
+        if !inside_selection {
+            self.trigger_cancel(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.annotations.draft.is_some() && self.annotations.cancel_draft() {
+            self.refresh_annotated_preview(window, cx);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn consume_scroll_wheel(
+        &mut self,
+        ev: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let editing = self.editing_text_id.is_some();
+        if !editing
+            && self.annotations.tool == AnnotationTool::Select
+            && !self.annotations.has_scalable_selection()
+        {
+            return false;
+        }
+        let (lines_y, pixels_y) = match ev.delta {
+            ScrollDelta::Lines(d) => (Some(d.y), None),
+            ScrollDelta::Pixels(d) => (None, Some(f32::from(d.y))),
+        };
+        let steps = accumulate_wheel_steps(&mut self.wheel_pixel_accum, lines_y, pixels_y);
+        if steps.abs() >= 1.0 {
+            self.step_tool_size(steps, window, cx);
+        }
+        editing || steps.abs() >= 1.0
+    }
+
+    pub(super) fn handle_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        let primary_mod = if primary_modifier_is_command() {
+            ev.keystroke.modifiers.platform
+        } else {
+            ev.keystroke.modifiers.control
+        };
+
+        // While the virtual text input box is active, only intercept Escape to commit & exit;
+        // `TextareaState::submit_on_enter(true)` routes plain Enter to commit and Shift+Enter to newline.
+        if self.editing_text_id.is_some() {
+            if key == "escape" {
+                self.finish_text_editing(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if self.handle_ocr_panel_key_down(key, primary_mod, window, cx) {
+            return;
+        }
+
+        match key {
+            "z" | "Z" if primary_mod && ev.keystroke.modifiers.shift => {
+                self.trigger_redo(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "z" | "Z" if primary_mod => {
+                self.trigger_undo(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "backspace" | "delete" if self.annotations.selected_id.is_some() => {
+                if self.annotations.delete_selected() {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
+        match key {
+            "escape" => {
+                self.apply_fsm_input(ScreenshotInput::EscapePressed, window, cx);
+                cx.stop_propagation();
+            }
+            "enter" => {
+                self.trigger_commit(ScreenshotAction::Copy, window, cx);
+                cx.stop_propagation();
+            }
+            "t" | "T" => {
+                self.trigger_commit(ScreenshotAction::Pin, window, cx);
+                cx.stop_propagation();
+            }
+            "o" | "O" => {
+                self.start_inline_ocr(window, cx);
+                cx.stop_propagation();
+            }
+            "s" | "S" if primary_mod => {
+                self.trigger_commit(ScreenshotAction::Save, window, cx);
+                cx.stop_propagation();
+            }
+            "c" | "C" if !primary_mod => {
+                if let Some((lx, ly)) = self.cursor_local
+                    && let Some((_, center)) =
+                        sample_loupe_grid(&self.frame, lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)
+                {
+                    let text = format_color_copy_text(center, self.rgb_mode);
+                    self.emit_outcome(ScreenshotOutcome::ColorPicked { text });
+                    cx.stop_propagation();
+                }
+            }
+            "=" | "+"
+                if !primary_mod
+                    && !ev.keystroke.modifiers.control
+                    && self.annotations.has_scalable_selection() =>
+            {
+                if self.annotations.scale_selected_item(1.0) {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "-" if !primary_mod
+                && !ev.keystroke.modifiers.control
+                && self.annotations.has_scalable_selection() =>
+            {
+                if self.annotations.scale_selected_item(-1.0) {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "up" | "down" | "left" | "right" => {
+                let direction = match key {
+                    "up" => NudgeDirection::Up,
+                    "down" => NudgeDirection::Down,
+                    "left" => NudgeDirection::Left,
+                    _ => NudgeDirection::Right,
+                };
+                self.apply_fsm_input(
+                    ScreenshotInput::ArrowNudge {
+                        direction,
+                        shift_held: ev.keystroke.modifiers.shift,
+                    },
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+}
