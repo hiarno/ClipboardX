@@ -2,6 +2,7 @@
 //! helpers for pinned desktop image stickers (`PinStickerView`).
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cbx_model::{ClipKind, ClipboardPayload};
 use cbx_platform_shared::annotation_raster::{
@@ -17,6 +18,7 @@ use crate::t;
 
 /// Minimum GPU texture longest edge (physical pixels) preserved when downsampling small stickers.
 pub(crate) const STICKER_GPU_MIN_EDGE: u32 = 256;
+const STICKER_ANNOTATION_DRAG_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Pure pixel-level 90° clockwise rotation (`quarter_turns % 4`) and horizontal/vertical flip
 /// on a tightly packed BGRA8888 buffer. Never panics on malformed inputs.
@@ -188,19 +190,30 @@ pub(crate) fn downsample_bgra_max_edge(
 
 impl PinStickerView {
     /// Loads compressed PNG source bytes on demand (preferring locally committed annotation edits
-    /// and falling back to CAS blob storage) so idle stickers hold zero uncompressed BGRA copies.
+    /// and falling back to CAS blob storage, or encoding the live GPU BGRA buffer if async history
+    /// ingest is still in flight) so idle stickers hold zero uncompressed BGRA copies.
     pub(super) fn load_source_png_bytes(&self) -> Option<Vec<u8>> {
         if let Some(ref edited) = self.payload.edited_png {
             return Some(edited.to_vec());
         }
-        match self
-            .runtime
-            .engine
-            .load_paste_payload(self.payload.item.summary.id, false)
+        let item_id = self.payload.item.summary.id;
+        if item_id.0 != 0
+            && let Ok(ClipboardPayload::Image { png_bytes, .. }) =
+                self.runtime.engine.load_paste_payload(item_id, false)
         {
-            Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
-            _ => None,
+            return Some(png_bytes);
         }
+        if let Some((w, h)) = self.payload.source_dims
+            && let Some(bgra) = self
+                .payload
+                .image
+                .as_ref()
+                .and_then(CachedGpuImage::as_bgra_bytes)
+            && bgra.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
+        {
+            return encode_bgra_to_png_bytes(w, h, bgra).ok();
+        }
+        None
     }
 
     fn load_source_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
@@ -241,6 +254,20 @@ impl PinStickerView {
         if sticker_gpu_needs_rebuild(uploaded, target_edge, src_max) {
             self.rebuild_transformed_gpu_image(window, cx);
         }
+    }
+
+    /// Throttled variant for high-frequency pointer moves during in-sticker annotation dragging.
+    pub(super) fn rebuild_transformed_gpu_image_throttled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(last) = self.last_annotation_preview_at
+            && last.elapsed() < STICKER_ANNOTATION_DRAG_INTERVAL
+        {
+            return;
+        }
+        self.rebuild_transformed_gpu_image(window, cx);
     }
 
     pub(super) fn rebuild_transformed_gpu_image(
@@ -302,6 +329,7 @@ impl PinStickerView {
         };
         if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, final_bgra) {
             self.uploaded_gpu_max_edge = Some(out_w.max(out_h));
+            self.last_annotation_preview_at = Some(Instant::now());
             if let Some(old_img) = self.payload.image.replace(next_img) {
                 release_gpu_image(old_img, Some(window), cx);
             }

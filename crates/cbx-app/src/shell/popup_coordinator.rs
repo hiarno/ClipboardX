@@ -232,10 +232,16 @@ impl ShellController {
     }
 
     pub(super) fn handle_tray_command(&mut self, command: TrayMenuCommand, cx: &mut App) {
+        if let TrayMenuCommand::StartDelayedScreenshot(delay_secs) = command {
+            self.close_tray_menu(cx);
+            self.start_delayed_screenshot_session(delay_secs, cx);
+            return;
+        }
         let action = match command {
             TrayMenuCommand::Platform(a) => a,
             TrayMenuCommand::IgnoreNextCopy => TrayAction::IgnoreNextCopy,
             TrayMenuCommand::StartScreenshot => TrayAction::StartScreenshot,
+            TrayMenuCommand::StartDelayedScreenshot(_) => return,
             TrayMenuCommand::ReleaseAllClickThrough => TrayAction::ReleaseAllClickThrough,
             TrayMenuCommand::ToggleAllStickersHidden => TrayAction::ToggleAllStickersHidden,
         };

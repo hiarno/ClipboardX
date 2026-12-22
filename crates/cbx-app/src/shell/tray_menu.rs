@@ -26,6 +26,7 @@ pub enum TrayMenuCommand {
     Platform(TrayAction),
     IgnoreNextCopy,
     StartScreenshot,
+    StartDelayedScreenshot(u8),
     ReleaseAllClickThrough,
     ToggleAllStickersHidden,
 }
@@ -255,6 +256,88 @@ impl Render for TrayMenuView {
                             this.trigger(TrayMenuCommand::StartScreenshot, window);
                         }),
                     ))
+                    .child(
+                        div()
+                            .id("tray-item-delayed-screenshot")
+                            .h(px(spx(ui_scale, 30.0)))
+                            .px(px(spx(ui_scale, 8.0)))
+                            .rounded(px(spx(ui_scale, 7.0)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spx(ui_scale, 6.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spx(ui_scale, 8.0)))
+                                    .min_w_0()
+                                    .child(app_icon(
+                                        AppIcon::PinScreen,
+                                        spx(ui_scale, 13.0),
+                                        palette.text_secondary,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(spx(ui_scale, 12.0)))
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .child(t!("tray.delayed_screenshot")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spx(ui_scale, 4.0)))
+                                    .child(
+                                        div()
+                                            .id("tray-delay-3s")
+                                            .px(px(spx(ui_scale, 6.0)))
+                                            .py(px(spx(ui_scale, 2.0)))
+                                            .rounded(px(spx(ui_scale, 5.0)))
+                                            .bg(palette.bg_surface)
+                                            .hover(|s| s.bg(palette.accent_blue_soft))
+                                            .cursor_pointer()
+                                            .text_size(px(spx(ui_scale, 10.5)))
+                                            .text_color(palette.accent_blue)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trigger(
+                                                        TrayMenuCommand::StartDelayedScreenshot(3),
+                                                        window,
+                                                    );
+                                                }),
+                                            )
+                                            .child("3s"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tray-delay-5s")
+                                            .px(px(spx(ui_scale, 6.0)))
+                                            .py(px(spx(ui_scale, 2.0)))
+                                            .rounded(px(spx(ui_scale, 5.0)))
+                                            .bg(palette.bg_surface)
+                                            .hover(|s| s.bg(palette.accent_blue_soft))
+                                            .cursor_pointer()
+                                            .text_size(px(spx(ui_scale, 10.5)))
+                                            .text_color(palette.accent_blue)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trigger(
+                                                        TrayMenuCommand::StartDelayedScreenshot(5),
+                                                        window,
+                                                    );
+                                                }),
+                                            )
+                                            .child("5s"),
+                                    ),
+                            ),
+                    )
                     .child(tray_menu_row(
                         TrayRowSpec {
                             id: "tray-item-release-click-through",

@@ -746,9 +746,9 @@ pub(crate) fn execute_save_action(
     .detach();
 }
 
-/// Crops `selection` off the UI thread via [`spawn_tracked_task`], ingests the cropped PNG into
-/// history, and hands the physical [`ScreenRect`], logical size, and PNG bytes to the existing
-/// [`ShellController::open_pin_sticker_from_screenshot`] API.
+/// Immediately opens a desktop pin sticker from the cropped BGRA buffer (zero wait for PNG
+/// encoding or storage I/O), then encodes PNG and ingests into history asynchronously off the UI
+/// thread, binding the persisted [`cbx_model::ClipItemId`] back to the open sticker once ready.
 pub(crate) fn execute_pin_action(
     runtime: &Rc<AppRuntime>,
     frame: Arc<CapturedDisplayFrame>,
@@ -769,23 +769,62 @@ pub(crate) fn execute_pin_action(
     let logical_h = (selection.height as f32 / scale).max(1.0);
     let phys_rect = selection.to_screen_rect();
 
-    let (tx, rx) = mpsc::channel::<Result<(cbx_model::ClipItemId, Vec<u8>), String>>();
+    let local_rect = SelectionRect::new(
+        selection.x.saturating_sub(frame.bounds.0),
+        selection.y.saturating_sub(frame.bounds.1),
+        selection.width,
+        selection.height,
+    );
+    let Some((width_px, height_px, cropped)) = crop_bgra_region(&frame, local_rect) else {
+        sink.push_toast(
+            crate::t!("screenshot.pin_failed", error = "empty screenshot crop").into_owned(),
+        );
+        return;
+    };
+    let final_bgra = if annotations.is_empty() {
+        cropped
+    } else {
+        cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra(
+            width_px,
+            height_px,
+            &cropped,
+            &annotations,
+        )
+    };
+    let bgra_for_ingest = final_bgra.clone();
+
+    let Some(sticker_id) = weak_shell.upgrade().map(|ctrl| {
+        ctrl.borrow_mut().open_pin_sticker_from_screenshot(
+            crate::shell::screenshot::ScreenshotPinRequest {
+                selection: phys_rect,
+                logical_w,
+                logical_h,
+                width_px,
+                height_px,
+                bgra_bytes: final_bgra,
+            },
+            cx,
+        )
+    }) else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<cbx_model::ClipItemId, String>>();
     let _ = spawn_tracked_task(
         "cbx-screenshot-pin",
         move || {
-            let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
-                Ok(res) => res,
+            let png_bytes = match encode_bgra_to_png_bytes(width_px, height_px, &bgra_for_ingest) {
+                Ok(bytes) => bytes,
                 Err(err) => {
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send(Err(err.to_string()));
                     return;
                 }
             };
-            let png_for_sticker = encoded.png_bytes.clone();
             let event = CapturedClipboardEvent {
                 payload: ClipboardPayload::Image {
-                    png_bytes: encoded.png_bytes,
-                    width: encoded.width,
-                    height: encoded.height,
+                    png_bytes,
+                    width: width_px,
+                    height: height_px,
                 },
                 native_formats: Vec::new(),
                 source_app_name: Some("ClipboardX".to_owned()),
@@ -796,7 +835,7 @@ pub(crate) fn execute_pin_action(
             match engine.ingest_event(event) {
                 Ok(Some(item_id)) => {
                     sink.notify_ui(UiEvent::HistoryUpdated);
-                    let _ = tx.send(Ok((item_id, png_for_sticker)));
+                    let _ = tx.send(Ok(item_id));
                 }
                 Ok(None) => {
                     let _ = tx.send(Err("screenshot clip was not persisted".to_owned()));
@@ -817,18 +856,17 @@ pub(crate) fn execute_pin_action(
     cx.spawn(async move |cx| {
         loop {
             match rx.try_recv() {
-                Ok(Ok((item_id, png_bytes))) => {
+                Ok(Ok(item_id)) => {
                     cx.update(|cx| {
                         if let Some(ctrl) = weak_shell.upgrade() {
-                            ctrl.borrow_mut().open_pin_sticker_from_screenshot(
-                                item_id, phys_rect, logical_w, logical_h, png_bytes, cx,
-                            );
+                            ctrl.borrow_mut()
+                                .attach_ingested_clip_to_sticker(sticker_id, item_id, cx);
                         }
                     });
                     return;
                 }
                 Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "screenshot pin failed");
+                    tracing::warn!(error = %err, "screenshot pin history ingest failed");
                     sink_ui
                         .push_toast(crate::t!("screenshot.pin_failed", error = err).into_owned());
                     return;

@@ -266,6 +266,7 @@ vault:
 tray:
   show_hide: "Show / Hide ClipboardX"
   screenshot: "Area Screenshot"
+  delayed_screenshot: "Delayed Screenshot"
   release_click_through: "Release All Click-through"
   toggle_stickers_hidden: "Hide / Show All Stickers"
   pause_manual: "Pause Capture"
@@ -936,6 +937,7 @@ sync:
   missing_endpoint_err: "Please enter a valid WebDAV endpoint URL"
   missing_e2ee_pass_err: "Please set an E2EE sync passphrase of at least 6 characters"
 screenshot:
+  delayed_toast: "Screenshot in %{secs}s…"
   loupe_copy_hint: "C copy color · Tab toggle"
   toolbar:
     shape: "Shape (Rectangle / Ellipse)"

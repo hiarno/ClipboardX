@@ -95,6 +95,9 @@ pub(crate) enum ScreenshotOutcome {
     ColorPicked {
         text: String,
     },
+    DelayRecapture {
+        delay_secs: u8,
+    },
     Cancelled,
 }
 

@@ -266,6 +266,7 @@ vault:
 tray:
   show_hide: "显示 / 隐藏 ClipboardX"
   screenshot: "区域截图"
+  delayed_screenshot: "延时截图"
   release_click_through: "解除全部贴图穿透"
   toggle_stickers_hidden: "隐藏 / 显示全部贴图"
   pause_manual: "暂停监听"
@@ -936,6 +937,7 @@ sync:
   missing_endpoint_err: "请先填写有效的 WebDAV 服务器地址"
   missing_e2ee_pass_err: "请设置至少 6 位的端到端加密同步主口令"
 screenshot:
+  delayed_toast: "%{secs} 秒后开始截图…"
   loupe_copy_hint: "按 C 复制色值 · Tab 切格式"
   toolbar:
     shape: "形状（矩形 / 椭圆）"

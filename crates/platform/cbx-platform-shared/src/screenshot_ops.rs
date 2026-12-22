@@ -5,7 +5,10 @@ use cbx_model::{
     CapturedDisplayFrame, PlatformError, ScreenPoint, ScreenRect, ScreenWindowRect, SelectionRect,
     point_in_rect,
 };
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType, ImageEncoder,
+    codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder},
+};
 
 /// Crops `local_phys_rect` (in display-local physical pixel coordinates) out of `frame`'s
 /// tightly packed top-down 32-bit `BGRA` buffer.
@@ -135,13 +138,14 @@ pub fn encode_bgra_to_png_bytes(
         )));
     }
 
-    let mut rgba = Vec::with_capacity(expected_len);
-    for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
-        rgba.extend_from_slice(&[r, g, b, a]);
+    let mut rgba = bgra.to_vec();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
 
     let mut png_bytes = Vec::new();
-    let encoder = PngEncoder::new(&mut png_bytes);
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, PngFilterType::Sub);
     encoder
         .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|err| PlatformError::Screenshot(format!("PNG encode failed: {err}")))?;

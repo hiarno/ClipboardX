@@ -45,6 +45,16 @@ struct OverlayLaunchContext {
     pending_count: Rc<Cell<usize>>,
 }
 
+/// Parameters for instantaneously opening a desktop pin sticker from a cropped screenshot region.
+pub(crate) struct ScreenshotPinRequest {
+    pub(crate) selection: cbx_model::ScreenRect,
+    pub(crate) logical_w: f32,
+    pub(crate) logical_h: f32,
+    pub(crate) width_px: u32,
+    pub(crate) height_px: u32,
+    pub(crate) bgra_bytes: Vec<u8>,
+}
+
 /// Active fullscreen screenshot overlay window tracked on [`ShellController`].
 pub(crate) struct OpenScreenshotOverlay {
     pub(crate) handle: AnyWindowHandle,
@@ -91,6 +101,8 @@ impl ShellController {
             }
         }
 
+        self.delayed_screenshot_gen
+            .set(self.delayed_screenshot_gen.get().wrapping_add(1));
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
         self.close_tray_menu(cx);
@@ -370,11 +382,47 @@ impl ShellController {
         }
     }
 
+    /// Schedules a screenshot session after `delay_secs` seconds (e.g., 3s / 5s) so users can
+    /// open transient OS menus, tooltips, or hover popups before capture freezes the screen.
+    pub(crate) fn start_delayed_screenshot_session(&mut self, delay_secs: u8, cx: &mut App) {
+        let secs = delay_secs.clamp(1, 15);
+        self.close_all_screenshot_overlays(cx);
+        self.close_hover_preview(cx);
+        self.close_external_context_menu(cx);
+        self.close_tray_menu(cx);
+
+        let delay_gen = self.delayed_screenshot_gen.get().wrapping_add(1);
+        self.delayed_screenshot_gen.set(delay_gen);
+        self.runtime
+            .push_toast(crate::t!("screenshot.delayed_toast", secs = secs).into_owned());
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(u64::from(secs)))
+                .await;
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                if shell.delayed_screenshot_gen.get() != delay_gen {
+                    return;
+                }
+                shell.start_screenshot_session(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Handles the terminal outcome from any per-display screenshot overlay.
     pub(crate) fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, cx: &mut App) {
         self.close_all_screenshot_overlays(cx);
         match outcome {
             ScreenshotOutcome::Cancelled => {}
+            ScreenshotOutcome::DelayRecapture { delay_secs } => {
+                self.start_delayed_screenshot_session(delay_secs, cx);
+            }
             ScreenshotOutcome::ColorPicked { text } => {
                 let payload = ClipboardPayload::Text {
                     plain: text.clone(),
@@ -494,18 +542,24 @@ impl ShellController {
         }
     }
 
-    /// Opens the existing `PinStickerView` window directly from a cropped screenshot region,
-    /// anchoring the inner 1:1 image rectangle at the captured physical [`cbx_model::ScreenRect`]
-    /// (compensating for `PIN_WINDOW_MARGIN` shadow padding).
+    /// Opens the existing `PinStickerView` window immediately from a cropped BGRA screenshot
+    /// buffer (zero wait for PNG encoding or SQLite/CAS ingest), anchoring the inner 1:1 image
+    /// rectangle at the captured physical [`cbx_model::ScreenRect`]. Returns the assigned
+    /// `sticker_id` so the background ingest worker can bind the persisted [`cbx_model::ClipItemId`]
+    /// asynchronously via [`Self::attach_ingested_clip_to_sticker`].
     pub(crate) fn open_pin_sticker_from_screenshot(
         &mut self,
-        item_id: cbx_model::ClipItemId,
-        selection: cbx_model::ScreenRect,
-        logical_w: f32,
-        logical_h: f32,
-        png_bytes: Vec<u8>,
+        req: ScreenshotPinRequest,
         cx: &mut App,
-    ) {
+    ) -> u64 {
+        let ScreenshotPinRequest {
+            selection,
+            logical_w,
+            logical_h,
+            width_px,
+            height_px,
+            bgra_bytes,
+        } = req;
         use crate::history::preview::PreparedPreview;
         use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
         use crate::shell::pin_sticker::{
@@ -514,20 +568,38 @@ impl ShellController {
         };
 
         self.close_hover_preview(cx);
-        let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
-            return;
+        let placeholder_item = cbx_model::ClipItem {
+            summary: cbx_model::ClipSummary {
+                id: cbx_model::ClipItemId(0),
+                content_hash: String::new(),
+                kind: cbx_model::ClipKind::Image,
+                subtype: cbx_model::SmartSubtype::Plain,
+                detected_lang: None,
+                preview_text: format!("{width_px}x{height_px}"),
+                alias: String::new(),
+                ocr_text: String::new(),
+                thumb_ref: None,
+                source_app_name: Some("ClipboardX".to_owned()),
+                is_favorite: false,
+                pin_order: None,
+                group_id: None,
+                use_count: 0,
+                byte_size: bgra_bytes.len() as u64,
+                meta_json: format!(r#"{{"width":{width_px},"height":{height_px}}}"#),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
+                match_snippet: None,
+            },
+            full_text: String::new(),
+            formats: Vec::new(),
         };
-        let prepared = PreparedPreview::from_item(&item);
-        let source_dims = crate::image_registry::png_dimensions(&png_bytes);
-        let image = self
-            .runtime
-            .get_or_load_image_full(item_id)
-            .map(|full| full.image)
-            .or_else(|| {
-                Some(crate::image_registry::CachedGpuImage::Encoded(Arc::new(
-                    gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png_bytes),
-                )))
-            });
+        let prepared = PreparedPreview::from_item(&placeholder_item);
+        let source_dims = Some((width_px, height_px));
+        let image = CachedGpuImage::from_bgra_image(width_px, height_px, bgra_bytes);
 
         let base_w = logical_w.max(24.0);
         let base_h = logical_h.max(24.0);
@@ -564,7 +636,7 @@ impl ShellController {
 
         let mut payload = PinStickerPayload {
             sticker_id,
-            item: Rc::new(item),
+            item: Rc::new(placeholder_item),
             prepared: Rc::new(prepared),
             image,
             source_dims,
@@ -661,5 +733,25 @@ impl ShellController {
             });
         })
         .detach();
+        sticker_id
+    }
+
+    /// Binds a newly persisted [`cbx_model::ClipItemId`] to an already-open screenshot sticker.
+    pub(crate) fn attach_ingested_clip_to_sticker(
+        &mut self,
+        sticker_id: u64,
+        item_id: cbx_model::ClipItemId,
+        cx: &mut App,
+    ) {
+        let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
+            return;
+        };
+        if let Some((_, _, _, view)) = self
+            .pin_stickers
+            .iter()
+            .find(|(sid, _, _, _)| *sid == sticker_id)
+        {
+            view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+        }
     }
 }

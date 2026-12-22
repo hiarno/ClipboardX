@@ -478,6 +478,7 @@ pub struct PinStickerView {
     pub(super) annotation_dragging: bool,
     pub(super) annotations: AnnotationFsm,
     pub(super) editing_base_bgra: Option<(u32, u32, Vec<u8>)>,
+    pub(super) last_annotation_preview_at: Option<Instant>,
     pub(super) uploaded_gpu_max_edge: Option<u32>,
     pub(super) ocr_overlay: StickerOcrState,
     pub(super) card_hovered: bool,
@@ -563,6 +564,7 @@ impl PinStickerView {
             annotation_dragging: false,
             annotations: AnnotationFsm::new(),
             editing_base_bgra: None,
+            last_annotation_preview_at: None,
             uploaded_gpu_max_edge: initial_gpu_edge,
             ocr_overlay: StickerOcrState::default(),
             card_hovered: false,
@@ -582,6 +584,15 @@ impl PinStickerView {
 
     pub fn item_id(&self) -> ClipItemId {
         self.payload.item.summary.id
+    }
+
+    /// Attaches the persisted [`ClipItem`] produced by background screenshot history ingest
+    /// once an instantaneously opened screenshot sticker finishes writing to CAS storage.
+    pub(crate) fn attach_ingested_item(&mut self, item: ClipItem, cx: &mut Context<'_, Self>) {
+        let prepared = PreparedPreview::from_item(&item);
+        self.payload.item = Rc::new(item);
+        self.payload.prepared = Rc::new(prepared);
+        cx.notify();
     }
 
     /// Refreshes this live sticker when background OCR or inline editing updates the underlying
@@ -1069,7 +1080,7 @@ impl PinStickerView {
                 .event_pos_to_annotation_point(f32::from(ev.position.x), f32::from(ev.position.y))
         {
             self.annotations.pointer_move(pt);
-            self.rebuild_transformed_gpu_image(window, cx);
+            self.rebuild_transformed_gpu_image_throttled(window, cx);
             cx.notify();
         }
     }

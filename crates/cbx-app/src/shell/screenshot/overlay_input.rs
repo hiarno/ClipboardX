@@ -378,6 +378,15 @@ impl ScreenshotOverlayView {
                     cx.stop_propagation();
                 }
             }
+            "3" | "5"
+                if !primary_mod
+                    && !ev.keystroke.modifiers.control
+                    && matches!(self.fsm.state(), ScreenshotState::HoverSnap { .. }) =>
+            {
+                let delay_secs = if key == "5" { 5 } else { 3 };
+                self.emit_outcome(ScreenshotOutcome::DelayRecapture { delay_secs });
+                cx.stop_propagation();
+            }
             "=" | "+"
                 if !primary_mod
                     && !ev.keystroke.modifiers.control
