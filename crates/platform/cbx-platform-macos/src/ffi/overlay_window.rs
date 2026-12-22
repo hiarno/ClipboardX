@@ -122,6 +122,11 @@ mod native {
         phys_y: i32,
     }
 
+    struct SetWindowVisibleTask {
+        handle: NativeWindowHandle,
+        visible: bool,
+    }
+
     fn point_in_rect(pt: (i32, i32), rect: ScreenRect) -> bool {
         pt.0 >= rect.0 && pt.0 < rect.2 && pt.1 >= rect.1 && pt.1 < rect.3
     }
@@ -267,23 +272,33 @@ mod native {
         true
     }
 
-    pub(super) fn set_window_visible(handle: NativeWindowHandle, visible: bool) -> bool {
+    unsafe extern "C" fn apply_set_window_visible_trampoline(ctx: *mut c_void) {
         let _pool = AutoreleasePool::new();
-        // SAFETY: Resolves `handle` against live `[NSApp windows]` and shows/hides it cleanly
-        // while preserving macOS Accessory activation policy.
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `set_window_visible`.
+        let task = unsafe { Box::from_raw(ctx.cast::<SetWindowVisibleTask>()) };
+        // SAFETY: Runs asynchronously on the main GCD queue outside any GPUI `App` borrow so
+        // AppKit visibility callbacks never re-enter a borrowed `App` cell.
         unsafe {
-            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
-                return false;
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
+                return;
             };
             ensure_accessory_activation_policy();
-            if visible {
+            if task.visible {
                 msg_void0(win, sel(c"orderFrontRegardless"));
             } else {
                 msg_void1_ptr(win, sel(c"orderOut:"), null_mut());
                 ensure_accessory_activation_policy();
             }
-            true
         }
+    }
+
+    pub(super) fn set_window_visible(handle: NativeWindowHandle, visible: bool) -> bool {
+        let boxed = Box::new(SetWindowVisibleTask { handle, visible });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_set_window_visible_trampoline,
+        );
+        true
     }
 }
 

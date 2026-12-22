@@ -355,20 +355,46 @@ impl ShellController {
     }
 
     /// Toggles OS visibility for all open desktop pin-sticker windows via
-    /// [`cbx_platform::WindowFrameBackend::set_window_visible`].
-    pub(crate) fn toggle_all_stickers_hidden(&mut self, _cx: &mut App) {
+    /// [`cbx_platform::WindowFrameBackend::set_window_visible`], releasing GPU textures and
+    /// unbinding window roles while hidden.
+    pub(crate) fn toggle_all_stickers_hidden(&mut self, cx: &mut App) {
+        use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
+
         if self.pin_stickers.is_empty() {
             return;
         }
         self.stickers_hidden = !self.stickers_hidden;
         let visible = !self.stickers_hidden;
-        for (_, _, native, _) in &self.pin_stickers {
-            if let Some(h) = *native {
-                let _ = self
-                    .runtime
-                    .platform
-                    .window_frame
-                    .set_window_visible(h, visible);
+        for (_, handle, native, view) in &self.pin_stickers {
+            if visible {
+                schedule_pin_sticker_window_bind(*native, cx);
+                let view = view.clone();
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.restore_gpu_resources(window, cx));
+                });
+                if let Some(h) = *native {
+                    let _ = self
+                        .runtime
+                        .platform
+                        .window_frame
+                        .set_window_visible(h, true);
+                }
+            } else {
+                let view = view.clone();
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));
+                });
+                if let Some(h) = *native {
+                    self.runtime
+                        .platform
+                        .window_frame
+                        .unbind_window_role(WindowRole::PinSticker, Some(h));
+                    let _ = self
+                        .runtime
+                        .platform
+                        .window_frame
+                        .set_window_visible(h, false);
+                }
             }
         }
     }

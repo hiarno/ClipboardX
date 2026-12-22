@@ -20,9 +20,9 @@ use cbx_shell_fsm::{
 use cbx_ui_primitives::{ThemePalette, mono_font_family, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, ScrollDelta,
-    ScrollEvent, SharedString, Window, div, hsla, img, px, rgb,
+    AnyElement, App, Context, CursorStyle, FocusHandle, Focusable, FontWeight, Global, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render,
+    ScrollDelta, ScrollEvent, SharedString, Window, div, hsla, img, px, rgb,
 };
 
 use crate::focus_driver::focus_raw_handle;
@@ -33,6 +33,32 @@ use crate::shell::screenshot::actions::{
     compute_toolbar_position, format_color_copy_text, hit_test_resize_handle, sample_loupe_grid,
 };
 use crate::t;
+
+gpui_kit::actions!(cbx_screenshot_overlay, [ToggleLoupeColorFormat]);
+
+const SCREENSHOT_OVERLAY_KEY_CONTEXT: &str = "ClipboardXScreenshotOverlay";
+
+struct ScreenshotOverlayKeyBindingsInstalled;
+impl Global for ScreenshotOverlayKeyBindingsInstalled {}
+
+fn ensure_screenshot_overlay_key_bindings(cx: &mut App) {
+    if cx.has_global::<ScreenshotOverlayKeyBindingsInstalled>() {
+        return;
+    }
+    cx.set_global(ScreenshotOverlayKeyBindingsInstalled);
+    cx.bind_keys([
+        KeyBinding::new(
+            "tab",
+            ToggleLoupeColorFormat,
+            Some(SCREENSHOT_OVERLAY_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            ToggleLoupeColorFormat,
+            Some(SCREENSHOT_OVERLAY_KEY_CONTEXT),
+        ),
+    ]);
+}
 
 const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const HANDLE_HIT_RADIUS_LOGICAL: f32 = 8.0;
@@ -98,6 +124,7 @@ impl ScreenshotOverlayView {
         let _ = fsm.transition(ScreenshotInput::StartSession {
             display_bounds: frame.bounds,
         });
+        ensure_screenshot_overlay_key_bindings(cx);
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
 
@@ -460,11 +487,6 @@ impl ScreenshotOverlayView {
                     self.emit_outcome(ScreenshotOutcome::ColorPicked { text });
                     cx.stop_propagation();
                 }
-            }
-            "tab" => {
-                self.rgb_mode = !self.rgb_mode;
-                cx.notify();
-                cx.stop_propagation();
             }
             "up" => {
                 self.apply_fsm_input(
@@ -1084,11 +1106,16 @@ impl Render for ScreenshotOverlayView {
         let mut root = div()
             .id("screenshot-overlay-root")
             .debug_selector(|| "screenshot-overlay-root".to_owned())
+            .key_context(SCREENSHOT_OVERLAY_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .cursor(CursorStyle::Crosshair)
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &ToggleLoupeColorFormat, _, cx| {
+                this.rgb_mode = !this.rgb_mode;
+                cx.notify();
+            }))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))

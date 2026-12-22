@@ -641,6 +641,17 @@ impl PinStickerView {
         }
     }
 
+    /// Re-uploads the transformed BGRA buffer to the GPU when a hidden sticker becomes visible.
+    pub(super) fn restore_gpu_resources(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.payload.image.is_none() && self.payload.source_bgra.is_some() {
+            self.rebuild_transformed_gpu_image(window, cx);
+        }
+    }
+
     pub(super) fn visual_size(&self) -> (f32, f32) {
         if self.payload.mode == PinStickerMode::FramelessCapture {
             let (bw, bh) = if self.rotation_quarter_turns % 2 == 1 {
