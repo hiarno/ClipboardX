@@ -6,43 +6,14 @@
 //!    optional soft outer glow, and `Text`) are composited in strict Z-order so partial
 //!    freehand erasing can restore any portion of prior marks back to the clean base image.
 
-use std::sync::OnceLock;
-
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::FontRef;
 use cbx_model::{AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
+    Transform,
 };
 
-static EMBEDDED_FONT_BYTES: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
-
-/// Candidate system font files for non-Latin (CJK) glyph fallback when exporting rasterized text.
-const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/System/Library/Fonts/STHeiti Medium.ttc",
-    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    "C:\\Windows\\Fonts\\msyh.ttc",
-    "C:\\Windows\\Fonts\\simhei.ttf",
-];
-
-fn load_system_cjk_font_bytes() -> Option<&'static [u8]> {
-    static BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    BYTES
-        .get_or_init(|| {
-            for path in SYSTEM_CJK_FONT_CANDIDATES {
-                if let Ok(raw) = std::fs::read(path)
-                    && FontRef::try_from_slice_and_index(&raw, 0).is_ok()
-                {
-                    return Some(raw);
-                }
-            }
-            None
-        })
-        .as_deref()
-}
+use crate::annotation_text::{draw_text_ab_glyph, fallback_cjk_font, primary_embedded_font};
 
 /// Composites `annotations` onto a BGRA8 image buffer without touching any GPU/UI window.
 ///
@@ -76,9 +47,8 @@ pub fn composite_annotations_onto_bgra(
     // marks in strict Z-order so partial erasing cleanly restores prior marks back to `clean_base`.
     if let Some(clean_base) = bgra_to_premul_pixmap(width, height, &out) {
         let mut pixmap = clean_base.clone();
-        let font = FontRef::try_from_slice(EMBEDDED_FONT_BYTES).ok();
-        let fallback_font = load_system_cjk_font_bytes()
-            .and_then(|bytes| FontRef::try_from_slice_and_index(bytes, 0).ok());
+        let font = primary_embedded_font();
+        let fallback_font = fallback_cjk_font();
         for item in annotations {
             match &item.kind {
                 AnnotationKind::Mosaic { rect, block_size } => {
@@ -163,32 +133,54 @@ pub fn composite_annotations_for_preview_excluding(
     let Some(sel) = selected_id else {
         return out;
     };
-    let Some((start, end)) = visible
-        .iter()
-        .find(|it| it.id == sel)
-        .and_then(AnnotationItem::arrow_endpoints)
-    else {
+    let Some(selected_item) = visible.iter().find(|it| it.id == sel) else {
         return out;
     };
-    if let Some(mut pixmap) = bgra_to_premul_pixmap(width, height, &out) {
-        let fill = make_paint(AnnotationColor::WHITE, None);
-        let stroke_paint = make_paint(AnnotationColor::BLUE, None);
+    if let Some((start, end)) = selected_item.arrow_endpoints() {
+        if let Some(mut pixmap) = bgra_to_premul_pixmap(width, height, &out) {
+            let fill = make_paint(AnnotationColor::WHITE, None);
+            let stroke_paint = make_paint(AnnotationColor::BLUE, None);
+            let stroke = Stroke {
+                width: 2.0,
+                ..Stroke::default()
+            };
+            for pt in [start, end] {
+                if let Some(circle) = PathBuilder::from_circle(pt.x, pt.y, 5.0) {
+                    pixmap.fill_path(
+                        &circle,
+                        &fill,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                    pixmap.stroke_path(
+                        &circle,
+                        &stroke_paint,
+                        &stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+            premul_pixmap_to_bgra(&pixmap, &mut out);
+        }
+    } else if let Some(bounds) = selected_item.text_bounding_rect()
+        && let Some(mut pixmap) = bgra_to_premul_pixmap(width, height, &out)
+        && let Some(sk_rect) = tiny_skia::Rect::from_xywh(
+            (bounds.x - 4.0).max(0.5),
+            (bounds.y - 3.0).max(0.5),
+            bounds.width + 8.0,
+            bounds.height + 6.0,
+        )
+    {
+        let path = PathBuilder::from_rect(sk_rect);
+        let stroke_paint = make_paint(AnnotationColor::BLUE, Some(220));
         let stroke = Stroke {
-            width: 2.0,
+            width: 1.5,
+            dash: StrokeDash::new(vec![5.0, 3.0], 0.0),
             ..Stroke::default()
         };
-        for pt in [start, end] {
-            if let Some(circle) = PathBuilder::from_circle(pt.x, pt.y, 5.0) {
-                pixmap.fill_path(
-                    &circle,
-                    &fill,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-                pixmap.stroke_path(&circle, &stroke_paint, &stroke, Transform::identity(), None);
-            }
-        }
+        pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
         premul_pixmap_to_bgra(&pixmap, &mut out);
     }
     out
@@ -998,82 +990,6 @@ fn draw_tapered_arrow(
         Transform::identity(),
         None,
     );
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "glyph rasterizer accepts target pixmap, primary/fallback fonts, text payload, origin, size, and RGBA color"
-)]
-fn draw_text_ab_glyph(
-    pixmap: &mut Pixmap,
-    font: &FontRef<'_>,
-    fallback_font: Option<&FontRef<'_>>,
-    text: &str,
-    origin_x: f32,
-    origin_y: f32,
-    font_size: f32,
-    color: AnnotationColor,
-) {
-    let scale = PxScale::from(font_size.clamp(8.0, 120.0));
-    let scaled_primary = font.as_scaled(scale);
-    let scaled_fallback = fallback_font.map(|f| f.as_scaled(scale));
-    let line_height = (font_size.clamp(8.0, 120.0) * 1.35).max(font_size.clamp(8.0, 120.0) + 4.0);
-    let mut baseline = origin_y + scaled_primary.ascent();
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-
-    let mut cursor_x = origin_x;
-    for ch in text.chars() {
-        if ch == '\r' {
-            continue;
-        }
-        if ch == '\n' {
-            cursor_x = origin_x;
-            baseline += line_height;
-            continue;
-        }
-        let primary_id = scaled_primary.glyph_id(ch);
-        let (use_font, glyph_id, advance) = if primary_id.0 != 0 {
-            (font, primary_id, scaled_primary.h_advance(primary_id))
-        } else if let (Some(fb), Some(s_fb)) = (fallback_font, scaled_fallback.as_ref()) {
-            let fb_id = s_fb.glyph_id(ch);
-            if fb_id.0 != 0 {
-                (fb, fb_id, s_fb.h_advance(fb_id))
-            } else {
-                (font, primary_id, scaled_primary.h_advance(primary_id))
-            }
-        } else {
-            (font, primary_id, scaled_primary.h_advance(primary_id))
-        };
-
-        let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline));
-        if let Some(outlined) = use_font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if px < 0 || py < 0 || px >= pw || py >= ph {
-                    return;
-                }
-                let src_a = (cov * f32::from(color.a) / 255.0).clamp(0.0, 1.0);
-                if src_a <= 0.001 {
-                    return;
-                }
-                let inv_a = 1.0 - src_a;
-                let idx = (py as usize * pw as usize + px as usize) * 4;
-                let sr = f32::from(color.r) * src_a;
-                let sg = f32::from(color.g) * src_a;
-                let sb = f32::from(color.b) * src_a;
-                let sa = 255.0 * src_a;
-                data[idx] = (sr + f32::from(data[idx]) * inv_a).clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (sg + f32::from(data[idx + 1]) * inv_a).clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (sb + f32::from(data[idx + 2]) * inv_a).clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (sa + f32::from(data[idx + 3]) * inv_a).clamp(0.0, 255.0) as u8;
-            });
-        }
-        cursor_x += advance;
-    }
 }
 
 #[cfg(test)]

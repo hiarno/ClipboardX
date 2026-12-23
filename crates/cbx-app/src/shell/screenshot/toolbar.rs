@@ -819,7 +819,10 @@ impl ScreenshotOverlayView {
         }
 
         let size_label = if tool == AnnotationTool::Text {
-            format!("{}pt", self.annotations.font_size.round() as u32)
+            format!(
+                "{}pt",
+                (self.annotations.font_size / self.safe_scale()).round() as u32
+            )
         } else {
             format!("{}px", self.annotations.stroke_width.round() as u32)
         };

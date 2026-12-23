@@ -8,6 +8,8 @@ mod overlay_render;
 pub mod overlay_view;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_tests;
 mod toolbar;
 
 use std::cell::{Cell, RefCell};

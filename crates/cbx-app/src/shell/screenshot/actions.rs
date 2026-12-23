@@ -195,6 +195,7 @@ pub(crate) fn format_color_copy_text(color: RgbColor, rgb_mode: bool) -> String 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScreenshotCursorContext {
     pub editing_text: bool,
+    pub dragging_text_box: bool,
     pub tool: AnnotationTool,
     pub hovered_handle: Option<ResizeHandle>,
     pub dragging_handle: Option<ResizeHandle>,
@@ -218,6 +219,9 @@ pub(crate) const fn resize_handle_cursor(handle: ResizeHandle) -> CursorStyle {
 
 /// Resolves the overlay canvas cursor from the current tool, drag, hover, and text-edit state.
 pub(crate) fn resolve_screenshot_cursor(ctx: ScreenshotCursorContext) -> CursorStyle {
+    if ctx.dragging_text_box {
+        return CursorStyle::ClosedHand;
+    }
     if ctx.editing_text {
         return CursorStyle::IBeam;
     }
@@ -986,6 +990,7 @@ mod tests {
     fn resolve_screenshot_cursor_tracks_edit_resize_select_and_drag_states() {
         let idle = ScreenshotCursorContext {
             editing_text: false,
+            dragging_text_box: false,
             tool: AnnotationTool::Select,
             hovered_handle: None,
             dragging_handle: None,
@@ -1046,6 +1051,17 @@ mod tests {
             ..idle
         };
         assert_eq!(resolve_screenshot_cursor(text_tool), CursorStyle::IBeam);
+
+        let dragging_text = ScreenshotCursorContext {
+            editing_text: true,
+            dragging_text_box: true,
+            tool: AnnotationTool::Text,
+            ..idle
+        };
+        assert_eq!(
+            resolve_screenshot_cursor(dragging_text),
+            CursorStyle::ClosedHand
+        );
     }
 
     #[test]

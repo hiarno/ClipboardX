@@ -22,8 +22,8 @@ use cbx_ui_primitives::ThemePalette;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, Global, KeyBinding, MouseButton, ObjectFit,
-    Render, Subscription, Window, div, img, px,
+    App, Context, Entity, FocusHandle, Focusable, Global, KeyBinding, MouseButton, MouseDownEvent,
+    ObjectFit, Render, Subscription, Window, div, img, px,
 };
 
 use crate::focus_driver::{focus_raw_handle, focus_textarea};
@@ -113,6 +113,14 @@ struct AnnotationBaseCache {
     base_bgra: Vec<u8>,
 }
 
+/// Active drag gesture repositioning the live virtual text input box inside the selection.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextBoxDragState {
+    pub(super) text_id: u64,
+    pub(super) pointer_start_local: (f32, f32),
+    pub(super) initial_pos_phys: AnnotationPoint,
+}
+
 /// Interactive fullscreen selection overlay bound to one [`CapturedDisplayFrame`].
 pub(crate) struct ScreenshotOverlayView {
     pub(super) runtime: Rc<AppRuntime>,
@@ -128,6 +136,7 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) annotating_active: bool,
     pub(super) text_input: Entity<TextareaState>,
     pub(super) editing_text_id: Option<u64>,
+    pub(super) text_box_drag: Option<TextBoxDragState>,
     pub(super) wheel_pixel_accum: f32,
     _text_input_sub: Subscription,
     pub(super) ocr_panel: OcrPanelState,
@@ -218,6 +227,16 @@ impl ScreenshotOverlayView {
         );
 
         let ocr_panel = OcrPanelState::new(window, cx);
+        let init_scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
+            frame.scale_factor
+        } else {
+            1.0
+        };
+        let mut annotations = AnnotationFsm::new();
+        annotations.font_size = (20.0 * init_scale).clamp(
+            cbx_shell_fsm::ANNOTATION_FONT_MIN,
+            cbx_shell_fsm::ANNOTATION_FONT_MAX,
+        );
 
         Self {
             runtime,
@@ -226,13 +245,14 @@ impl ScreenshotOverlayView {
             annotated_preview: None,
             annotation_base_cache: None,
             last_annotation_preview_at: None,
-            annotations: AnnotationFsm::new(),
+            annotations,
             shape_mode: ShapeSubTool::Rect,
             arrow_mode: ArrowSubTool::TaperedNumbered,
             mosaic_mode: MosaicSubTool::Brush,
             annotating_active: false,
             text_input,
             editing_text_id: None,
+            text_box_drag: None,
             wheel_pixel_accum: 0.0,
             _text_input_sub,
             ocr_panel,
@@ -440,6 +460,7 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.text_box_drag = None;
         self.editing_text_id = Some(id);
         let val = initial_text.to_owned();
         self.text_input
@@ -452,7 +473,75 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
+    pub(super) fn begin_text_box_drag(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(id) = self.editing_text_id else {
+            return;
+        };
+        let Some((pos, _, _, _)) = self.annotations.text_item_by_id(id) else {
+            return;
+        };
+        let lx = f32::from(ev.position.x);
+        let ly = f32::from(ev.position.y);
+        self.cursor_local = Some((lx, ly));
+        self.text_box_drag = Some(TextBoxDragState {
+            text_id: id,
+            pointer_start_local: (lx, ly),
+            initial_pos_phys: pos,
+        });
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn update_text_box_drag(
+        &mut self,
+        lx: f32,
+        ly: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(drag) = self.text_box_drag else {
+            return false;
+        };
+        let Some(sel) = self.fsm.active_selection() else {
+            self.text_box_drag = None;
+            return false;
+        };
+        let scale = self.safe_scale();
+        let dx_phys = (lx - drag.pointer_start_local.0) * scale;
+        let dy_phys = (ly - drag.pointer_start_local.1) * scale;
+        let max_x = (sel.width as f32 - 24.0 * scale).max(0.0);
+        let max_y = (sel.height as f32 - 20.0 * scale).max(0.0);
+        let next_pos = AnnotationPoint::new(
+            (drag.initial_pos_phys.x + dx_phys).clamp(0.0, max_x),
+            (drag.initial_pos_phys.y + dy_phys).clamp(0.0, max_y),
+        );
+        self.annotations.set_text_pos_by_id(drag.text_id, next_pos);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn finish_text_box_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.text_box_drag.take().is_none() {
+            return false;
+        }
+        if self.editing_text_id.is_some() {
+            focus_textarea(&self.text_input, None, window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn finish_text_editing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.text_box_drag = None;
         let Some(id) = self.editing_text_id.take() else {
             return;
         };
@@ -472,6 +561,12 @@ impl ScreenshotOverlayView {
     }
 
     pub(super) fn flush_pending_edits(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.text_box_drag = None;
+        if self.annotating_active {
+            self.annotating_active = false;
+            self.annotations.pointer_up();
+            self.refresh_annotated_preview(window, cx);
+        }
         if self.editing_text_id.is_some() {
             self.finish_text_editing(window, cx);
         }
@@ -635,6 +730,8 @@ impl ScreenshotOverlayView {
             let fs = self.annotations.font_size;
             self.annotations.update_text_style_by_id(id, color, fs);
             focus_textarea(&self.text_input, None, window, cx);
+        } else if self.annotations.update_selected_color(color) {
+            self.refresh_annotated_preview(window, cx);
         }
         cx.notify();
     }
@@ -645,8 +742,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let scale = self.safe_scale();
         if let Some(id) = self.editing_text_id {
-            let next_fs = (self.annotations.font_size + delta_steps * 2.0).clamp(
+            let next_fs = (self.annotations.font_size + delta_steps * 2.0 * scale).clamp(
                 cbx_shell_fsm::ANNOTATION_FONT_MIN,
                 cbx_shell_fsm::ANNOTATION_FONT_MAX,
             );
@@ -745,6 +843,7 @@ impl ScreenshotOverlayView {
         };
         ScreenshotCursorContext {
             editing_text: self.editing_text_id.is_some(),
+            dragging_text_box: self.text_box_drag.is_some(),
             tool: self.annotations.tool,
             hovered_handle,
             dragging_handle,
@@ -868,6 +967,7 @@ impl ScreenshotOverlayView {
     fn clear_selection_overlays(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.annotating_active = false;
         self.editing_text_id = None;
+        self.text_box_drag = None;
         self.annotations.reset_for_new_selection();
         if let Some(old) = self.annotated_preview.take() {
             release_gpu_image(old, Some(window), cx);
@@ -886,6 +986,10 @@ impl ScreenshotOverlayView {
         let prev_state = self.fsm.state();
         let effect = self.fsm.transition(input);
         let next_state = self.fsm.state();
+        // Snapshot committed annotations BEFORE `clear_selection_overlays` resets the annotation
+        // store on the `Selected -> Idle` commit transition; otherwise exported PNGs lose all marks.
+        let committed_annotations = matches!(effect, ScreenshotEffect::Commit { .. })
+            .then(|| self.annotations.items.clone());
         if matches!(prev_state, ScreenshotState::Selected { .. })
             && !matches!(next_state, ScreenshotState::Selected { .. })
         {
@@ -911,7 +1015,7 @@ impl ScreenshotOverlayView {
                     action,
                     selection,
                     frame: commit_frame,
-                    annotations: self.annotations.items.clone(),
+                    annotations: committed_annotations.unwrap_or_default(),
                 });
             }
             ScreenshotEffect::Dismissed => {

@@ -4,6 +4,7 @@
 //! keycode tables, hotkey slot planning, single-instance locks, and desktop capability traits.
 
 pub mod annotation_raster;
+mod annotation_text;
 pub mod audio_cue;
 pub mod clipboard;
 pub mod desktop;

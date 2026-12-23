@@ -7,7 +7,9 @@ use cbx_model::{
 use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, ScrollEvent, div, hsla, px, rgb};
+use gpui_kit::{
+    AnyElement, Context, CursorStyle, FontWeight, MouseButton, ScrollEvent, div, hsla, px, rgb,
+};
 
 use crate::shell::screenshot::actions::{
     compute_loupe_card_origin, compute_virtual_text_box_metrics, format_color_copy_text,
@@ -20,9 +22,10 @@ const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
 const LOUPE_CARD_W: f32 = 152.0;
 const LOUPE_CARD_H: f32 = 148.0;
-const VIRTUAL_TEXT_BOX_MIN_W: f32 = 124.0;
+const VIRTUAL_TEXT_BOX_MIN_W: f32 = 132.0;
 const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
-const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 3.0;
+const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 4.0;
+const VIRTUAL_TEXT_DRAG_HANDLE_H: f32 = 16.0;
 
 impl ScreenshotOverlayView {
     pub(super) fn render_dim_mask(
@@ -121,15 +124,14 @@ impl ScreenshotOverlayView {
     ) -> Option<AnyElement> {
         let id = self.editing_text_id?;
         let (pos, _, color, font_size) = self.annotations.text_item_by_id(id)?;
-        let (sx, sy, sw, _sh) = self.selection_to_local(selection);
+        let (sx, sy, sw, sh) = self.selection_to_local(selection);
         let scale = self.safe_scale();
         let font_px = (font_size / scale).clamp(10.0, 72.0);
         let line_px = (font_px * 1.35).max(font_px + 4.0);
-        let box_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
-        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y).max(sy);
-        let max_w = ((sx + sw) - box_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
+        let raw_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
+        let max_w = ((sx + sw) - raw_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
 
-        let (box_w, text_h, box_h) = compute_virtual_text_box_metrics(
+        let (box_w, text_h, inner_box_h) = compute_virtual_text_box_metrics(
             &self.text_input.read(cx).value(),
             font_px,
             line_px,
@@ -137,11 +139,32 @@ impl ScreenshotOverlayView {
             max_w,
             VIRTUAL_TEXT_BOX_PAD_Y,
         );
+        let total_h = inner_box_h + VIRTUAL_TEXT_DRAG_HANDLE_H;
+        let box_x = raw_x.clamp(sx, (sx + sw - box_w).max(sx));
+        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_DRAG_HANDLE_H - VIRTUAL_TEXT_BOX_PAD_Y)
+            .clamp(sy, (sy + sh - total_h).max(sy));
         let text_ink = rgb(color.to_hex_u32());
-        let box_bg = if color == AnnotationColor::WHITE {
-            hsla(0.0, 0.0, 0.06, 0.28)
+        let is_dragging = self.text_box_drag.is_some();
+        let drag_cursor = if is_dragging {
+            CursorStyle::ClosedHand
         } else {
-            hsla(0.0, 0.0, 1.0, 0.14)
+            CursorStyle::OpenHand
+        };
+        let box_bg = if color == AnnotationColor::WHITE {
+            hsla(0.0, 0.0, 0.06, 0.34)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.18)
+        };
+        let handle_bg = if is_dragging {
+            hsla(0.59, 0.85, 0.52, 0.32)
+        } else {
+            hsla(0.59, 0.85, 0.52, 0.18)
+        };
+        let grip_dot = || {
+            div()
+                .size(px(2.5))
+                .rounded(px(999.0))
+                .bg(palette.accent_blue)
         };
 
         let view_weak = cx.entity().downgrade();
@@ -154,23 +177,25 @@ impl ScreenshotOverlayView {
                 .left(px(box_x))
                 .top(px(box_y))
                 .w(px(box_w))
-                .min_h(px(box_h))
-                .px(px(VIRTUAL_TEXT_BOX_PAD_X))
-                .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
-                .rounded(px(4.0))
+                .min_h(px(total_h))
+                .rounded(px(5.0))
+                .overflow_hidden()
                 .bg(box_bg)
                 .border_1()
                 .border_color(palette.accent_blue)
                 .shadow(palette.popover_shadows())
-                .cursor_text()
+                .cursor(drag_cursor)
                 .flex()
-                .items_start()
-                .font_family(ui_font_family())
-                .text_size(px(font_px))
-                .line_height(px(line_px))
-                .text_color(text_ink)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .flex_col()
+                .items_stretch()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_text_box_drag))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, win, cx| {
+                        this.finish_text_box_drag(win, cx);
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     gpui_kit::canvas(
@@ -194,19 +219,70 @@ impl ScreenshotOverlayView {
                     .size_0(),
                 )
                 .child(
-                    div().w_full().min_w_0().child(textarea_shield(
-                        "screenshot-text-input-shield",
-                        Textarea::new(&self.text_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(px(text_h))
-                            .p_0()
-                            .font_family(ui_font_family())
-                            .text_size(px(font_px))
-                            .line_height(px(line_px))
-                            .text_color(text_ink)
-                            .into_any_element(),
-                    )),
+                    div()
+                        .id("screenshot-text-drag-handle")
+                        .debug_selector(|| "screenshot-text-drag-handle".to_owned())
+                        .w_full()
+                        .h(px(VIRTUAL_TEXT_DRAG_HANDLE_H))
+                        .px(px(6.0))
+                        .bg(handle_bg)
+                        .border_b_1()
+                        .border_color(hsla(0.59, 0.85, 0.52, 0.30))
+                        .cursor(drag_cursor)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.5))
+                                .child(grip_dot())
+                                .child(grip_dot())
+                                .child(grip_dot())
+                                .child(grip_dot()),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_blue)
+                                .child(format!("{}pt", font_px.round() as u32)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(VIRTUAL_TEXT_BOX_PAD_X))
+                        .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
+                        .cursor(drag_cursor)
+                        .font_family(ui_font_family())
+                        .text_size(px(font_px))
+                        .line_height(px(line_px))
+                        .text_color(text_ink)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .cursor_text()
+                                .child(textarea_shield(
+                                    "screenshot-text-input-shield",
+                                    Textarea::new(&self.text_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .h(px(text_h))
+                                        .p_0()
+                                        .font_family(ui_font_family())
+                                        .text_size(px(font_px))
+                                        .line_height(px(line_px))
+                                        .text_color(text_ink)
+                                        .into_any_element(),
+                                )),
+                        ),
                 )
                 .into_any_element(),
         )

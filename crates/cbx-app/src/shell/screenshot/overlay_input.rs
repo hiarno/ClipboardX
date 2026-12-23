@@ -33,6 +33,9 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
+        if self.update_text_box_drag(lx, ly, cx) {
+            return;
+        }
         if self.annotating_active
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
@@ -182,6 +185,22 @@ impl ScreenshotOverlayView {
                 return;
             }
 
+            if self.annotations.tool == AnnotationTool::Select
+                && ev.click_count >= 2
+                && let Some(existing_id) = self.annotations.hit_test_text_item(pt)
+                && let Some((_, existing_text, existing_color, existing_fs)) =
+                    self.annotations.text_item_by_id(existing_id)
+            {
+                let copied = existing_text.to_owned();
+                self.annotations.selected_id = Some(existing_id);
+                self.annotations.color = existing_color;
+                self.annotations.font_size = existing_fs;
+                self.begin_text_editing(existing_id, &copied, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+
             let wants_annotation = self.annotations.tool != AnnotationTool::Select
                 || (!self.annotations.items.is_empty()
                     && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
@@ -218,6 +237,9 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
+        if self.finish_text_box_drag(window, cx) {
+            return;
+        }
         if self.annotating_active {
             self.annotating_active = false;
             self.annotations.pointer_up();
@@ -311,11 +333,17 @@ impl ScreenshotOverlayView {
             ev.keystroke.modifiers.control
         };
 
-        // While the virtual text input box is active, only intercept Escape to commit & exit;
-        // `TextareaState::submit_on_enter(true)` routes plain Enter to commit and Shift+Enter to newline.
+        // While the virtual text input box is active:
+        // - Escape commits non-empty text (or discards empty text) and exits editing without closing
+        //   the screenshot overlay;
+        // - Cmd/Ctrl+Enter commits the text and immediately copies the annotated screenshot;
+        // - `TextareaState::submit_on_enter(true)` routes plain Enter to commit and Shift+Enter to newline.
         if self.editing_text_id.is_some() {
             if key == "escape" {
                 self.finish_text_editing(window, cx);
+                cx.stop_propagation();
+            } else if key == "enter" && primary_mod && !self.text_input.read(cx).is_composing() {
+                self.trigger_commit(ScreenshotAction::Copy, window, cx);
                 cx.stop_propagation();
             }
             return;

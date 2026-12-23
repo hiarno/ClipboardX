@@ -9,7 +9,7 @@ use cbx_model::{
 pub const ANNOTATION_STROKE_MIN: f32 = 1.0;
 pub const ANNOTATION_STROKE_MAX: f32 = 24.0;
 pub const ANNOTATION_FONT_MIN: f32 = 10.0;
-pub const ANNOTATION_FONT_MAX: f32 = 72.0;
+pub const ANNOTATION_FONT_MAX: f32 = 144.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ActiveGesture {
@@ -666,6 +666,90 @@ impl AnnotationFsm {
         {
             *c = color;
             *fs = font_size.clamp(ANNOTATION_FONT_MIN, ANNOTATION_FONT_MAX);
+            return true;
+        }
+        false
+    }
+
+    /// Updates the image-space origin of a specific `Text` annotation by `id` while dragging
+    /// the live virtual text input box.
+    pub fn set_text_pos_by_id(&mut self, id: u64, pos: AnnotationPoint) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return false;
+        }
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
+            && let AnnotationKind::Text { pos: ref mut p, .. } = item.kind
+        {
+            *p = pos;
+            return true;
+        }
+        false
+    }
+
+    /// Updates the color of the currently selected committed annotation (when it supports color),
+    /// pushing a single undo snapshot before mutating.
+    pub fn update_selected_color(&mut self, color: AnnotationColor) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        let needs_update = self.items.iter().any(|it| {
+            it.id == sel
+                && match it.kind {
+                    AnnotationKind::Rect { color: c, .. }
+                    | AnnotationKind::Ellipse { color: c, .. }
+                    | AnnotationKind::Arrow { color: c, .. }
+                    | AnnotationKind::NumberedArrow { color: c, .. }
+                    | AnnotationKind::Freehand { color: c, .. }
+                    | AnnotationKind::Text { color: c, .. }
+                    | AnnotationKind::CounterBubble { color: c, .. } => c != color,
+                    _ => false,
+                }
+        });
+        if !needs_update {
+            return false;
+        }
+        self.push_undo_snapshot();
+        let next_glow = self.effective_glow_color();
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel) {
+            match &mut item.kind {
+                AnnotationKind::Rect {
+                    color: c,
+                    glow_color,
+                    ..
+                }
+                | AnnotationKind::Ellipse {
+                    color: c,
+                    glow_color,
+                    ..
+                }
+                | AnnotationKind::Arrow {
+                    color: c,
+                    glow_color,
+                    ..
+                }
+                | AnnotationKind::NumberedArrow {
+                    color: c,
+                    glow_color,
+                    ..
+                }
+                | AnnotationKind::Freehand {
+                    color: c,
+                    glow_color,
+                    ..
+                }
+                | AnnotationKind::CounterBubble {
+                    color: c,
+                    glow_color,
+                    ..
+                } => {
+                    *c = color;
+                    *glow_color = next_glow;
+                }
+                AnnotationKind::Text { color: c, .. } => {
+                    *c = color;
+                }
+                _ => return false,
+            }
             return true;
         }
         false

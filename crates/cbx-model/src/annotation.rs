@@ -291,6 +291,39 @@ impl AnnotationItem {
         }
     }
 
+    /// Computes the approximate bounding rectangle of a `Text` annotation in image pixels,
+    /// accounting for wider CJK glyphs alongside narrower ASCII characters.
+    pub fn text_bounding_rect(&self) -> Option<AnnotationRect> {
+        let AnnotationKind::Text {
+            pos,
+            text,
+            font_size,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let mut max_units = 2.0_f32;
+        let mut line_count = 0usize;
+        for line in text.split('\n') {
+            line_count += 1;
+            let units: f32 = line
+                .chars()
+                .map(|c| if c.is_ascii() { 0.65 } else { 1.05 })
+                .sum();
+            max_units = max_units.max(units);
+        }
+        let line_height = (*font_size * 1.35).max(*font_size + 4.0);
+        let w = (max_units * *font_size).max(48.0);
+        let h = (line_count.max(1) as f32 * line_height).max(22.0);
+        Some(AnnotationRect {
+            x: pos.x,
+            y: pos.y,
+            width: w,
+            height: h,
+        })
+    }
+
     pub fn hit_test_arrow_endpoint(&self, p: AnnotationPoint) -> Option<ArrowEndpoint> {
         let (start, end, start_r, end_r) = match &self.kind {
             AnnotationKind::Arrow {
@@ -437,7 +470,7 @@ impl AnnotationItem {
                 true
             }
             AnnotationKind::Text { font_size, .. } => {
-                *font_size = (*font_size * factor).clamp(10.0, 96.0);
+                *font_size = (*font_size * factor).clamp(10.0, 144.0);
                 true
             }
             AnnotationKind::CounterBubble { radius, .. } => {
@@ -518,29 +551,9 @@ impl AnnotationItem {
                     .windows(2)
                     .any(|w| point_to_segment_dist_sq(p, w[0], w[1]) <= thresh)
             }
-            AnnotationKind::Text {
-                pos,
-                text,
-                font_size,
-                ..
-            } => {
-                let mut max_cols = 2usize;
-                let mut line_count = 0usize;
-                for line in text.split('\n') {
-                    line_count += 1;
-                    max_cols = max_cols.max(line.chars().count());
-                }
-                let line_height = (*font_size * 1.35).max(*font_size + 4.0);
-                let w = (max_cols as f32 * font_size * 0.65).max(48.0);
-                let h = (line_count.max(1) as f32 * line_height).max(22.0);
-                AnnotationRect {
-                    x: pos.x,
-                    y: pos.y,
-                    width: w,
-                    height: h,
-                }
-                .contains_with_padding(p, PAD)
-            }
+            AnnotationKind::Text { .. } => self
+                .text_bounding_rect()
+                .is_some_and(|rect| rect.contains_with_padding(p, PAD)),
             AnnotationKind::CounterBubble { pos, radius, .. } => {
                 let dx = p.x - pos.x;
                 let dy = p.y - pos.y;
