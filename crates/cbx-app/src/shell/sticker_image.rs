@@ -217,6 +217,18 @@ impl PinStickerView {
     }
 
     fn load_source_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if self.payload.edited_png.is_none()
+            && self.payload.item.summary.id.0 == 0
+            && let Some((w, h)) = self.payload.source_dims
+            && let Some(bgra) = self
+                .payload
+                .image
+                .as_ref()
+                .and_then(CachedGpuImage::as_bgra_bytes)
+            && bgra.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
+        {
+            return Some((w, h, bgra.to_vec()));
+        }
         let png = self.load_source_png_bytes()?;
         decode_png_to_bgra(&png)
     }

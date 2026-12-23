@@ -454,14 +454,7 @@ impl ShellController {
                     execute_save_action(&self.runtime, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Pin => {
-                    execute_pin_action(
-                        &self.runtime,
-                        frame,
-                        selection,
-                        annotations,
-                        self.weak_self.clone(),
-                        cx,
-                    );
+                    execute_pin_action(self, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Cancel => {}
             },
@@ -737,14 +730,16 @@ impl ShellController {
     }
 
     /// Binds a newly persisted [`cbx_model::ClipItemId`] to an already-open screenshot sticker.
+    /// Returns `true` when the target sticker was found (or the clip could not be loaded), and
+    /// `false` if the sticker window open task has not yet finished registering.
     pub(crate) fn attach_ingested_clip_to_sticker(
         &mut self,
         sticker_id: u64,
         item_id: cbx_model::ClipItemId,
         cx: &mut App,
-    ) {
+    ) -> bool {
         let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
-            return;
+            return true;
         };
         if let Some((_, _, _, view)) = self
             .pin_stickers
@@ -752,6 +747,8 @@ impl ShellController {
             .find(|(sid, _, _, _)| *sid == sticker_id)
         {
             view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+            return true;
         }
+        false
     }
 }

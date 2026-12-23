@@ -2,9 +2,8 @@
 //! write, OCR recognition, atomic disk save, and pin-sticker handoff) plus pure overlay geometry
 //! and loupe sampling helpers.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -750,16 +749,17 @@ pub(crate) fn execute_save_action(
 /// encoding or storage I/O), then encodes PNG and ingests into history asynchronously off the UI
 /// thread, binding the persisted [`cbx_model::ClipItemId`] back to the open sticker once ready.
 pub(crate) fn execute_pin_action(
-    runtime: &Rc<AppRuntime>,
+    shell: &mut ShellController,
     frame: Arc<CapturedDisplayFrame>,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
-    weak_shell: Weak<RefCell<ShellController>>,
     cx: &mut App,
 ) {
-    let engine = runtime.engine.clone();
-    let sink = runtime.event_sink();
+    let engine = shell.runtime.engine.clone();
+    let sink = shell.runtime.event_sink();
     let sink_err = sink.clone();
+    let sink_ui = shell.runtime.event_sink();
+    let weak_shell = shell.weak_self.clone();
     let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
         frame.scale_factor
     } else {
@@ -793,21 +793,17 @@ pub(crate) fn execute_pin_action(
     };
     let bgra_for_ingest = final_bgra.clone();
 
-    let Some(sticker_id) = weak_shell.upgrade().map(|ctrl| {
-        ctrl.borrow_mut().open_pin_sticker_from_screenshot(
-            crate::shell::screenshot::ScreenshotPinRequest {
-                selection: phys_rect,
-                logical_w,
-                logical_h,
-                width_px,
-                height_px,
-                bgra_bytes: final_bgra,
-            },
-            cx,
-        )
-    }) else {
-        return;
-    };
+    let sticker_id = shell.open_pin_sticker_from_screenshot(
+        crate::shell::screenshot::ScreenshotPinRequest {
+            selection: phys_rect,
+            logical_w,
+            logical_h,
+            width_px,
+            height_px,
+            bgra_bytes: final_bgra,
+        },
+        cx,
+    );
 
     let (tx, rx) = mpsc::channel::<Result<cbx_model::ClipItemId, String>>();
     let _ = spawn_tracked_task(
@@ -852,17 +848,24 @@ pub(crate) fn execute_pin_action(
         },
     );
 
-    let sink_ui = runtime.event_sink();
     cx.spawn(async move |cx| {
         loop {
             match rx.try_recv() {
                 Ok(Ok(item_id)) => {
-                    cx.update(|cx| {
-                        if let Some(ctrl) = weak_shell.upgrade() {
-                            ctrl.borrow_mut()
-                                .attach_ingested_clip_to_sticker(sticker_id, item_id, cx);
+                    for _ in 0..25 {
+                        let attached = cx.update(|cx| {
+                            weak_shell.upgrade().is_none_or(|ctrl| {
+                                ctrl.borrow_mut()
+                                    .attach_ingested_clip_to_sticker(sticker_id, item_id, cx)
+                            })
+                        });
+                        if attached {
+                            return;
                         }
-                    });
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(8))
+                            .await;
+                    }
                     return;
                 }
                 Ok(Err(err)) => {
