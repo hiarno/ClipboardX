@@ -265,7 +265,96 @@ pub(crate) unsafe fn apply_window_sharing_type(win: *mut c_void, sharing_type: u
     }
 }
 
+static PIN_STICKER_WINDOW_IDS: Mutex<Vec<(usize, u64, bool)>> = Mutex::new(Vec::new());
+
+fn record_pin_sticker_window_id(win_addr: usize, window_id: u64, visible: bool) {
+    if let Ok(mut list) = PIN_STICKER_WINDOW_IDS.lock() {
+        if let Some(entry) = list.iter_mut().find(|(addr, _, _)| *addr == win_addr) {
+            entry.1 = window_id;
+            entry.2 = visible;
+        } else {
+            list.push((win_addr, window_id, visible));
+        }
+    }
+}
+
+fn remove_pin_sticker_window_id(expected_addr: Option<usize>) {
+    if let Ok(mut list) = PIN_STICKER_WINDOW_IDS.lock() {
+        match expected_addr {
+            Some(addr) => list.retain(|&(a, _, _)| a != addr),
+            None => list.clear(),
+        }
+    }
+}
+
+pub(crate) fn set_pin_sticker_window_visible(win_addr: usize, visible: bool) {
+    if let Ok(mut list) = PIN_STICKER_WINDOW_IDS.lock()
+        && let Some(entry) = list.iter_mut().find(|(addr, _, _)| *addr == win_addr)
+    {
+        entry.2 = visible;
+    }
+}
+
+/// Returns sorted, deduplicated `CGWindowID`s of currently visible pin-sticker windows.
+/// Queries AppKit directly when called on the main thread; otherwise reads the thread-safe cache
+/// to avoid deadlocking against a main thread waiting on capture worker joins.
+pub(crate) fn visible_pin_sticker_window_ids() -> Vec<u64> {
+    if is_main_thread() && is_appkit_main_runloop_active() {
+        let _pool = AutoreleasePool::new();
+        let roles = global_window_roles();
+        roles.prune_pin_stickers(|h| {
+            // SAFETY: Validates cached sticker `NSWindow*` against `[NSApp windows]`.
+            unsafe { is_nswindow_live(h as *mut c_void) }
+        });
+        let mut refreshed = Vec::new();
+        let mut ids = Vec::new();
+        for raw in roles.pin_stickers() {
+            let win = raw as *mut c_void;
+            // SAFETY: `raw` was just validated as a live `NSWindow*` on the main thread.
+            unsafe {
+                if !is_nswindow_live(win) {
+                    continue;
+                }
+                let visible = msg_bool0(win, sel(c"isVisible"));
+                let num = msg_isize0(win, sel(c"windowNumber"));
+                if num > 0 {
+                    let wid = num as u64;
+                    refreshed.push((raw, wid, visible));
+                    if visible {
+                        ids.push(wid);
+                    }
+                }
+            }
+        }
+        if let Ok(mut list) = PIN_STICKER_WINDOW_IDS.lock() {
+            *list = refreshed;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        return ids;
+    }
+    let mut ids: Vec<u64> = PIN_STICKER_WINDOW_IDS
+        .lock()
+        .ok()
+        .map(|list| {
+            list.iter()
+                .filter_map(|&(_, wid, visible)| (visible && wid > 0).then_some(wid))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 pub(crate) unsafe fn preserve_capture_protection_if_enabled(win: *mut c_void) {
+    if global_window_roles().role_of(win as usize) == Some(WindowRole::PinSticker) {
+        // SAFETY: Caller verified `win` is a live `NSWindow*`; pin stickers stay capturable.
+        unsafe {
+            apply_window_sharing_type(win, NS_WINDOW_SHARING_READ_ONLY);
+        }
+        return;
+    }
     if global_window_chrome().desired_capture_protection() {
         // SAFETY: Caller verified `win` is a live `NSWindow*`.
         unsafe {
@@ -319,7 +408,12 @@ pub(crate) unsafe fn apply_capture_protection_to_all_windows(
         let mut any_applied = false;
         for win in targets {
             if is_nswindow_live(win) {
-                apply_window_sharing_type(win, sharing_type);
+                let effective = if roles.role_of(win as usize) == Some(WindowRole::PinSticker) {
+                    NS_WINDOW_SHARING_READ_ONLY
+                } else {
+                    sharing_type
+                };
+                apply_window_sharing_type(win, effective);
                 any_applied = true;
             }
         }
@@ -351,7 +445,7 @@ pub(crate) unsafe fn configure_all_live_pin_stickers(visible_collection_behavior
                 sel(c"setCollectionBehavior:"),
                 visible_collection_behavior,
             );
-            preserve_capture_protection_if_enabled(win);
+            apply_window_sharing_type(win, NS_WINDOW_SHARING_READ_ONLY);
         }
     }
 }
@@ -474,7 +568,15 @@ pub(crate) fn bind_role_handle(
     if let Some(win) = live_win {
         // SAFETY: `win` was resolved from `[NSApp windows]` inside an active autorelease pool.
         unsafe {
-            preserve_capture_protection_if_enabled(win);
+            if role == WindowRole::PinSticker {
+                let num = msg_isize0(win, sel(c"windowNumber"));
+                if num > 0 {
+                    record_pin_sticker_window_id(reg_token, num as u64, true);
+                }
+                apply_window_sharing_type(win, NS_WINDOW_SHARING_READ_ONLY);
+            } else {
+                preserve_capture_protection_if_enabled(win);
+            }
         }
     }
     live_win
@@ -499,7 +601,11 @@ pub(crate) fn unbind_role_handle(role: WindowRole, expected: Option<NativeWindow
         }
         Some(_) => return false,
     };
-    global_window_roles().unbind_role(role, exp_token)
+    let unbound = global_window_roles().unbind_role(role, exp_token);
+    if role == WindowRole::PinSticker && unbound {
+        remove_pin_sticker_window_id(exp_token);
+    }
+    unbound
 }
 
 pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void> {

@@ -1090,8 +1090,11 @@ impl PinStickerView {
                         palette.divider_subtle
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, win, cx| {
                         this.annotations.set_color(color);
+                        if this.annotations.update_selected_color(color) {
+                            this.rebuild_transformed_gpu_image(win, cx);
+                        }
                         cx.notify();
                         cx.stop_propagation();
                     })),

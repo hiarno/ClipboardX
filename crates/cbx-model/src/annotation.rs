@@ -73,6 +73,14 @@ impl AnnotationColor {
     pub const fn to_hex_u32(self) -> u32 {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
     }
+
+    pub const fn from_hex_u32(hex: u32) -> Self {
+        Self::rgb(
+            ((hex >> 16) & 0xFF) as u8,
+            ((hex >> 8) & 0xFF) as u8,
+            (hex & 0xFF) as u8,
+        )
+    }
 }
 
 /// Active annotation tool in screenshot and pin-sticker editors.
@@ -268,6 +276,29 @@ pub enum ArrowEndpoint {
     End,
 }
 
+/// Pixel gap between a `NumberedArrow` start endpoint and the nearest edge of its step badge
+/// so neither the arrow tail nor the selected start-endpoint drag handle obscures the numeral.
+pub const NUMBERED_ARROW_BADGE_GAP: f32 = 8.0;
+
+/// Computes the step-badge center offset cleanly behind `start` along the inverse arrow axis.
+pub fn numbered_arrow_badge_center(
+    start: AnnotationPoint,
+    end: AnnotationPoint,
+    badge_radius: f32,
+) -> AnnotationPoint {
+    let rad = badge_radius.max(10.0);
+    let offset = rad + NUMBERED_ARROW_BADGE_GAP;
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    let (ux, uy) = if len >= 1.0 && len.is_finite() {
+        (dx / len, dy / len)
+    } else {
+        (1.0, 0.0)
+    };
+    AnnotationPoint::new(start.x - ux * offset, start.y - uy * offset)
+}
+
 /// An identifiable annotation mark placed on a captured image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnnotationItem {
@@ -331,20 +362,15 @@ impl AnnotationItem {
                 end,
                 stroke_width,
                 ..
-            } => {
-                let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
-                (*start, *end, r, r)
             }
-            AnnotationKind::NumberedArrow {
+            | AnnotationKind::NumberedArrow {
                 start,
                 end,
                 stroke_width,
-                badge_radius,
                 ..
             } => {
-                let end_r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
-                let start_r = (badge_radius + 8.0).max(16.0);
-                (*start, *end, start_r, end_r)
+                let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
+                (*start, *end, r, r)
             }
             _ => return None,
         };
@@ -526,9 +552,10 @@ impl AnnotationItem {
                 ..
             } => {
                 let on_shaft = point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2);
-                let dx = p.x - start.x;
-                let dy = p.y - start.y;
-                let on_badge = dx * dx + dy * dy <= (*badge_radius + PAD).powi(2);
+                let badge = numbered_arrow_badge_center(*start, *end, *badge_radius);
+                let dx = p.x - badge.x;
+                let dy = p.y - badge.y;
+                let on_badge = dx * dx + dy * dy <= (badge_radius.max(10.0) + PAD).powi(2);
                 on_shaft || on_badge
             }
             AnnotationKind::Freehand {

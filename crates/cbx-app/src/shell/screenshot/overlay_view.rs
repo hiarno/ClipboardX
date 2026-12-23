@@ -233,11 +233,34 @@ impl ScreenshotOverlayView {
         } else {
             1.0
         };
+        let win_state = runtime.snapshot_config().window.clone();
         let mut annotations = AnnotationFsm::new();
-        annotations.font_size = (20.0 * init_scale).clamp(
+        annotations.stroke_width = win_state
+            .screenshot_stroke_width
+            .filter(|w| w.is_finite())
+            .unwrap_or(3.0)
+            .clamp(
+                cbx_shell_fsm::ANNOTATION_STROKE_MIN,
+                cbx_shell_fsm::ANNOTATION_STROKE_MAX,
+            );
+        let init_font_pt = win_state
+            .screenshot_font_size_pt
+            .filter(|pt| pt.is_finite())
+            .unwrap_or(20.0)
+            .clamp(10.0, 72.0);
+        annotations.font_size = (init_font_pt * init_scale).clamp(
             cbx_shell_fsm::ANNOTATION_FONT_MIN,
             cbx_shell_fsm::ANNOTATION_FONT_MAX,
         );
+        if let Some(hex) = win_state.screenshot_color_hex {
+            annotations.color = AnnotationColor::from_hex_u32(hex);
+        }
+        if let Some(glow) = win_state.screenshot_glow_enabled {
+            annotations.glow_enabled = glow;
+        }
+        annotations.glow_color_override = win_state
+            .screenshot_glow_color_hex
+            .map(AnnotationColor::from_hex_u32);
 
         Self {
             runtime,
@@ -731,15 +754,33 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
-    pub(super) fn toggle_glow_enabled(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn persist_tool_prefs(&self) {
+        let font_pt = (self.annotations.font_size / self.safe_scale()).clamp(10.0, 72.0);
+        self.runtime.persist_screenshot_tool_prefs(
+            self.annotations.stroke_width,
+            font_pt,
+            self.annotations.color.to_hex_u32(),
+            self.annotations.glow_enabled,
+            self.annotations
+                .glow_color_override
+                .map(AnnotationColor::to_hex_u32),
+        );
+    }
+
+    pub(super) fn toggle_glow_enabled(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let next = !self.annotations.glow_enabled;
         self.annotations.set_glow_enabled(next);
+        if self.annotations.update_selected_glow() {
+            self.refresh_annotated_preview(window, cx);
+        }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
     pub(super) fn select_glow_color(
         &mut self,
         color: Option<AnnotationColor>,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.annotations.glow_enabled && self.annotations.glow_color_override == color {
@@ -747,6 +788,10 @@ impl ScreenshotOverlayView {
         } else {
             self.annotations.set_glow_color(color);
         }
+        if self.annotations.update_selected_glow() {
+            self.refresh_annotated_preview(window, cx);
+        }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
@@ -780,6 +825,7 @@ impl ScreenshotOverlayView {
         } else if self.annotations.update_selected_color(color) {
             self.refresh_annotated_preview(window, cx);
         }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
@@ -801,12 +847,22 @@ impl ScreenshotOverlayView {
             if !self.is_text_input_focused(window, cx) {
                 focus_textarea(&self.text_input, None, window, cx);
             }
+            self.persist_tool_prefs();
             cx.notify();
             return;
         }
-        if self.annotations.adjust_wheel_with_selection(delta_steps) {
+        if self.annotations.tool == AnnotationTool::Text
+            && !self.annotations.has_scalable_selection()
+        {
+            self.annotations.font_size = (self.annotations.font_size + delta_steps * 2.0 * scale)
+                .clamp(
+                    cbx_shell_fsm::ANNOTATION_FONT_MIN,
+                    cbx_shell_fsm::ANNOTATION_FONT_MAX,
+                );
+        } else if self.annotations.adjust_wheel_with_selection(delta_steps) {
             self.refresh_annotated_preview(window, cx);
         }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
@@ -939,6 +995,21 @@ impl ScreenshotOverlayView {
     }
 
     #[cfg(test)]
+    pub(crate) fn selected_annotation_id(&self) -> Option<u64> {
+        self.annotations.selected_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stroke_width(&self) -> f32 {
+        self.annotations.stroke_width
+    }
+
+    #[cfg(test)]
+    pub(crate) fn font_size_pt(&self) -> f32 {
+        self.annotations.font_size / self.safe_scale()
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_ocr_panel_open(&self) -> bool {
         self.ocr_panel.is_open()
     }
@@ -1007,6 +1078,7 @@ impl ScreenshotOverlayView {
         if self.emitted {
             return;
         }
+        self.persist_tool_prefs();
         self.emitted = true;
         (self.on_outcome)(outcome);
     }

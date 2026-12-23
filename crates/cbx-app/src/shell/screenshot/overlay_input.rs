@@ -421,6 +421,7 @@ impl ScreenshotOverlayView {
                     && self.annotations.has_scalable_selection() =>
             {
                 if self.annotations.scale_selected_item(1.0) {
+                    self.persist_tool_prefs();
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }
@@ -431,6 +432,7 @@ impl ScreenshotOverlayView {
                 && self.annotations.has_scalable_selection() =>
             {
                 if self.annotations.scale_selected_item(-1.0) {
+                    self.persist_tool_prefs();
                     self.refresh_annotated_preview(window, cx);
                     cx.notify();
                 }

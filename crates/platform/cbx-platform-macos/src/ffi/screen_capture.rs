@@ -14,6 +14,17 @@ pub(crate) const MACOS_SCREEN_CAPTURE_PREFS_URL: &str =
 /// Minimum logical width and height (in Cocoa points) required for a window to participate in
 /// hover-snap targeting.
 pub(crate) const MIN_SNAP_WINDOW_DIM_PTS: f64 = 16.0;
+/// Outer transparent shadow margin around macOS pin-sticker windows (logical points).
+pub(crate) const PIN_STICKER_SNAP_INSET_PTS: f64 = 10.0;
+
+pub(crate) fn should_reuse_sck_cache(
+    cached_display_ids: &[u32],
+    active_display_ids: &[u32],
+    cached_sticker_ids: &[u64],
+    active_sticker_ids: &[u64],
+) -> bool {
+    cached_display_ids == active_display_ids && cached_sticker_ids == active_sticker_ids
+}
 
 /// Selected native macOS screen-capture backend strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,20 +143,35 @@ pub(crate) fn filter_and_map_cg_windows(
     space: &CocoaMultiDisplaySpace,
     own_pid: i32,
     exclude_own_windows: bool,
+    included_own_window_ids: &[u64],
 ) -> Vec<ScreenWindowRect> {
     let mut out = Vec::new();
     let mut next_z: u32 = 0;
 
     for win in raw_windows {
-        if win.layer != 0 {
-            continue;
+        let is_included_sticker = own_pid > 0
+            && win.owner_pid == own_pid
+            && included_own_window_ids.contains(&win.window_id);
+        if !is_included_sticker {
+            if win.layer != 0 {
+                continue;
+            }
+            if exclude_own_windows && own_pid > 0 && win.owner_pid == own_pid {
+                continue;
+            }
         }
-        if exclude_own_windows && own_pid > 0 && win.owner_pid == own_pid {
-            continue;
-        }
-        let (x, y, w, h) = win.bounds_pts;
+        let (mut x, mut y, mut w, mut h) = win.bounds_pts;
         if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
             continue;
+        }
+        if is_included_sticker
+            && w - 2.0 * PIN_STICKER_SNAP_INSET_PTS >= MIN_SNAP_WINDOW_DIM_PTS
+            && h - 2.0 * PIN_STICKER_SNAP_INSET_PTS >= MIN_SNAP_WINDOW_DIM_PTS
+        {
+            x += PIN_STICKER_SNAP_INSET_PTS;
+            y += PIN_STICKER_SNAP_INSET_PTS;
+            w -= 2.0 * PIN_STICKER_SNAP_INSET_PTS;
+            h -= 2.0 * PIN_STICKER_SNAP_INSET_PTS;
         }
         if w < MIN_SNAP_WINDOW_DIM_PTS || h < MIN_SNAP_WINDOW_DIM_PTS {
             continue;
@@ -198,7 +224,7 @@ mod native {
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, ObjcBool, cls, msg_bool1_ptr, msg_i32_0,
         msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize, msg_ptr3_ptr, msg_usize0, msg_void0,
-        msg_void1_bool, msg_void1_usize, sel,
+        msg_void1_bool, msg_void1_ptr, msg_void1_usize, sel,
     };
 
     const RTLD_LAZY: i32 = 0x1;
@@ -220,6 +246,7 @@ mod native {
     struct CachedSckContent {
         content: ObjcOwnedGuard,
         display_ids: Vec<u32>,
+        pin_sticker_window_ids: Vec<u64>,
         fetched_at: Instant,
     }
 
@@ -853,6 +880,7 @@ mod native {
 
     fn fetch_shareable_content_cached(
         active_display_ids: &[u32],
+        pin_sticker_ids: &[u64],
     ) -> (Option<ObjcOwnedGuard>, bool) {
         {
             let guard = match sck_content_cache().lock() {
@@ -861,7 +889,12 @@ mod native {
             };
             if let Some(ref cached) = *guard
                 && cached.fetched_at.elapsed() < SCK_CONTENT_CACHE_TTL
-                && cached.display_ids == active_display_ids
+                && super::should_reuse_sck_cache(
+                    &cached.display_ids,
+                    active_display_ids,
+                    &cached.pin_sticker_window_ids,
+                    pin_sticker_ids,
+                )
                 && let Some(retained) = ObjcOwnedGuard::retain(cached.content.as_ptr())
             {
                 return (Some(retained), true);
@@ -871,7 +904,9 @@ mod native {
         let Some(fresh) = fetch_shareable_content() else {
             return (None, false);
         };
-        if let Some(for_cache) = ObjcOwnedGuard::retain(fresh.as_ptr()) {
+        let all_stickers_present = pin_sticker_ids.is_empty()
+            || collect_sck_excepting_windows(&fresh, pin_sticker_ids).1 == pin_sticker_ids.len();
+        if all_stickers_present && let Some(for_cache) = ObjcOwnedGuard::retain(fresh.as_ptr()) {
             let mut guard = match sck_content_cache().lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -879,10 +914,42 @@ mod native {
             *guard = Some(CachedSckContent {
                 content: for_cache,
                 display_ids: active_display_ids.to_vec(),
+                pin_sticker_window_ids: pin_sticker_ids.to_vec(),
                 fetched_at: Instant::now(),
             });
         }
         (Some(fresh), false)
+    }
+
+    fn collect_sck_excepting_windows(
+        content: &ObjcOwnedGuard,
+        pin_sticker_ids: &[u64],
+    ) -> (*mut c_void, usize) {
+        // SAFETY: Reads `SCShareableContent.windows` and builds an autoreleased `NSMutableArray`
+        // of matching `SCWindow` objects for `SCContentFilter`.
+        unsafe {
+            let out = msg_ptr0(cls(c"NSMutableArray"), sel(c"array"));
+            if pin_sticker_ids.is_empty() || out.is_null() {
+                return (out, 0);
+            }
+            let windows = msg_ptr0(content.as_ptr(), sel(c"windows"));
+            if windows.is_null() {
+                return (out, 0);
+            }
+            let count = msg_usize0(windows, sel(c"count"));
+            let obj_at = sel(c"objectAtIndex:");
+            let wid_sel = sel(c"windowID");
+            let add_sel = sel(c"addObject:");
+            let mut matched = 0usize;
+            for i in 0..count {
+                let win = msg_ptr1_usize(windows, obj_at, i);
+                if !win.is_null() && pin_sticker_ids.contains(&u64::from(msg_u32_0(win, wid_sel))) {
+                    msg_void1_ptr(out, add_sel, win);
+                    matched += 1;
+                }
+            }
+            (out, matched)
+        }
     }
 
     fn start_capture_display_with_sck(
@@ -1016,23 +1083,29 @@ mod native {
 
         let strategy = select_capture_strategy(is_sc_screenshot_manager_available());
         let active_display_ids: Vec<u32> = targets.iter().map(|t| t.display_id).collect();
+        let pin_sticker_ids = appkit::visible_pin_sticker_window_ids();
         let (sck_content, used_cached_sck) = if strategy == ScreenCaptureStrategy::ScreenCaptureKit
         {
-            fetch_shareable_content_cached(&active_display_ids)
+            fetch_shareable_content_cached(&active_display_ids, &pin_sticker_ids)
         } else {
             (None, false)
         };
 
         let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
         // SAFETY: Builds autoreleased `NSArray` instances for `SCContentFilter` exclusions when
-        // ScreenCaptureKit content is available.
-        let (excluded_apps, empty_windows) = unsafe {
+        // ScreenCaptureKit content is available, excepting visible pin stickers.
+        let (excluded_apps, excepting_windows) = unsafe {
             let empty = msg_ptr0(cls(c"NSArray"), sel(c"array"));
             let mut excluded = empty;
+            let mut excepting = empty;
             if exclude_own_windows
                 && own_pid > 0
                 && let Some(ref content) = sck_content
             {
+                excepting = collect_sck_excepting_windows(content, &pin_sticker_ids).0;
+                if excepting.is_null() {
+                    excepting = empty;
+                }
                 let apps = msg_ptr0(content.as_ptr(), sel(c"applications"));
                 if !apps.is_null() {
                     let count = msg_usize0(apps, sel(c"count"));
@@ -1054,7 +1127,7 @@ mod native {
                     }
                 }
             }
-            (excluded, empty)
+            (excluded, excepting)
         };
 
         // Launch ScreenCaptureKit requests for every display concurrently so multi-monitor
@@ -1063,7 +1136,12 @@ mod native {
             .iter()
             .map(|target| {
                 sck_content.as_ref().and_then(|content| {
-                    start_capture_display_with_sck(content, target, excluded_apps, empty_windows)
+                    start_capture_display_with_sck(
+                        content,
+                        target,
+                        excluded_apps,
+                        excepting_windows,
+                    )
                 })
             })
             .collect();
@@ -1215,14 +1293,28 @@ mod native {
         }
 
         let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
-        let windows = filter_and_map_cg_windows(&raw_windows, &space, own_pid, exclude_own_windows);
+        let pin_sticker_ids = appkit::visible_pin_sticker_window_ids();
+        let windows = filter_and_map_cg_windows(
+            &raw_windows,
+            &space,
+            own_pid,
+            exclude_own_windows,
+            &pin_sticker_ids,
+        );
+        // Never query AX IPC against our own PID from the worker thread while main thread joins.
         let window_pids: Vec<i32> = windows
             .iter()
             .map(|w| {
                 raw_windows
                     .iter()
                     .find(|raw| raw.window_id == w.window_id)
-                    .map_or(0, |raw| raw.owner_pid)
+                    .map_or(0, |raw| {
+                        if own_pid > 0 && raw.owner_pid == own_pid {
+                            0
+                        } else {
+                            raw.owner_pid
+                        }
+                    })
             })
             .collect();
         let elements_by_window = crate::ffi::ax_ui_snap::collect_ax_ui_element_rects_for_windows(
@@ -1257,166 +1349,5 @@ pub(crate) fn visible_window_rects(exclude_own_windows: bool) -> Vec<ScreenWindo
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ffi::cocoa_display::CocoaScreenMetrics;
-
-    fn make_heterogeneous_space() -> CocoaMultiDisplaySpace {
-        let primary_h = 900.0;
-        let primary = CocoaScreenMetrics::from_cocoa_frames(
-            primary_h,
-            (0.0, 0.0, 1440.0, 900.0),
-            (0.0, 55.0, 1440.0, 820.0),
-            2.0,
-        );
-        let external = CocoaScreenMetrics::from_cocoa_frames(
-            primary_h,
-            (1440.0, 0.0, 1920.0, 1080.0),
-            (1440.0, 0.0, 1920.0, 1055.0),
-            1.0,
-        );
-        CocoaMultiDisplaySpace::new(&[primary, external])
-    }
-
-    #[test]
-    fn build_display_capture_targets_maps_retina_2x_and_external_1x_accurately() {
-        let space = make_heterogeneous_space();
-        let cg_displays = vec![
-            RawCgDisplayBounds {
-                display_id: 101,
-                x: 0.0,
-                y: 0.0,
-                width: 1440.0,
-                height: 900.0,
-            },
-            RawCgDisplayBounds {
-                display_id: 202,
-                x: 1440.0,
-                y: -180.0,
-                width: 1920.0,
-                height: 1080.0,
-            },
-            RawCgDisplayBounds {
-                display_id: 303,
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 900.0,
-            },
-            RawCgDisplayBounds {
-                display_id: 404,
-                x: f64::NAN,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-            },
-        ];
-
-        let targets = build_display_capture_targets(&space, &cg_displays);
-        assert_eq!(targets.len(), 2);
-
-        assert_eq!(targets[0].display_id, 101);
-        assert_eq!(targets[0].bounds_phys, (0, 0, 2880, 1800));
-        assert_eq!(targets[0].logical_width, 1440.0);
-        assert_eq!(targets[0].logical_height, 900.0);
-        assert_eq!(targets[0].scale_factor, 2.0);
-        assert_eq!((targets[0].width_px, targets[0].height_px), (2880, 1800));
-
-        assert_eq!(targets[1].display_id, 202);
-        assert_eq!(targets[1].bounds_phys, (2880, -360, 4800, 720));
-        assert_eq!(targets[1].logical_width, 1920.0);
-        assert_eq!(targets[1].logical_height, 1080.0);
-        assert_eq!(targets[1].scale_factor, 1.0);
-        assert_eq!((targets[1].width_px, targets[1].height_px), (1920, 1080));
-    }
-
-    #[test]
-    fn filter_and_map_cg_windows_drops_non_zero_layer_tiny_and_own_pid_and_preserves_z_order() {
-        let space = make_heterogeneous_space();
-        let own_pid = 4242;
-        let raw = vec![
-            // Menu bar / status item (layer != 0) -> dropped
-            RawCgWindowInfo {
-                window_id: 1,
-                owner_pid: 100,
-                layer: 25,
-                bounds_pts: (0.0, 0.0, 1440.0, 25.0),
-                owner_app: Some("Window Server".to_owned()),
-            },
-            // Own ClipboardX window -> dropped when exclude_own_windows = true
-            RawCgWindowInfo {
-                window_id: 2,
-                owner_pid: own_pid,
-                layer: 0,
-                bounds_pts: (100.0, 100.0, 420.0, 560.0),
-                owner_app: Some("ClipboardX".to_owned()),
-            },
-            // Tiny helper window (< 16pt) -> dropped
-            RawCgWindowInfo {
-                window_id: 3,
-                owner_pid: 200,
-                layer: 0,
-                bounds_pts: (50.0, 50.0, 15.5, 200.0),
-                owner_app: Some("Helper".to_owned()),
-            },
-            // Topmost valid external window on 2x Retina display
-            RawCgWindowInfo {
-                window_id: 10,
-                owner_pid: 300,
-                layer: 0,
-                bounds_pts: (100.0, 50.0, 800.0, 600.0),
-                owner_app: Some("Safari".to_owned()),
-            },
-            // Exact 16pt boundary window on 1x external display -> kept
-            RawCgWindowInfo {
-                window_id: 11,
-                owner_pid: 301,
-                layer: 0,
-                bounds_pts: (1540.0, 100.0, 16.0, 16.0),
-                owner_app: Some("Notes".to_owned()),
-            },
-        ];
-
-        let excluded = filter_and_map_cg_windows(&raw, &space, own_pid, true);
-        assert_eq!(excluded.len(), 2);
-        assert_eq!(excluded[0].window_id, 10);
-        assert_eq!(excluded[0].z_order, 0);
-        assert_eq!(excluded[0].bounds, (200, 100, 1800, 1300));
-        assert_eq!(excluded[0].owner_app.as_deref(), Some("Safari"));
-
-        assert_eq!(excluded[1].window_id, 11);
-        assert_eq!(excluded[1].z_order, 1);
-        assert_eq!(excluded[1].bounds, (2980, -80, 2996, -64));
-        assert_eq!(excluded[1].owner_app.as_deref(), Some("Notes"));
-
-        // When exclude_own_windows = false, own PID window is preserved at z_order 0.
-        let included = filter_and_map_cg_windows(&raw, &space, own_pid, false);
-        assert_eq!(included.len(), 3);
-        assert_eq!(included[0].window_id, 2);
-        assert_eq!(included[0].z_order, 0);
-        assert_eq!(included[1].window_id, 10);
-        assert_eq!(included[1].z_order, 1);
-        assert_eq!(included[2].window_id, 11);
-        assert_eq!(included[2].z_order, 2);
-    }
-
-    #[test]
-    fn select_capture_strategy_prefers_screen_capture_kit_when_available() {
-        assert_eq!(
-            select_capture_strategy(true),
-            ScreenCaptureStrategy::ScreenCaptureKit
-        );
-        assert_eq!(
-            select_capture_strategy(false),
-            ScreenCaptureStrategy::CoreGraphicsFallback
-        );
-    }
-
-    #[test]
-    fn screen_capture_prefs_url_targets_privacy_screen_capture_pane() {
-        assert_eq!(
-            MACOS_SCREEN_CAPTURE_PREFS_URL,
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        );
-    }
-}
+#[path = "screen_capture_tests.rs"]
+mod tests;

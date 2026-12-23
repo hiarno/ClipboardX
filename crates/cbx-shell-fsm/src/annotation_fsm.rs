@@ -701,16 +701,41 @@ impl AnnotationFsm {
         let Some(sel) = self.selected_id else {
             return false;
         };
+        let next_glow = self.effective_glow_color();
         let needs_update = self.items.iter().any(|it| {
             it.id == sel
                 && match it.kind {
-                    AnnotationKind::Rect { color: c, .. }
-                    | AnnotationKind::Ellipse { color: c, .. }
-                    | AnnotationKind::Arrow { color: c, .. }
-                    | AnnotationKind::NumberedArrow { color: c, .. }
-                    | AnnotationKind::Freehand { color: c, .. }
-                    | AnnotationKind::Text { color: c, .. }
-                    | AnnotationKind::CounterBubble { color: c, .. } => c != color,
+                    AnnotationKind::Rect {
+                        color: c,
+                        glow_color,
+                        ..
+                    }
+                    | AnnotationKind::Ellipse {
+                        color: c,
+                        glow_color,
+                        ..
+                    }
+                    | AnnotationKind::Arrow {
+                        color: c,
+                        glow_color,
+                        ..
+                    }
+                    | AnnotationKind::NumberedArrow {
+                        color: c,
+                        glow_color,
+                        ..
+                    }
+                    | AnnotationKind::Freehand {
+                        color: c,
+                        glow_color,
+                        ..
+                    }
+                    | AnnotationKind::CounterBubble {
+                        color: c,
+                        glow_color,
+                        ..
+                    } => c != color || glow_color != next_glow,
+                    AnnotationKind::Text { color: c, .. } => c != color,
                     _ => false,
                 }
         });
@@ -718,7 +743,6 @@ impl AnnotationFsm {
             return false;
         }
         self.push_undo_snapshot();
-        let next_glow = self.effective_glow_color();
         if let Some(item) = self.items.iter_mut().find(|it| it.id == sel) {
             match &mut item.kind {
                 AnnotationKind::Rect {
@@ -762,6 +786,102 @@ impl AnnotationFsm {
             return true;
         }
         false
+    }
+
+    /// Updates the outer glow color of the currently selected vector/bubble annotation to
+    /// [`Self::effective_glow_color`], pushing one undo snapshot when modified.
+    pub fn update_selected_glow(&mut self) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        let next_glow = self.effective_glow_color();
+        let needs_update = self.items.iter().any(|it| {
+            it.id == sel
+                && match it.kind {
+                    AnnotationKind::Rect { glow_color, .. }
+                    | AnnotationKind::Ellipse { glow_color, .. }
+                    | AnnotationKind::Arrow { glow_color, .. }
+                    | AnnotationKind::NumberedArrow { glow_color, .. }
+                    | AnnotationKind::Freehand { glow_color, .. }
+                    | AnnotationKind::CounterBubble { glow_color, .. } => glow_color != next_glow,
+                    _ => false,
+                }
+        });
+        if !needs_update {
+            return false;
+        }
+        self.push_undo_snapshot();
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel) {
+            match &mut item.kind {
+                AnnotationKind::Rect { glow_color, .. }
+                | AnnotationKind::Ellipse { glow_color, .. }
+                | AnnotationKind::Arrow { glow_color, .. }
+                | AnnotationKind::NumberedArrow { glow_color, .. }
+                | AnnotationKind::Freehand { glow_color, .. }
+                | AnnotationKind::CounterBubble { glow_color, .. } => {
+                    *glow_color = next_glow;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Maps the currently selected annotation item to its corresponding [`AnnotationTool`].
+    pub fn selected_item_tool(&self) -> Option<AnnotationTool> {
+        let sel = self.selected_id?;
+        let item = self.items.iter().find(|it| it.id == sel)?;
+        match item.kind {
+            AnnotationKind::Rect { .. } => Some(AnnotationTool::Rect),
+            AnnotationKind::Ellipse { .. } => Some(AnnotationTool::Ellipse),
+            AnnotationKind::Arrow { .. } => Some(AnnotationTool::Arrow),
+            AnnotationKind::NumberedArrow { .. } => Some(AnnotationTool::NumberedArrow),
+            AnnotationKind::Freehand {
+                highlighter: false, ..
+            } => Some(AnnotationTool::Pen),
+            AnnotationKind::Freehand {
+                highlighter: true, ..
+            } => Some(AnnotationTool::Highlighter),
+            AnnotationKind::Mosaic { .. } => Some(AnnotationTool::Mosaic),
+            AnnotationKind::MosaicStroke { .. } => Some(AnnotationTool::MosaicBrush),
+            AnnotationKind::Blur { .. } => Some(AnnotationTool::Blur),
+            AnnotationKind::Text { .. } => Some(AnnotationTool::Text),
+            AnnotationKind::CounterBubble { .. } => Some(AnnotationTool::CounterBubble),
+            AnnotationKind::Spotlight { .. } => Some(AnnotationTool::Spotlight),
+            AnnotationKind::EraserStroke { .. } => None,
+        }
+    }
+
+    /// Returns the primary color of the currently selected annotation, if it carries one.
+    pub fn selected_item_color(&self) -> Option<AnnotationColor> {
+        let sel = self.selected_id?;
+        let item = self.items.iter().find(|it| it.id == sel)?;
+        match item.kind {
+            AnnotationKind::Rect { color, .. }
+            | AnnotationKind::Ellipse { color, .. }
+            | AnnotationKind::Arrow { color, .. }
+            | AnnotationKind::NumberedArrow { color, .. }
+            | AnnotationKind::Freehand { color, .. }
+            | AnnotationKind::Text { color, .. }
+            | AnnotationKind::CounterBubble { color, .. } => Some(color),
+            _ => None,
+        }
+    }
+
+    /// Returns the outer glow setting of the currently selected annotation, if it supports glow.
+    pub fn selected_item_glow(&self) -> Option<Option<AnnotationColor>> {
+        let sel = self.selected_id?;
+        let item = self.items.iter().find(|it| it.id == sel)?;
+        match item.kind {
+            AnnotationKind::Rect { glow_color, .. }
+            | AnnotationKind::Ellipse { glow_color, .. }
+            | AnnotationKind::Arrow { glow_color, .. }
+            | AnnotationKind::NumberedArrow { glow_color, .. }
+            | AnnotationKind::Freehand { glow_color, .. }
+            | AnnotationKind::CounterBubble { glow_color, .. } => Some(glow_color),
+            _ => None,
+        }
     }
 
     /// Removes `id` when it is still an empty `Text` annotation and cleans up its redundant undo
@@ -1173,11 +1293,13 @@ mod tests {
             .collect();
         assert_eq!(nums, vec![1, 2]);
 
-        // Hit-test badge and shaft, then drag shaft to translate both endpoints.
-        assert!(
-            fsm.hit_test_item(AnnotationPoint::new(20.0, 20.0))
-                .is_some()
+        // Hit-test offset badge and shaft, then drag shaft to translate both endpoints.
+        let badge = cbx_model::numbered_arrow_badge_center(
+            AnnotationPoint::new(20.0, 20.0),
+            AnnotationPoint::new(120.0, 60.0),
+            (11.0 + fsm.stroke_width * 1.4).clamp(13.0, 30.0),
         );
+        assert!(fsm.hit_test_item(badge).is_some());
         assert!(
             fsm.hit_test_item(AnnotationPoint::new(70.0, 40.0))
                 .is_some()
@@ -1318,5 +1440,54 @@ mod tests {
         ));
         assert!((s3.x - 30.0).abs() < 0.01 && (s3.y - 40.0).abs() < 0.01);
         assert!((e3.x - 230.0).abs() < 0.01 && (e3.y - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn live_recolor_and_glow_update_selected_arrow_with_undo() {
+        let mut fsm = AnnotationFsm::new();
+        fsm.set_numbered_arrow_style(true);
+        fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+        fsm.pointer_move(AnnotationPoint::new(180.0, 80.0));
+        fsm.pointer_up();
+        let id = fsm.selected_id.expect("arrow stays selected after draw");
+        assert_eq!(
+            fsm.selected_item_tool(),
+            Some(AnnotationTool::NumberedArrow)
+        );
+        assert_eq!(fsm.selected_item_color(), Some(AnnotationColor::RED));
+
+        fsm.set_color(AnnotationColor::BLUE);
+        assert!(fsm.update_selected_color(AnnotationColor::BLUE));
+        assert_eq!(fsm.selected_id, Some(id));
+        assert_eq!(fsm.selected_item_color(), Some(AnnotationColor::BLUE));
+        assert_eq!(
+            fsm.selected_item_glow(),
+            Some(Some(AnnotationColor::GLOW_SKY))
+        );
+
+        fsm.set_glow_color(Some(AnnotationColor::GLOW_APRICOT));
+        assert!(fsm.update_selected_glow());
+        assert_eq!(
+            fsm.selected_item_glow(),
+            Some(Some(AnnotationColor::GLOW_APRICOT))
+        );
+
+        // Re-clicking same primary color resets glow override back to same-hue glow.
+        fsm.set_color(AnnotationColor::BLUE);
+        assert!(fsm.update_selected_color(AnnotationColor::BLUE));
+        assert_eq!(
+            fsm.selected_item_glow(),
+            Some(Some(AnnotationColor::GLOW_SKY))
+        );
+
+        fsm.set_glow_enabled(false);
+        assert!(fsm.update_selected_glow());
+        assert_eq!(fsm.selected_item_glow(), Some(None));
+
+        assert!(fsm.undo());
+        assert_eq!(
+            fsm.selected_item_glow(),
+            Some(Some(AnnotationColor::GLOW_SKY))
+        );
     }
 }

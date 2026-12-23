@@ -7,7 +7,10 @@
 //!    freehand erasing can restore any portion of prior marks back to the clean base image.
 
 use ab_glyph::FontRef;
-use cbx_model::{AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect};
+use cbx_model::{
+    AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
+    numbered_arrow_badge_center,
+};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
     Transform,
@@ -726,14 +729,10 @@ fn draw_vector_item(
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             let len = (dx * dx + dy * dy).sqrt();
-            if len > rad + 2.0 {
-                let ux = dx / len;
-                let uy = dy / len;
-                let shaft_start =
-                    AnnotationPoint::new(start.x + ux * (rad - 1.0), start.y + uy * (rad - 1.0));
+            if len >= 1.0 {
                 draw_arrow(
                     pixmap,
-                    shaft_start,
+                    *start,
                     *end,
                     *color,
                     *stroke_width,
@@ -741,11 +740,12 @@ fn draw_vector_item(
                     *glow_color,
                 );
             }
+            let badge_center = numbered_arrow_badge_center(*start, *end, rad);
             draw_step_badge(
                 pixmap,
                 font,
                 fallback_font,
-                *start,
+                badge_center,
                 *number,
                 *color,
                 rad,
@@ -1140,8 +1140,8 @@ mod tests {
             AnnotationItem {
                 id: 1,
                 kind: AnnotationKind::NumberedArrow {
-                    start: AnnotationPoint::new(24.0, 40.0),
-                    end: AnnotationPoint::new(100.0, 40.0),
+                    start: AnnotationPoint::new(48.0, 40.0),
+                    end: AnnotationPoint::new(112.0, 40.0),
                     number: 1,
                     color: AnnotationColor::RED,
                     stroke_width: 3.0,
@@ -1166,17 +1166,23 @@ mod tests {
         ];
         let out = composite_annotations_onto_bgra(120, 80, &src, &marks);
         assert_eq!(out.len(), src.len());
-        // Red badge perimeter/fill alters source pixels near (16, 40)
-        let badge_idx = (40 * 120 + 16) * 4;
+        // Offset badge center (25, 40) alters source pixels cleanly behind start (48, 40).
+        let badge_idx = (40 * 120 + 25) * 4;
         assert_ne!(
             &out[badge_idx..badge_idx + 3],
             &src[badge_idx..badge_idx + 3]
         );
-        // Arrow shaft alters source pixels near (70, 40)
-        let shaft_idx = (40 * 120 + 70) * 4;
+        // Arrow shaft alters source pixels near (80, 40).
+        let shaft_idx = (40 * 120 + 80) * 4;
         assert_ne!(
             &out[shaft_idx..shaft_idx + 3],
             &src[shaft_idx..shaft_idx + 3]
+        );
+        // Selected start-endpoint handle at (48, 40) does not obscure badge center (25, 40).
+        let preview = composite_annotations_for_preview(120, 80, &src, &marks, Some(1));
+        assert_eq!(
+            &preview[badge_idx..badge_idx + 4],
+            &out[badge_idx..badge_idx + 4]
         );
     }
 

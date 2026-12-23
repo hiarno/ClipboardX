@@ -533,8 +533,13 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let tool = self.annotations.tool;
+        let in_select = tool == AnnotationTool::Select;
+        let selected_tool = in_select
+            .then(|| self.annotations.selected_item_tool())
+            .flatten();
+        let effective_tool = selected_tool.unwrap_or(tool);
         let show_colors = matches!(
-            tool,
+            effective_tool,
             AnnotationTool::Rect
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Arrow
@@ -542,6 +547,7 @@ impl ScreenshotOverlayView {
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
                 | AnnotationTool::Text
+                | AnnotationTool::CounterBubble
         );
         let show_shape_switch = matches!(tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
         let show_arrow_switch =
@@ -552,14 +558,37 @@ impl ScreenshotOverlayView {
         );
         let show_eraser = tool == AnnotationTool::Eraser;
         let show_glow = matches!(
-            tool,
+            effective_tool,
             AnnotationTool::Rect
                 | AnnotationTool::Ellipse
                 | AnnotationTool::Arrow
                 | AnnotationTool::NumberedArrow
                 | AnnotationTool::Pen
                 | AnnotationTool::Highlighter
+                | AnnotationTool::CounterBubble
         );
+        let active_color = if in_select {
+            self.annotations
+                .selected_item_color()
+                .unwrap_or(self.annotations.color)
+        } else {
+            self.annotations.color
+        };
+        let (glow_on, active_glow_override) = if in_select {
+            match self.annotations.selected_item_glow() {
+                Some(Some(g)) => (true, Some(g)),
+                Some(None) => (false, None),
+                None => (
+                    self.annotations.glow_enabled,
+                    self.annotations.glow_color_override,
+                ),
+            }
+        } else {
+            (
+                self.annotations.glow_enabled,
+                self.annotations.glow_color_override,
+            )
+        };
 
         if !show_colors && !show_mosaic_switch && !show_eraser {
             return None;
@@ -728,33 +757,42 @@ impl ScreenshotOverlayView {
 
         if show_colors {
             for (idx, color) in AnnotationColor::PALETTE.iter().copied().enumerate() {
-                let is_cur = self.annotations.color == color;
+                let is_cur = active_color == color;
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("ss-color-{idx}")))
+                        .debug_selector(move || format!("ss-color-{idx}"))
                         .occlude()
                         .cursor_pointer()
-                        .size(px(14.0))
+                        .size(px(18.0))
                         .rounded(px(999.0))
-                        .bg(rgb(color.to_hex_u32()))
-                        .border_1()
-                        .border_color(if is_cur {
-                            palette.accent_blue
-                        } else {
-                            palette.divider_subtle
-                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.bg_surface))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, win, cx| {
                             this.select_annotation_color(color, win, cx);
                             cx.stop_propagation();
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .size(px(14.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(color.to_hex_u32()))
+                                .border_1()
+                                .border_color(if is_cur {
+                                    palette.accent_blue
+                                } else {
+                                    palette.divider_subtle
+                                }),
+                        ),
                 );
             }
             row = row.child(div().w(px(1.0)).h(px(14.0)).bg(palette.divider_subtle));
         }
 
         if show_glow {
-            let glow_on = self.annotations.glow_enabled;
             let glow_toggle_bg = if glow_on {
                 palette.accent_blue_soft
             } else {
@@ -785,40 +823,49 @@ impl ScreenshotOverlayView {
                     .text_color(glow_toggle_fg)
                     .whitespace_nowrap()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_glow_enabled(cx);
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        this.toggle_glow_enabled(win, cx);
                         cx.stop_propagation();
                     }))
                     .child(t!("screenshot.toolbar.glow_label").into_owned()),
             );
             for (idx, gcolor) in AnnotationColor::GLOW_PALETTE.iter().copied().enumerate() {
-                let is_cur = glow_on && self.annotations.glow_color_override == Some(gcolor);
+                let is_cur = glow_on && active_glow_override == Some(gcolor);
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("ss-glow-color-{idx}")))
                         .debug_selector(move || format!("ss-glow-color-{idx}"))
                         .occlude()
                         .cursor_pointer()
-                        .size(px(12.0))
+                        .size(px(16.0))
                         .rounded(px(999.0))
-                        .bg(rgb(gcolor.to_hex_u32()))
-                        .border_1()
-                        .border_color(if is_cur {
-                            palette.text_primary
-                        } else {
-                            palette.divider_subtle
-                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.bg_surface))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_glow_color(Some(gcolor), cx);
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.select_glow_color(Some(gcolor), win, cx);
                             cx.stop_propagation();
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .size(px(12.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(gcolor.to_hex_u32()))
+                                .border_1()
+                                .border_color(if is_cur {
+                                    palette.text_primary
+                                } else {
+                                    palette.divider_subtle
+                                }),
+                        ),
                 );
             }
             row = row.child(div().w(px(1.0)).h(px(14.0)).bg(palette.divider_subtle));
         }
 
-        let size_label = if tool == AnnotationTool::Text {
+        let size_label = if effective_tool == AnnotationTool::Text {
             format!(
                 "{}pt",
                 (self.annotations.font_size / self.safe_scale()).round() as u32
@@ -834,6 +881,7 @@ impl ScreenshotOverlayView {
                 .child(
                     div()
                         .id("ss-size-dec")
+                        .debug_selector(|| "ss-size-dec".to_owned())
                         .occlude()
                         .cursor_pointer()
                         .size(px(18.0))
@@ -864,6 +912,7 @@ impl ScreenshotOverlayView {
                 .child(
                     div()
                         .id("ss-size-inc")
+                        .debug_selector(|| "ss-size-inc".to_owned())
                         .occlude()
                         .cursor_pointer()
                         .size(px(18.0))

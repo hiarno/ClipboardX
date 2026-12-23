@@ -508,6 +508,11 @@ pub struct WindowGeometryState {
     pub hover_image_zoom_steps: i32,
     pub hover_text_zoom_steps: i32,
     pub is_compact_mode: bool,
+    pub screenshot_stroke_width: Option<f32>,
+    pub screenshot_font_size_pt: Option<f32>,
+    pub screenshot_color_hex: Option<u32>,
+    pub screenshot_glow_enabled: Option<bool>,
+    pub screenshot_glow_color_hex: Option<u32>,
 }
 
 impl WindowGeometryState {
@@ -528,6 +533,17 @@ impl WindowGeometryState {
         self.hover_image_zoom_steps =
             AppConfig::clamp_hover_zoom_steps(self.hover_image_zoom_steps);
         self.hover_text_zoom_steps = AppConfig::clamp_hover_zoom_steps(self.hover_text_zoom_steps);
+        self.screenshot_stroke_width = self
+            .screenshot_stroke_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(1.0, 24.0));
+        self.screenshot_font_size_pt = self
+            .screenshot_font_size_pt
+            .filter(|pt| pt.is_finite())
+            .map(|pt| pt.clamp(10.0, 72.0));
+        self.screenshot_color_hex = self.screenshot_color_hex.map(|hex| hex & 0x00FF_FFFF);
+        self.screenshot_glow_color_hex =
+            self.screenshot_glow_color_hex.map(|hex| hex & 0x00FF_FFFF);
     }
 }
 

@@ -301,6 +301,7 @@ mod native {
             let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
                 return;
             };
+            crate::ffi::appkit::set_pin_sticker_window_visible(win as usize, task.visible);
             ensure_accessory_activation_policy();
             if task.visible {
                 msg_void0(win, sel(c"orderFrontRegardless"));
