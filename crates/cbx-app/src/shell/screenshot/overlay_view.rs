@@ -233,34 +233,38 @@ impl ScreenshotOverlayView {
         } else {
             1.0
         };
-        let win_state = runtime.snapshot_config().window.clone();
+        let prefs = runtime.snapshot_config().window.screenshot_tool_prefs();
         let mut annotations = AnnotationFsm::new();
-        annotations.stroke_width = win_state
-            .screenshot_stroke_width
-            .filter(|w| w.is_finite())
-            .unwrap_or(3.0)
-            .clamp(
-                cbx_shell_fsm::ANNOTATION_STROKE_MIN,
-                cbx_shell_fsm::ANNOTATION_STROKE_MAX,
-            );
-        let init_font_pt = win_state
-            .screenshot_font_size_pt
-            .filter(|pt| pt.is_finite())
-            .unwrap_or(20.0)
-            .clamp(10.0, 72.0);
-        annotations.font_size = (init_font_pt * init_scale).clamp(
+        annotations.set_stroke_width_for_tool(AnnotationTool::Rect, prefs.shape_stroke_width);
+        annotations.set_stroke_width_for_tool(AnnotationTool::Arrow, prefs.arrow_stroke_width);
+        annotations.set_stroke_width_for_tool(AnnotationTool::Pen, prefs.pen_stroke_width);
+        annotations
+            .set_stroke_width_for_tool(AnnotationTool::Highlighter, prefs.highlighter_stroke_width);
+        annotations.set_stroke_width_for_tool(AnnotationTool::Mosaic, prefs.mosaic_stroke_width);
+        annotations.set_stroke_width_for_tool(AnnotationTool::Eraser, prefs.eraser_stroke_width);
+        annotations.stroke_width = prefs.arrow_stroke_width;
+        annotations.font_size = (prefs.font_size_pt * init_scale).clamp(
             cbx_shell_fsm::ANNOTATION_FONT_MIN,
             cbx_shell_fsm::ANNOTATION_FONT_MAX,
         );
-        if let Some(hex) = win_state.screenshot_color_hex {
-            annotations.color = AnnotationColor::from_hex_u32(hex);
-        }
-        if let Some(glow) = win_state.screenshot_glow_enabled {
-            annotations.glow_enabled = glow;
-        }
-        annotations.glow_color_override = win_state
-            .screenshot_glow_color_hex
-            .map(AnnotationColor::from_hex_u32);
+        annotations.color = AnnotationColor::from_hex_u32(prefs.color_hex);
+        annotations.glow_enabled = prefs.glow_enabled;
+        annotations.glow_color_override = prefs.glow_color_hex.map(AnnotationColor::from_hex_u32);
+
+        let shape_mode = match prefs.shape_mode.as_deref() {
+            Some("ellipse") => ShapeSubTool::Ellipse,
+            _ => ShapeSubTool::Rect,
+        };
+        let arrow_mode = match prefs.arrow_mode.as_deref() {
+            Some("regular") => ArrowSubTool::Regular,
+            Some("tapered") => ArrowSubTool::Tapered,
+            _ => ArrowSubTool::TaperedNumbered,
+        };
+        let mosaic_mode = match prefs.mosaic_mode.as_deref() {
+            Some("mosaic") => MosaicSubTool::Mosaic,
+            Some("blur") => MosaicSubTool::GaussianBlur,
+            _ => MosaicSubTool::Brush,
+        };
 
         Self {
             runtime,
@@ -270,9 +274,9 @@ impl ScreenshotOverlayView {
             annotation_base_cache: None,
             last_annotation_preview_at: None,
             annotations,
-            shape_mode: ShapeSubTool::Rect,
-            arrow_mode: ArrowSubTool::TaperedNumbered,
-            mosaic_mode: MosaicSubTool::Brush,
+            shape_mode,
+            arrow_mode,
+            mosaic_mode,
             annotating_active: false,
             text_input,
             editing_text_id: None,
@@ -680,7 +684,27 @@ impl ScreenshotOverlayView {
             ShapeSubTool::Rect => AnnotationTool::Rect,
             ShapeSubTool::Ellipse => AnnotationTool::Ellipse,
         };
-        self.annotations.set_tool(tool);
+        let selected_is_shape = matches!(
+            self.annotations.selected_item_tool(),
+            Some(AnnotationTool::Rect | AnnotationTool::Ellipse)
+        );
+        if selected_is_shape {
+            if self
+                .annotations
+                .convert_selected_shape_kind(mode == ShapeSubTool::Ellipse)
+            {
+                self.refresh_annotated_preview(window, cx);
+            }
+            if matches!(
+                self.annotations.tool,
+                AnnotationTool::Rect | AnnotationTool::Ellipse
+            ) {
+                self.annotations.set_tool_keeping_selection(tool);
+            }
+        } else {
+            self.annotations.set_tool(tool);
+        }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
@@ -714,7 +738,34 @@ impl ScreenshotOverlayView {
     ) {
         self.flush_pending_edits(window, cx);
         self.arrow_mode = mode;
-        self.apply_arrow_mode();
+        let (tapered, numbered) = match mode {
+            ArrowSubTool::Regular => (false, false),
+            ArrowSubTool::Tapered => (true, false),
+            ArrowSubTool::TaperedNumbered => (true, true),
+        };
+        let target = if numbered {
+            AnnotationTool::NumberedArrow
+        } else {
+            AnnotationTool::Arrow
+        };
+        if self.annotations.is_selected_arrow() {
+            self.annotations.arrow_tapered = tapered;
+            if self
+                .annotations
+                .convert_selected_arrow_style(tapered, numbered)
+            {
+                self.refresh_annotated_preview(window, cx);
+            }
+            if matches!(
+                self.annotations.tool,
+                AnnotationTool::Arrow | AnnotationTool::NumberedArrow
+            ) {
+                self.annotations.set_tool_keeping_selection(target);
+            }
+        } else {
+            self.apply_arrow_mode();
+        }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
@@ -750,21 +801,65 @@ impl ScreenshotOverlayView {
             MosaicSubTool::Mosaic => AnnotationTool::Mosaic,
             MosaicSubTool::GaussianBlur => AnnotationTool::Blur,
         };
-        self.annotations.set_tool(tool);
+        let selected_is_region_mosaic = matches!(
+            self.annotations.selected_item_tool(),
+            Some(AnnotationTool::Mosaic | AnnotationTool::Blur)
+        );
+        if selected_is_region_mosaic && mode != MosaicSubTool::Brush {
+            if self
+                .annotations
+                .convert_selected_mosaic_kind(mode == MosaicSubTool::GaussianBlur)
+            {
+                self.refresh_annotated_preview(window, cx);
+            }
+            if matches!(
+                self.annotations.tool,
+                AnnotationTool::MosaicBrush | AnnotationTool::Mosaic | AnnotationTool::Blur
+            ) {
+                self.annotations.set_tool_keeping_selection(tool);
+            }
+        } else {
+            self.annotations.set_tool(tool);
+        }
+        self.persist_tool_prefs();
         cx.notify();
     }
 
     pub(super) fn persist_tool_prefs(&self) {
         let font_pt = (self.annotations.font_size / self.safe_scale()).clamp(10.0, 72.0);
-        self.runtime.persist_screenshot_tool_prefs(
-            self.annotations.stroke_width,
-            font_pt,
-            self.annotations.color.to_hex_u32(),
-            self.annotations.glow_enabled,
-            self.annotations
-                .glow_color_override
-                .map(AnnotationColor::to_hex_u32),
-        );
+        let shape_mode = match self.shape_mode {
+            ShapeSubTool::Rect => "rect",
+            ShapeSubTool::Ellipse => "ellipse",
+        };
+        let arrow_mode = match self.arrow_mode {
+            ArrowSubTool::Regular => "regular",
+            ArrowSubTool::Tapered => "tapered",
+            ArrowSubTool::TaperedNumbered => "tapered_numbered",
+        };
+        let mosaic_mode = match self.mosaic_mode {
+            MosaicSubTool::Brush => "brush",
+            MosaicSubTool::Mosaic => "mosaic",
+            MosaicSubTool::GaussianBlur => "blur",
+        };
+        self.runtime
+            .persist_screenshot_tool_prefs(cbx_model::ScreenshotToolPrefs {
+                shape_stroke_width: self.annotations.shape_stroke_width,
+                arrow_stroke_width: self.annotations.arrow_stroke_width,
+                pen_stroke_width: self.annotations.pen_stroke_width,
+                highlighter_stroke_width: self.annotations.highlighter_stroke_width,
+                mosaic_stroke_width: self.annotations.mosaic_stroke_width,
+                eraser_stroke_width: self.annotations.eraser_stroke_width,
+                font_size_pt: font_pt,
+                color_hex: self.annotations.color.to_hex_u32(),
+                glow_enabled: self.annotations.glow_enabled,
+                glow_color_hex: self
+                    .annotations
+                    .glow_color_override
+                    .map(AnnotationColor::to_hex_u32),
+                shape_mode: Some(shape_mode.to_owned()),
+                arrow_mode: Some(arrow_mode.to_owned()),
+                mosaic_mode: Some(mosaic_mode.to_owned()),
+            });
     }
 
     pub(super) fn toggle_glow_enabled(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -851,15 +946,10 @@ impl ScreenshotOverlayView {
             cx.notify();
             return;
         }
-        if self.annotations.tool == AnnotationTool::Text
-            && !self.annotations.has_scalable_selection()
+        if self
+            .annotations
+            .adjust_size_with_selection(delta_steps, 2.0 * scale)
         {
-            self.annotations.font_size = (self.annotations.font_size + delta_steps * 2.0 * scale)
-                .clamp(
-                    cbx_shell_fsm::ANNOTATION_FONT_MIN,
-                    cbx_shell_fsm::ANNOTATION_FONT_MAX,
-                );
-        } else if self.annotations.adjust_wheel_with_selection(delta_steps) {
             self.refresh_annotated_preview(window, cx);
         }
         self.persist_tool_prefs();
@@ -932,10 +1022,25 @@ impl ScreenshotOverlayView {
         let annotation_pt = self
             .cursor_local
             .and_then(|(lx, ly)| self.local_to_annotation_point(lx, ly));
-        let hovering_arrow_endpoint =
-            annotation_pt.is_some_and(|pt| self.annotations.hit_test_arrow_endpoint(pt).is_some());
+        let hovered_annotation_rect_handle =
+            annotation_pt.and_then(|pt| self.annotations.hit_test_rect_handle(pt).map(|(_, h)| h));
+        let hovering_arrow_endpoint = annotation_pt.is_some_and(|pt| {
+            if self.annotations.tool == AnnotationTool::Select {
+                self.annotations.hit_test_arrow_endpoint(pt).is_some()
+            } else {
+                self.annotations
+                    .selected_id
+                    .and_then(|sel| self.annotations.items.iter().find(|it| it.id == sel))
+                    .and_then(|it| it.hit_test_arrow_endpoint(pt))
+                    .is_some()
+            }
+        });
+        let hovering_selected_annotation =
+            annotation_pt.is_some_and(|pt| self.annotations.hit_test_selected_item(pt));
         let hovering_annotation = annotation_pt.is_some_and(|pt| {
-            self.annotations.hit_test_item(pt).is_some() || hovering_arrow_endpoint
+            self.annotations.hit_test_item(pt).is_some()
+                || hovering_arrow_endpoint
+                || hovered_annotation_rect_handle.is_some()
         });
         let hovering_inside_selection = match (self.cursor_local, state) {
             (Some((lx, ly)), ScreenshotState::Selected { selection, .. }) => {
@@ -954,8 +1059,10 @@ impl ScreenshotOverlayView {
             dragging_new,
             annotating_active: self.annotating_active,
             hovering_annotation,
+            hovering_selected_annotation,
             hovering_inside_selection,
             hovering_arrow_endpoint,
+            hovered_annotation_rect_handle,
         }
     }
 

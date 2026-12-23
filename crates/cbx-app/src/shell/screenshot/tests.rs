@@ -841,25 +841,30 @@ fn headless_screenshot_wheel_scales_last_stroke_and_glow_controls_work(cx: &mut 
         }
     };
 
-    let (initial_width, has_apricot_glow) = vcx.read_entity(&view, |v, _| {
+    let (initial_sw, has_apricot_glow) = vcx.read_entity(&view, |v, _| {
         let items = v.annotation_items();
         let item = items.last().expect("highlighter stroke must be committed");
-        let glow_ok = matches!(
-            item.kind,
+        let (sw, glow_ok) = match item.kind {
             AnnotationKind::Freehand {
-                glow_color: Some(cbx_model::AnnotationColor::GLOW_APRICOT),
+                stroke_width,
+                glow_color,
                 ..
-            }
-        );
-        (freehand_span(items), glow_ok)
+            } => (
+                stroke_width,
+                glow_color == Some(cbx_model::AnnotationColor::GLOW_APRICOT),
+            ),
+            _ => (0.0, false),
+        };
+        (sw, glow_ok)
     });
+    let initial_span = vcx.read_entity(&view, |v, _| freehand_span(v.annotation_items()));
     assert!(
         has_apricot_glow,
         "highlighter stroke must carry the selected soft glow color"
     );
-    assert!(initial_width > 50.0);
+    assert!(initial_span > 50.0);
 
-    // Scroll wheel up right after finishing the stroke -> scales that stroke up directly.
+    // Scroll wheel up right after finishing the stroke -> increases stroke_width without stretching path.
     vcx.simulate_event(gpui_kit::ScrollEvent {
         position: point(px(220.0), px(150.0)),
         delta: gpui_kit::ScrollDelta::Lines(point(0.0, 2.0)),
@@ -869,10 +874,18 @@ fn headless_screenshot_wheel_scales_last_stroke_and_glow_controls_work(cx: &mut 
     });
     vcx.run_until_parked();
 
-    let scaled_width = vcx.read_entity(&view, |v, _| freehand_span(v.annotation_items()));
+    let (scaled_sw, scaled_span) = vcx.read_entity(&view, |v, _| {
+        let items = v.annotation_items();
+        let sw = items.last().and_then(|it| it.stroke_width()).unwrap_or(0.0) * 3.0;
+        (sw, freehand_span(items))
+    });
     assert!(
-        scaled_width > initial_width + 5.0,
-        "scrolling mouse wheel right after drawing must scale up the last stroke ({initial_width} -> {scaled_width})"
+        scaled_sw > initial_sw + 1.0,
+        "scrolling mouse wheel right after drawing must increase highlighter stroke width ({initial_sw} -> {scaled_sw})"
+    );
+    assert!(
+        (scaled_span - initial_span).abs() < 0.01,
+        "scrolling mouse wheel must keep stroke path coordinates stable ({initial_span} -> {scaled_span})"
     );
 
     let _ = vcx.update_window(win.into(), |_, window, cx| {

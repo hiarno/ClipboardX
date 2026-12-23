@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ResizeHandle;
+
 /// RGBA8 color for annotation strokes, fills, and text labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AnnotationColor {
@@ -395,6 +397,227 @@ impl AnnotationItem {
                     ArrowEndpoint::Start => *start = pos,
                     ArrowEndpoint::End => *end = pos,
                 }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the normalized bounding rectangle for rect-based annotations.
+    pub fn rect_bounds(&self) -> Option<AnnotationRect> {
+        match &self.kind {
+            AnnotationKind::Rect { rect, .. }
+            | AnnotationKind::Ellipse { rect, .. }
+            | AnnotationKind::Mosaic { rect, .. }
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Spotlight { rect, .. } => Some(rect.normalized()),
+            _ => None,
+        }
+    }
+
+    /// Hit-tests the 8 resize handles around a rect-based annotation (corners before edges).
+    pub fn hit_test_rect_handle(
+        &self,
+        p: AnnotationPoint,
+        hit_radius: f32,
+    ) -> Option<ResizeHandle> {
+        let r = self.rect_bounds()?;
+        let rad = hit_radius.max(6.0);
+        let rad_sq = rad * rad;
+        let mx = r.x + r.width * 0.5;
+        let my = r.y + r.height * 0.5;
+        let rx = r.x + r.width;
+        let by = r.y + r.height;
+        let candidates = [
+            (ResizeHandle::TopLeft, r.x, r.y),
+            (ResizeHandle::TopRight, rx, r.y),
+            (ResizeHandle::BottomRight, rx, by),
+            (ResizeHandle::BottomLeft, r.x, by),
+            (ResizeHandle::Top, mx, r.y),
+            (ResizeHandle::Right, rx, my),
+            (ResizeHandle::Bottom, mx, by),
+            (ResizeHandle::Left, r.x, my),
+        ];
+        for (handle, hx, hy) in candidates {
+            let dx = p.x - hx;
+            let dy = p.y - hy;
+            if dx * dx + dy * dy <= rad_sq {
+                return Some(handle);
+            }
+        }
+        None
+    }
+
+    /// Moves the specified edge or corner handle of a rect-based annotation to `pos`, keeping
+    /// the opposite edge(s) anchored and enforcing a minimum size of `4.0` pixels.
+    pub fn resize_rect_handle(&mut self, handle: ResizeHandle, pos: AnnotationPoint) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return false;
+        }
+        const MIN_DIM: f32 = 4.0;
+        let target_rect = match &mut self.kind {
+            AnnotationKind::Rect { rect, .. }
+            | AnnotationKind::Ellipse { rect, .. }
+            | AnnotationKind::Mosaic { rect, .. }
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Spotlight { rect, .. } => rect,
+            _ => return false,
+        };
+        let norm = target_rect.normalized();
+        let mut l = norm.x;
+        let mut t = norm.y;
+        let mut r = norm.x + norm.width;
+        let mut b = norm.y + norm.height;
+        match handle {
+            ResizeHandle::TopLeft => {
+                l = pos.x.min(r - MIN_DIM);
+                t = pos.y.min(b - MIN_DIM);
+            }
+            ResizeHandle::Top => {
+                t = pos.y.min(b - MIN_DIM);
+            }
+            ResizeHandle::TopRight => {
+                r = pos.x.max(l + MIN_DIM);
+                t = pos.y.min(b - MIN_DIM);
+            }
+            ResizeHandle::Right => {
+                r = pos.x.max(l + MIN_DIM);
+            }
+            ResizeHandle::BottomRight => {
+                r = pos.x.max(l + MIN_DIM);
+                b = pos.y.max(t + MIN_DIM);
+            }
+            ResizeHandle::Bottom => {
+                b = pos.y.max(t + MIN_DIM);
+            }
+            ResizeHandle::BottomLeft => {
+                l = pos.x.min(r - MIN_DIM);
+                b = pos.y.max(t + MIN_DIM);
+            }
+            ResizeHandle::Left => {
+                l = pos.x.min(r - MIN_DIM);
+            }
+        }
+        *target_rect = AnnotationRect {
+            x: l,
+            y: t,
+            width: r - l,
+            height: b - t,
+        };
+        true
+    }
+
+    /// Returns the normalized toolbar stroke-width value (`1.0..=24.0`) for this annotation.
+    pub fn stroke_width(&self) -> Option<f32> {
+        match self.kind {
+            AnnotationKind::Rect { stroke_width, .. }
+            | AnnotationKind::Ellipse { stroke_width, .. }
+            | AnnotationKind::Arrow { stroke_width, .. }
+            | AnnotationKind::NumberedArrow { stroke_width, .. }
+            | AnnotationKind::Freehand {
+                stroke_width,
+                highlighter: false,
+                ..
+            } => Some(stroke_width),
+            AnnotationKind::Freehand {
+                stroke_width,
+                highlighter: true,
+                ..
+            } => Some((stroke_width / 3.0).clamp(1.0, 24.0)),
+            AnnotationKind::Mosaic { block_size, .. } => {
+                Some((block_size as f32 / 3.0).clamp(1.0, 24.0))
+            }
+            AnnotationKind::MosaicStroke { stroke_width, .. } => {
+                Some((stroke_width / 5.0).clamp(1.0, 24.0))
+            }
+            AnnotationKind::Blur { radius, .. } => Some((radius as f32 / 2.0).clamp(1.0, 24.0)),
+            AnnotationKind::CounterBubble { radius, .. } => {
+                Some(((radius - 10.0) / 1.2).clamp(1.0, 24.0))
+            }
+            AnnotationKind::Text { .. }
+            | AnnotationKind::Spotlight { .. }
+            | AnnotationKind::EraserStroke { .. } => None,
+        }
+    }
+
+    /// Sets the normalized toolbar stroke width (`1.0..=24.0`) without moving item coordinates.
+    pub fn set_stroke_width(&mut self, width: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let w = width.clamp(1.0, 24.0);
+        match &mut self.kind {
+            AnnotationKind::Rect { stroke_width, .. }
+            | AnnotationKind::Ellipse { stroke_width, .. }
+            | AnnotationKind::Arrow { stroke_width, .. }
+            | AnnotationKind::Freehand {
+                stroke_width,
+                highlighter: false,
+                ..
+            } => {
+                *stroke_width = w;
+                true
+            }
+            AnnotationKind::NumberedArrow {
+                stroke_width,
+                badge_radius,
+                ..
+            } => {
+                *stroke_width = w;
+                *badge_radius = (11.0 + w * 1.4).clamp(13.0, 30.0);
+                true
+            }
+            AnnotationKind::Freehand {
+                stroke_width,
+                highlighter: true,
+                ..
+            } => {
+                *stroke_width = (w * 3.0).clamp(8.0, 72.0);
+                true
+            }
+            AnnotationKind::Mosaic { block_size, .. } => {
+                *block_size = (w.round() as u32 * 3).clamp(6, 40);
+                true
+            }
+            AnnotationKind::MosaicStroke {
+                stroke_width,
+                block_size,
+                ..
+            } => {
+                *stroke_width = (w * 5.0).clamp(14.0, 64.0);
+                *block_size = (w.round() as u32 * 3).clamp(6, 40);
+                true
+            }
+            AnnotationKind::Blur { radius, .. } => {
+                *radius = (w.round() as u32 * 2).clamp(3, 24);
+                true
+            }
+            AnnotationKind::CounterBubble { radius, .. } => {
+                *radius = (10.0 + w * 1.2).clamp(12.0, 28.0);
+                true
+            }
+            AnnotationKind::Text { .. }
+            | AnnotationKind::Spotlight { .. }
+            | AnnotationKind::EraserStroke { .. } => false,
+        }
+    }
+
+    /// Returns the physical pixel font size for a `Text` annotation.
+    pub fn font_size(&self) -> Option<f32> {
+        match self.kind {
+            AnnotationKind::Text { font_size, .. } => Some(font_size),
+            _ => None,
+        }
+    }
+
+    /// Updates the physical pixel font size (`10.0..=144.0`) for a `Text` annotation.
+    pub fn set_font_size(&mut self, next_font_size: f32) -> bool {
+        if !next_font_size.is_finite() {
+            return false;
+        }
+        match &mut self.kind {
+            AnnotationKind::Text { font_size, .. } => {
+                *font_size = next_font_size.clamp(10.0, 144.0);
                 true
             }
             _ => false,

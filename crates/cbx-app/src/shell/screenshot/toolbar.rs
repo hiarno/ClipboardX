@@ -549,11 +549,16 @@ impl ScreenshotOverlayView {
                 | AnnotationTool::Text
                 | AnnotationTool::CounterBubble
         );
-        let show_shape_switch = matches!(tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
-        let show_arrow_switch =
-            matches!(tool, AnnotationTool::Arrow | AnnotationTool::NumberedArrow);
+        let show_shape_switch = matches!(
+            effective_tool,
+            AnnotationTool::Rect | AnnotationTool::Ellipse
+        );
+        let show_arrow_switch = matches!(
+            effective_tool,
+            AnnotationTool::Arrow | AnnotationTool::NumberedArrow
+        );
         let show_mosaic_switch = matches!(
-            tool,
+            effective_tool,
             AnnotationTool::MosaicBrush | AnnotationTool::Mosaic | AnnotationTool::Blur
         );
         let show_eraser = tool == AnnotationTool::Eraser;
@@ -614,7 +619,7 @@ impl ScreenshotOverlayView {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
         if show_shape_switch {
-            let is_rect = tool == AnnotationTool::Rect;
+            let is_rect = effective_tool == AnnotationTool::Rect;
             let rect_fg = if is_rect {
                 palette.accent_blue
             } else {
@@ -650,9 +655,15 @@ impl ScreenshotOverlayView {
         }
 
         if show_arrow_switch {
-            let is_regular = self.arrow_mode == ArrowSubTool::Regular;
-            let is_tapered = self.arrow_mode == ArrowSubTool::Tapered;
-            let is_numbered = self.arrow_mode == ArrowSubTool::TaperedNumbered;
+            let active_arrow_mode = match self.annotations.selected_arrow_style() {
+                Some((false, false)) => ArrowSubTool::Regular,
+                Some((true, false)) => ArrowSubTool::Tapered,
+                Some((_, true)) => ArrowSubTool::TaperedNumbered,
+                None => self.arrow_mode,
+            };
+            let is_regular = active_arrow_mode == ArrowSubTool::Regular;
+            let is_tapered = active_arrow_mode == ArrowSubTool::Tapered;
+            let is_numbered = active_arrow_mode == ArrowSubTool::TaperedNumbered;
             let regular_fg = if is_regular {
                 palette.accent_blue
             } else {
@@ -703,9 +714,9 @@ impl ScreenshotOverlayView {
         }
 
         if show_mosaic_switch {
-            let is_brush = tool == AnnotationTool::MosaicBrush;
-            let is_mosaic = tool == AnnotationTool::Mosaic;
-            let is_blur = tool == AnnotationTool::Blur;
+            let is_brush = effective_tool == AnnotationTool::MosaicBrush;
+            let is_mosaic = effective_tool == AnnotationTool::Mosaic;
+            let is_blur = effective_tool == AnnotationTool::Blur;
             let brush_fg = if is_brush {
                 palette.accent_blue
             } else {
@@ -866,12 +877,17 @@ impl ScreenshotOverlayView {
         }
 
         let size_label = if effective_tool == AnnotationTool::Text {
-            format!(
-                "{}pt",
-                (self.annotations.font_size / self.safe_scale()).round() as u32
-            )
+            let active_fs = self
+                .annotations
+                .selected_item_font_size()
+                .unwrap_or(self.annotations.font_size);
+            format!("{}pt", (active_fs / self.safe_scale()).round() as u32)
         } else {
-            format!("{}px", self.annotations.stroke_width.round() as u32)
+            let active_sw = self
+                .annotations
+                .selected_item_stroke_width()
+                .unwrap_or(self.annotations.stroke_width);
+            format!("{}px", active_sw.round() as u32)
         };
         row = row.child(
             div()

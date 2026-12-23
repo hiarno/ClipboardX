@@ -203,8 +203,10 @@ pub(crate) struct ScreenshotCursorContext {
     pub dragging_new: bool,
     pub annotating_active: bool,
     pub hovering_annotation: bool,
+    pub hovering_selected_annotation: bool,
     pub hovering_inside_selection: bool,
     pub hovering_arrow_endpoint: bool,
+    pub hovered_annotation_rect_handle: Option<ResizeHandle>,
 }
 
 /// Maps a selection resize handle to the matching directional resize cursor.
@@ -237,6 +239,9 @@ pub(crate) fn resolve_screenshot_cursor(ctx: ScreenshotCursorContext) -> CursorS
     if let Some(handle) = ctx.hovered_handle {
         return resize_handle_cursor(handle);
     }
+    if let Some(handle) = ctx.hovered_annotation_rect_handle {
+        return resize_handle_cursor(handle);
+    }
     if ctx.hovering_arrow_endpoint {
         return CursorStyle::PointingHand;
     }
@@ -249,6 +254,17 @@ pub(crate) fn resolve_screenshot_cursor(ctx: ScreenshotCursorContext) -> CursorS
             } else {
                 CursorStyle::Crosshair
             }
+        }
+        AnnotationTool::Rect
+        | AnnotationTool::Ellipse
+        | AnnotationTool::Arrow
+        | AnnotationTool::NumberedArrow
+        | AnnotationTool::Mosaic
+        | AnnotationTool::Blur
+        | AnnotationTool::Spotlight
+            if ctx.hovering_selected_annotation =>
+        {
+            CursorStyle::OpenHand
         }
         _ => CursorStyle::Crosshair,
     }
@@ -998,10 +1014,28 @@ mod tests {
             dragging_new: false,
             annotating_active: false,
             hovering_annotation: false,
+            hovering_selected_annotation: false,
             hovering_inside_selection: false,
             hovering_arrow_endpoint: false,
+            hovered_annotation_rect_handle: None,
         };
         assert_eq!(resolve_screenshot_cursor(idle), CursorStyle::Crosshair);
+        assert_eq!(
+            resolve_screenshot_cursor(ScreenshotCursorContext {
+                tool: AnnotationTool::Rect,
+                hovered_annotation_rect_handle: Some(ResizeHandle::BottomRight),
+                ..idle
+            }),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            resolve_screenshot_cursor(ScreenshotCursorContext {
+                tool: AnnotationTool::Arrow,
+                hovering_selected_annotation: true,
+                ..idle
+            }),
+            CursorStyle::OpenHand
+        );
 
         let editing = ScreenshotCursorContext {
             editing_text: true,

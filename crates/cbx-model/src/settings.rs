@@ -509,10 +509,61 @@ pub struct WindowGeometryState {
     pub hover_text_zoom_steps: i32,
     pub is_compact_mode: bool,
     pub screenshot_stroke_width: Option<f32>,
+    pub screenshot_shape_stroke_width: Option<f32>,
+    pub screenshot_arrow_stroke_width: Option<f32>,
+    pub screenshot_pen_stroke_width: Option<f32>,
+    pub screenshot_highlighter_stroke_width: Option<f32>,
+    pub screenshot_mosaic_stroke_width: Option<f32>,
+    pub screenshot_eraser_stroke_width: Option<f32>,
     pub screenshot_font_size_pt: Option<f32>,
     pub screenshot_color_hex: Option<u32>,
     pub screenshot_glow_enabled: Option<bool>,
     pub screenshot_glow_color_hex: Option<u32>,
+    pub screenshot_shape_mode: Option<String>,
+    pub screenshot_arrow_mode: Option<String>,
+    pub screenshot_mosaic_mode: Option<String>,
+}
+
+/// Normalized per-tool screenshot annotation preferences persisted in `window-state.toml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenshotToolPrefs {
+    pub shape_stroke_width: f32,
+    pub arrow_stroke_width: f32,
+    pub pen_stroke_width: f32,
+    pub highlighter_stroke_width: f32,
+    pub mosaic_stroke_width: f32,
+    pub eraser_stroke_width: f32,
+    pub font_size_pt: f32,
+    pub color_hex: u32,
+    pub glow_enabled: bool,
+    pub glow_color_hex: Option<u32>,
+    pub shape_mode: Option<String>,
+    pub arrow_mode: Option<String>,
+    pub mosaic_mode: Option<String>,
+}
+
+fn norm_stroke(v: Option<f32>) -> Option<f32> {
+    v.filter(|w| w.is_finite()).map(|w| w.clamp(1.0, 24.0))
+}
+
+fn norm_stroke_val(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(1.0, 24.0)
+    } else {
+        3.0
+    }
+}
+
+fn norm_font_pt(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(10.0, 72.0)
+    } else {
+        20.0
+    }
+}
+
+fn opt_float_eq(a: Option<f32>, b: f32) -> bool {
+    a.is_some_and(|v| (v - b).abs() < 0.05)
 }
 
 impl WindowGeometryState {
@@ -533,10 +584,14 @@ impl WindowGeometryState {
         self.hover_image_zoom_steps =
             AppConfig::clamp_hover_zoom_steps(self.hover_image_zoom_steps);
         self.hover_text_zoom_steps = AppConfig::clamp_hover_zoom_steps(self.hover_text_zoom_steps);
-        self.screenshot_stroke_width = self
-            .screenshot_stroke_width
-            .filter(|w| w.is_finite())
-            .map(|w| w.clamp(1.0, 24.0));
+        self.screenshot_stroke_width = norm_stroke(self.screenshot_stroke_width);
+        self.screenshot_shape_stroke_width = norm_stroke(self.screenshot_shape_stroke_width);
+        self.screenshot_arrow_stroke_width = norm_stroke(self.screenshot_arrow_stroke_width);
+        self.screenshot_pen_stroke_width = norm_stroke(self.screenshot_pen_stroke_width);
+        self.screenshot_highlighter_stroke_width =
+            norm_stroke(self.screenshot_highlighter_stroke_width);
+        self.screenshot_mosaic_stroke_width = norm_stroke(self.screenshot_mosaic_stroke_width);
+        self.screenshot_eraser_stroke_width = norm_stroke(self.screenshot_eraser_stroke_width);
         self.screenshot_font_size_pt = self
             .screenshot_font_size_pt
             .filter(|pt| pt.is_finite())
@@ -544,6 +599,79 @@ impl WindowGeometryState {
         self.screenshot_color_hex = self.screenshot_color_hex.map(|hex| hex & 0x00FF_FFFF);
         self.screenshot_glow_color_hex =
             self.screenshot_glow_color_hex.map(|hex| hex & 0x00FF_FFFF);
+    }
+
+    /// Resolves per-tool screenshot annotation preferences with legacy single-width fallback.
+    pub fn screenshot_tool_prefs(&self) -> ScreenshotToolPrefs {
+        let fallback_sw = norm_stroke(self.screenshot_stroke_width).unwrap_or(3.0);
+        let resolve = |opt: Option<f32>| norm_stroke(opt).unwrap_or(fallback_sw);
+        ScreenshotToolPrefs {
+            shape_stroke_width: resolve(self.screenshot_shape_stroke_width),
+            arrow_stroke_width: resolve(self.screenshot_arrow_stroke_width),
+            pen_stroke_width: resolve(self.screenshot_pen_stroke_width),
+            highlighter_stroke_width: resolve(self.screenshot_highlighter_stroke_width),
+            mosaic_stroke_width: resolve(self.screenshot_mosaic_stroke_width),
+            eraser_stroke_width: resolve(self.screenshot_eraser_stroke_width),
+            font_size_pt: self
+                .screenshot_font_size_pt
+                .filter(|pt| pt.is_finite())
+                .map_or(20.0, |pt| pt.clamp(10.0, 72.0)),
+            color_hex: self
+                .screenshot_color_hex
+                .map_or(crate::AnnotationColor::RED.to_hex_u32(), |hex| {
+                    hex & 0x00FF_FFFF
+                }),
+            glow_enabled: self.screenshot_glow_enabled.unwrap_or(true),
+            glow_color_hex: self.screenshot_glow_color_hex.map(|hex| hex & 0x00FF_FFFF),
+            shape_mode: self.screenshot_shape_mode.clone(),
+            arrow_mode: self.screenshot_arrow_mode.clone(),
+            mosaic_mode: self.screenshot_mosaic_mode.clone(),
+        }
+    }
+
+    /// Writes normalized screenshot tool preferences into this state, returning `true` if modified.
+    pub fn apply_screenshot_tool_prefs(&mut self, prefs: &ScreenshotToolPrefs) -> bool {
+        let shape_sw = norm_stroke_val(prefs.shape_stroke_width);
+        let arrow_sw = norm_stroke_val(prefs.arrow_stroke_width);
+        let pen_sw = norm_stroke_val(prefs.pen_stroke_width);
+        let hi_sw = norm_stroke_val(prefs.highlighter_stroke_width);
+        let mosaic_sw = norm_stroke_val(prefs.mosaic_stroke_width);
+        let eraser_sw = norm_stroke_val(prefs.eraser_stroke_width);
+        let pt = norm_font_pt(prefs.font_size_pt);
+        let col = prefs.color_hex & 0x00FF_FFFF;
+        let gcol = prefs.glow_color_hex.map(|hex| hex & 0x00FF_FFFF);
+
+        let unchanged = opt_float_eq(self.screenshot_shape_stroke_width, shape_sw)
+            && opt_float_eq(self.screenshot_arrow_stroke_width, arrow_sw)
+            && opt_float_eq(self.screenshot_pen_stroke_width, pen_sw)
+            && opt_float_eq(self.screenshot_highlighter_stroke_width, hi_sw)
+            && opt_float_eq(self.screenshot_mosaic_stroke_width, mosaic_sw)
+            && opt_float_eq(self.screenshot_eraser_stroke_width, eraser_sw)
+            && opt_float_eq(self.screenshot_font_size_pt, pt)
+            && self.screenshot_color_hex == Some(col)
+            && self.screenshot_glow_enabled == Some(prefs.glow_enabled)
+            && self.screenshot_glow_color_hex == gcol
+            && self.screenshot_shape_mode == prefs.shape_mode
+            && self.screenshot_arrow_mode == prefs.arrow_mode
+            && self.screenshot_mosaic_mode == prefs.mosaic_mode;
+        if unchanged {
+            return false;
+        }
+        self.screenshot_stroke_width = Some(arrow_sw);
+        self.screenshot_shape_stroke_width = Some(shape_sw);
+        self.screenshot_arrow_stroke_width = Some(arrow_sw);
+        self.screenshot_pen_stroke_width = Some(pen_sw);
+        self.screenshot_highlighter_stroke_width = Some(hi_sw);
+        self.screenshot_mosaic_stroke_width = Some(mosaic_sw);
+        self.screenshot_eraser_stroke_width = Some(eraser_sw);
+        self.screenshot_font_size_pt = Some(pt);
+        self.screenshot_color_hex = Some(col);
+        self.screenshot_glow_enabled = Some(prefs.glow_enabled);
+        self.screenshot_glow_color_hex = gcol;
+        self.screenshot_shape_mode = prefs.shape_mode.clone();
+        self.screenshot_arrow_mode = prefs.arrow_mode.clone();
+        self.screenshot_mosaic_mode = prefs.mosaic_mode.clone();
+        true
     }
 }
 

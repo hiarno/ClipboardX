@@ -1226,52 +1226,23 @@ impl AppRuntime {
         self.save_window_state_and_sync_daemon();
     }
 
-    /// Silently persists the user's last screenshot annotation stroke width, logical text font
-    /// size, color, and outer-glow preferences into `window-state.toml`.
-    pub fn persist_screenshot_tool_prefs(
-        &self,
-        stroke_width: f32,
-        font_size_pt: f32,
-        color_hex: u32,
-        glow_enabled: bool,
-        glow_color_hex: Option<u32>,
-    ) {
-        let sw = if stroke_width.is_finite() {
-            stroke_width.clamp(1.0, 24.0)
-        } else {
-            3.0
-        };
-        let pt = if font_size_pt.is_finite() {
-            font_size_pt.clamp(10.0, 72.0)
-        } else {
-            20.0
-        };
-        let col = color_hex & 0x00FF_FFFF;
-        let gcol = glow_color_hex.map(|hex| hex & 0x00FF_FFFF);
-
-        let current = self.config.load();
-        let unchanged = current
+    /// Silently persists the user's per-tool screenshot annotation preferences into
+    /// `window-state.toml`.
+    pub fn persist_screenshot_tool_prefs(&self, prefs: cbx_model::ScreenshotToolPrefs) {
+        if !self
+            .config
+            .load()
             .window
-            .screenshot_stroke_width
-            .is_some_and(|w| (w - sw).abs() < 0.05)
-            && current
-                .window
-                .screenshot_font_size_pt
-                .is_some_and(|f| (f - pt).abs() < 0.05)
-            && current.window.screenshot_color_hex == Some(col)
-            && current.window.screenshot_glow_enabled == Some(glow_enabled)
-            && current.window.screenshot_glow_color_hex == gcol;
-        if unchanged {
+            .clone()
+            .apply_screenshot_tool_prefs(&prefs)
+        {
             return;
         }
-        let _ = self.mutate_config_locked(|cfg| {
-            cfg.window.screenshot_stroke_width = Some(sw);
-            cfg.window.screenshot_font_size_pt = Some(pt);
-            cfg.window.screenshot_color_hex = Some(col);
-            cfg.window.screenshot_glow_enabled = Some(glow_enabled);
-            cfg.window.screenshot_glow_color_hex = gcol;
-        });
-        self.save_window_state_and_sync_daemon();
+        let (_, changed) =
+            self.mutate_config_locked(|cfg| cfg.window.apply_screenshot_tool_prefs(&prefs));
+        if changed {
+            self.save_window_state_and_sync_daemon();
+        }
     }
 
     /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.

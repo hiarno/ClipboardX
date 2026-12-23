@@ -185,8 +185,13 @@ impl ScreenshotOverlayView {
                 return;
             }
 
-            if self.annotations.tool == AnnotationTool::Select
-                && ev.click_count >= 2
+            if !matches!(
+                self.annotations.tool,
+                AnnotationTool::Eraser
+                    | AnnotationTool::Pen
+                    | AnnotationTool::Highlighter
+                    | AnnotationTool::MosaicBrush
+            ) && ev.click_count >= 2
                 && let Some(existing_id) = self.annotations.hit_test_text_item(pt)
                 && let Some((_, existing_text, existing_color, existing_fs)) =
                     self.annotations.text_item_by_id(existing_id)
@@ -204,6 +209,7 @@ impl ScreenshotOverlayView {
             let wants_annotation = self.annotations.tool != AnnotationTool::Select
                 || (!self.annotations.items.is_empty()
                     && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
+                        || self.annotations.hit_test_rect_handle(pt).is_some()
                         || self.annotations.hit_test_item(pt).is_some()));
             if wants_annotation {
                 self.annotating_active = true;
@@ -420,22 +426,14 @@ impl ScreenshotOverlayView {
                     && !ev.keystroke.modifiers.control
                     && self.annotations.has_scalable_selection() =>
             {
-                if self.annotations.scale_selected_item(1.0) {
-                    self.persist_tool_prefs();
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
+                self.step_tool_size(1.0, window, cx);
                 cx.stop_propagation();
             }
             "-" if !primary_mod
                 && !ev.keystroke.modifiers.control
                 && self.annotations.has_scalable_selection() =>
             {
-                if self.annotations.scale_selected_item(-1.0) {
-                    self.persist_tool_prefs();
-                    self.refresh_annotated_preview(window, cx);
-                    cx.notify();
-                }
+                self.step_tool_size(-1.0, window, cx);
                 cx.stop_propagation();
             }
             "w" | "W" if !primary_mod && !ev.keystroke.modifiers.control => {

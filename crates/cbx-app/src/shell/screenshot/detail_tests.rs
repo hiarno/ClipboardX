@@ -283,7 +283,7 @@ fn headless_screenshot_remembers_stroke_width_and_font_size_across_sessions(
 
     // Verify snapshot state holds exact values.
     let win_state = runtime.snapshot_config().window.clone();
-    assert_eq!(win_state.screenshot_stroke_width, Some(15.0));
+    assert_eq!(win_state.screenshot_arrow_stroke_width, Some(15.0));
     assert_eq!(win_state.screenshot_font_size_pt, Some(30.0));
 
     // Lock selection, draw an arrow and place text, and confirm committed geometry matches.
@@ -349,6 +349,242 @@ fn headless_screenshot_remembers_stroke_width_and_font_size_across_sessions(
         })
     });
     assert_eq!(committed_font_px, Some(60.0));
+
+    let _ = vcx2.update_window(win2.into(), |_, window, cx| {
+        view2.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_live_style_conversion_direct_drag_exact_size_and_per_tool_memory(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_snipaste_object_first");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(960, 600, 1.0);
+    let snap_rect = SelectionRect::new(60, 50, 760, 420);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 41,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+
+    // Session 1: configure Arrow=15px and Shape=5px, test live style conversion + direct drag + exact size.
+    let rt1 = Rc::clone(&runtime);
+    let frame1 = Arc::clone(&frame);
+    let rects1 = window_rects.clone();
+    let win1 = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(rt1, frame1, rects1, Rc::new(|_| {}), window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win1.into(), cx);
+    let Ok(view) = win1.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    // Draw a numbered tapered arrow, then switch style chips live preserving endpoints & selection.
+    click_selector(&mut vcx, "ss-tool-arrow");
+    vcx.simulate_mouse_down(
+        point(px(160.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(320.0), px(160.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(320.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let arrow_id = vcx
+        .read_entity(&view, |v, _| v.selected_annotation_id())
+        .expect("arrow remains selected");
+    let orig_endpoints = vcx
+        .read_entity(&view, |v, _| v.annotation_items()[0].arrow_endpoints())
+        .expect("arrow endpoints");
+
+    // Drag arrow shaft directly while still in Arrow mode.
+    vcx.simulate_mouse_down(
+        point(px(240.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(250.0), px(175.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(250.0), px(175.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let moved_endpoints = vcx
+        .read_entity(&view, |v, _| v.annotation_items()[0].arrow_endpoints())
+        .expect("moved endpoints");
+    assert!((moved_endpoints.0.x - (orig_endpoints.0.x + 10.0)).abs() < 0.5);
+    assert!((moved_endpoints.0.y - (orig_endpoints.0.y + 15.0)).abs() < 0.5);
+
+    // Live style conversion Regular -> Tapered -> Numbered keeping selection and endpoints.
+    click_selector(&mut vcx, "ss-sub-arrow-regular");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.selected_annotation_id()),
+        Some(arrow_id)
+    );
+    assert!(vcx.read_entity(&view, |v, _| {
+        matches!(
+            v.annotation_items()[0].kind,
+            AnnotationKind::Arrow { tapered: false, .. }
+        )
+    }));
+    click_selector(&mut vcx, "ss-sub-arrow-tapered");
+    assert!(vcx.read_entity(&view, |v, _| {
+        matches!(
+            v.annotation_items()[0].kind,
+            AnnotationKind::Arrow { tapered: true, .. }
+        )
+    }));
+    click_selector(&mut vcx, "ss-sub-arrow-numbered");
+    assert!(vcx.read_entity(&view, |v, _| {
+        matches!(
+            v.annotation_items()[0].kind,
+            AnnotationKind::NumberedArrow { tapered: true, .. }
+        )
+    }));
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.annotation_items()[0].arrow_endpoints()),
+        Some(moved_endpoints)
+    );
+
+    // Increase arrow width to 15px (12 clicks from 3px) without moving endpoints.
+    for _ in 0..12 {
+        click_selector(&mut vcx, "ss-size-inc");
+    }
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.annotation_items()[0].stroke_width()),
+        Some(15.0)
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.annotation_items()[0].arrow_endpoints()),
+        Some(moved_endpoints)
+    );
+
+    // Switch to Shape tool -> starts at its own 3px (not arrow's 15px), bump to 5px.
+    click_selector(&mut vcx, "ss-tool-shape");
+    assert!((vcx.read_entity(&view, |v, _| v.stroke_width()) - 3.0).abs() < 0.01);
+    for _ in 0..2 {
+        click_selector(&mut vcx, "ss-size-inc");
+    }
+    assert!((vcx.read_entity(&view, |v, _| v.stroke_width()) - 5.0).abs() < 0.01);
+
+    // Draw a Rect, directly convert to Ellipse in-place, resize handle & drag body in Shape mode.
+    vcx.simulate_mouse_down(
+        point(px(200.0), px(250.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(340.0), px(340.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(340.0), px(340.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let shape_id = vcx
+        .read_entity(&view, |v, _| v.selected_annotation_id())
+        .expect("rect selected");
+    click_selector(&mut vcx, "ss-sub-ellipse");
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.selected_annotation_id()),
+        Some(shape_id)
+    );
+    assert!(vcx.read_entity(&view, |v, _| {
+        matches!(
+            v.annotation_items()[1].kind,
+            AnnotationKind::Ellipse {
+                stroke_width,
+                ..
+            } if (stroke_width - 5.0).abs() < 0.01
+        )
+    }));
+
+    // Resize BottomRight handle directly in Shape mode.
+    vcx.simulate_mouse_down(
+        point(px(340.0), px(340.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(380.0), px(370.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(380.0), px(370.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let resized = vcx
+        .read_entity(&view, |v, _| v.annotation_items()[1].rect_bounds())
+        .expect("ellipse bounds");
+    assert!((resized.width - 180.0).abs() < 0.5 && (resized.height - 120.0).abs() < 0.5);
+
+    // Arrow tool still remembers 15px independently from Shape's 5px.
+    click_selector(&mut vcx, "ss-tool-arrow");
+    assert!((vcx.read_entity(&view, |v, _| v.stroke_width()) - 15.0).abs() < 0.01);
+
+    // Close session 1 and verify session 2 restores both per-tool widths independently.
+    let _ = vcx.update_window(win1.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+
+    let rt2 = Rc::clone(&runtime);
+    let win2 = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(rt2, frame, window_rects, Rc::new(|_| {}), window, cx)
+    });
+    let mut vcx2 = gpui_kit::VisualTestContext::from_window(win2.into(), cx);
+    let Ok(view2) = win2.root(&mut vcx2) else {
+        panic!("second screenshot overlay root view should exist");
+    };
+    vcx2.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx2.simulate_click(point(px(220.0), px(160.0)), Modifiers::none());
+    vcx2.run_until_parked();
+
+    click_selector(&mut vcx2, "ss-tool-arrow");
+    assert!((vcx2.read_entity(&view2, |v, _| v.stroke_width()) - 15.0).abs() < 0.01);
+    click_selector(&mut vcx2, "ss-tool-shape");
+    assert!((vcx2.read_entity(&view2, |v, _| v.stroke_width()) - 5.0).abs() < 0.01);
 
     let _ = vcx2.update_window(win2.into(), |_, window, cx| {
         view2.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));

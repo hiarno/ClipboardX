@@ -1,0 +1,553 @@
+use super::*;
+
+#[test]
+fn undo_redo_drag_and_delete_work_deterministically() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Rect);
+    fsm.pointer_down(AnnotationPoint::new(10.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(110.0, 80.0));
+    fsm.pointer_up();
+    assert_eq!(fsm.items.len(), 1);
+    assert!(fsm.can_undo());
+
+    // Drag existing mark in Select mode
+    fsm.set_tool(AnnotationTool::Select);
+    fsm.pointer_down(AnnotationPoint::new(50.0, 50.0));
+    fsm.pointer_move(AnnotationPoint::new(70.0, 90.0));
+    fsm.pointer_up();
+    let moved_rect = match &fsm.items[0].kind {
+        AnnotationKind::Rect { rect, .. } => *rect,
+        _ => unreachable!(),
+    };
+    assert!((moved_rect.x - 30.0).abs() < 0.01);
+    assert!((moved_rect.y - 60.0).abs() < 0.01);
+
+    // Undo restores pre-drag position; Redo re-applies drag
+    assert!(fsm.undo());
+    let orig_rect = match &fsm.items[0].kind {
+        AnnotationKind::Rect { rect, .. } => *rect,
+        _ => unreachable!(),
+    };
+    assert!((orig_rect.x - 10.0).abs() < 0.01);
+    assert!(fsm.redo());
+    assert!(fsm.delete_selected());
+    assert!(fsm.items.is_empty());
+    assert!(fsm.undo());
+    assert_eq!(fsm.items.len(), 1);
+}
+
+#[test]
+fn wheel_adjusts_stroke_width_or_font_size_and_counter_increments() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Pen);
+    let s0 = fsm.stroke_width;
+    fsm.adjust_wheel(2.0);
+    assert!((fsm.stroke_width - (s0 + 2.0)).abs() < 0.01);
+
+    fsm.set_tool(AnnotationTool::Text);
+    let f0 = fsm.font_size;
+    fsm.adjust_wheel(3.0);
+    assert!((fsm.font_size - (f0 + 6.0)).abs() < 0.01);
+
+    fsm.set_tool(AnnotationTool::CounterBubble);
+    fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+    fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+    assert_eq!(fsm.items.len(), 2);
+    let nums: Vec<u32> = fsm
+        .items
+        .iter()
+        .filter_map(|it| match it.kind {
+            AnnotationKind::CounterBubble { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nums, vec![1, 2]);
+}
+
+#[test]
+fn hit_test_and_text_editing_helpers_work() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Text);
+    fsm.pointer_down(AnnotationPoint::new(50.0, 60.0));
+    assert!(fsm.is_selected_text());
+    let initial_text = match &fsm.items[0].kind {
+        AnnotationKind::Text { text, .. } => text.as_str(),
+        _ => unreachable!(),
+    };
+    assert!(
+        initial_text.is_empty(),
+        "new text annotation must start empty instead of placeholder text"
+    );
+    assert!(
+        fsm.hit_test_item(AnnotationPoint::new(55.0, 65.0))
+            .is_some()
+    );
+    assert!(fsm.append_text_to_selected("H"));
+    assert!(fsm.append_text_to_selected("i!"));
+    assert!(fsm.pop_char_from_selected_text());
+    let text = match &fsm.items[0].kind {
+        AnnotationKind::Text { text, .. } => text.as_str(),
+        _ => unreachable!(),
+    };
+    assert_eq!(text, "Hi");
+}
+
+#[test]
+fn finalize_empty_text_removes_blank_mark_and_cleans_undo_stack() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Text);
+    fsm.pointer_down(AnnotationPoint::new(30.0, 40.0));
+    let id = fsm.selected_id.expect("new text id");
+    assert!(fsm.finalize_empty_text(id));
+    assert!(fsm.items.is_empty());
+    assert!(!fsm.can_undo());
+}
+
+#[test]
+fn tapered_arrow_style_is_recorded_on_drawn_marks() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_arrow_style(true);
+    fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+    fsm.pointer_move(AnnotationPoint::new(110.0, 70.0));
+    fsm.pointer_up();
+    assert_eq!(fsm.items.len(), 1);
+    match &fsm.items[0].kind {
+        AnnotationKind::Arrow {
+            tapered,
+            start,
+            end,
+            ..
+        } => {
+            assert!(*tapered);
+            assert!((start.x - 10.0).abs() < 0.01);
+            assert!((end.x - 110.0).abs() < 0.01 && (end.y - 70.0).abs() < 0.01);
+        }
+        _ => unreachable!(),
+    }
+
+    fsm.set_arrow_style(false);
+    fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(80.0, 20.0));
+    fsm.pointer_up();
+    match &fsm.items[1].kind {
+        AnnotationKind::Arrow { tapered, .. } => assert!(!*tapered),
+        _ => unreachable!(),
+    }
+
+    fsm.set_numbered_arrow_style(true);
+    fsm.pointer_down(AnnotationPoint::new(30.0, 40.0));
+    fsm.pointer_move(AnnotationPoint::new(140.0, 90.0));
+    fsm.pointer_up();
+    match &fsm.items[2].kind {
+        AnnotationKind::NumberedArrow {
+            tapered, number, ..
+        } => {
+            assert!(*tapered);
+            assert_eq!(*number, 1);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn eraser_draws_partial_eraser_stroke_and_undoes_cleanly() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Arrow);
+    fsm.pointer_down(AnnotationPoint::new(10.0, 30.0));
+    fsm.pointer_move(AnnotationPoint::new(150.0, 30.0));
+    fsm.pointer_up();
+    assert_eq!(fsm.items.len(), 1);
+
+    // Eraser leaves the original arrow intact and records a partial EraserStroke over its middle.
+    fsm.set_tool(AnnotationTool::Eraser);
+    fsm.pointer_down(AnnotationPoint::new(70.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(80.0, 40.0));
+    assert!(matches!(
+        fsm.draft.as_ref().map(|d| &d.kind),
+        Some(AnnotationKind::EraserStroke { points, .. }) if points.len() >= 2
+    ));
+    fsm.pointer_up();
+    assert_eq!(fsm.items.len(), 2);
+    assert!(matches!(fsm.items[0].kind, AnnotationKind::Arrow { .. }));
+    assert!(matches!(
+        fsm.items[1].kind,
+        AnnotationKind::EraserStroke { .. }
+    ));
+    assert!(fsm.selected_id.is_none());
+
+    // Single undo removes only the partial eraser stroke.
+    assert!(fsm.undo());
+    assert_eq!(fsm.items.len(), 1);
+}
+
+#[test]
+fn mosaic_brush_and_wheel_scaling_work_for_all_marks() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::MosaicBrush);
+    fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+    fsm.pointer_move(AnnotationPoint::new(60.0, 40.0));
+    fsm.pointer_up();
+    assert_eq!(fsm.items.len(), 1);
+    assert!(matches!(
+        fsm.items[0].kind,
+        AnnotationKind::MosaicStroke { .. }
+    ));
+
+    // Rect scales directly via wheel immediately after drawing.
+    fsm.set_tool(AnnotationTool::Rect);
+    fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(120.0, 80.0));
+    fsm.pointer_up();
+    assert!(fsm.has_scalable_selection());
+    let orig_w = match &fsm.items[1].kind {
+        AnnotationKind::Rect { rect, .. } => rect.width,
+        _ => unreachable!(),
+    };
+    assert!(fsm.adjust_wheel_with_selection(2.0));
+    let grown_w = match &fsm.items[1].kind {
+        AnnotationKind::Rect { rect, .. } => rect.width,
+        _ => unreachable!(),
+    };
+    assert!(grown_w > orig_w);
+
+    // Highlighter scales directly via wheel and carries default same-hue soft glow color.
+    fsm.set_tool(AnnotationTool::Highlighter);
+    fsm.pointer_down(AnnotationPoint::new(30.0, 30.0));
+    fsm.pointer_move(AnnotationPoint::new(130.0, 30.0));
+    fsm.pointer_up();
+    let (orig_sw, glow) = match &fsm.items[2].kind {
+        AnnotationKind::Freehand {
+            stroke_width,
+            glow_color,
+            ..
+        } => (*stroke_width, *glow_color),
+        _ => unreachable!(),
+    };
+    assert_eq!(glow, Some(AnnotationColor::GLOW_ROSE));
+    // Switching stroke color clears any manual glow override so halo stays same-hue.
+    fsm.set_glow_color(Some(AnnotationColor::GLOW_APRICOT));
+    assert_eq!(
+        fsm.effective_glow_color(),
+        Some(AnnotationColor::GLOW_APRICOT)
+    );
+    fsm.set_color(AnnotationColor::BLUE);
+    assert_eq!(fsm.effective_glow_color(), Some(AnnotationColor::GLOW_SKY));
+    assert!(fsm.adjust_wheel_with_selection(2.0));
+    let grown_sw = match &fsm.items[2].kind {
+        AnnotationKind::Freehand { stroke_width, .. } => *stroke_width,
+        _ => unreachable!(),
+    };
+    assert!(grown_sw > orig_sw);
+}
+
+#[test]
+fn numbered_arrow_increments_cancels_tiny_drag_and_restores_on_undo() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::NumberedArrow);
+
+    // Tiny accidental drag must not commit or consume step number 1.
+    fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+    fsm.pointer_move(AnnotationPoint::new(11.0, 11.0));
+    fsm.pointer_up();
+    assert!(fsm.items.is_empty());
+
+    // First real arrow gets ①, second gets ②.
+    fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(120.0, 60.0));
+    fsm.pointer_up();
+    fsm.pointer_down(AnnotationPoint::new(40.0, 100.0));
+    fsm.pointer_move(AnnotationPoint::new(160.0, 120.0));
+    fsm.pointer_up();
+    let nums: Vec<u32> = fsm
+        .items
+        .iter()
+        .filter_map(|it| match it.kind {
+            AnnotationKind::NumberedArrow { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nums, vec![1, 2]);
+
+    // Hit-test offset badge and shaft, then drag shaft to translate both endpoints.
+    let badge = cbx_model::numbered_arrow_badge_center(
+        AnnotationPoint::new(20.0, 20.0),
+        AnnotationPoint::new(120.0, 60.0),
+        (11.0 + fsm.stroke_width * 1.4).clamp(13.0, 30.0),
+    );
+    assert!(fsm.hit_test_item(badge).is_some());
+    assert!(
+        fsm.hit_test_item(AnnotationPoint::new(70.0, 40.0))
+            .is_some()
+    );
+    fsm.set_tool(AnnotationTool::Select);
+    fsm.pointer_down(AnnotationPoint::new(70.0, 40.0));
+    fsm.pointer_move(AnnotationPoint::new(80.0, 55.0));
+    fsm.pointer_up();
+    let (s, e) = match fsm.items[0].kind {
+        AnnotationKind::NumberedArrow { start, end, .. } => (start, end),
+        _ => unreachable!(),
+    };
+    assert!((s.x - 30.0).abs() < 0.01 && (s.y - 35.0).abs() < 0.01);
+    assert!((e.x - 130.0).abs() < 0.01 && (e.y - 75.0).abs() < 0.01);
+
+    // Undo removes drag, next undo removes ②, so next CounterBubble reuses ②.
+    assert!(fsm.undo());
+    assert!(fsm.undo());
+    fsm.set_tool(AnnotationTool::CounterBubble);
+    fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+    let last_num = match fsm.items.last().map(|it| &it.kind) {
+        Some(AnnotationKind::CounterBubble { number, .. }) => *number,
+        _ => unreachable!(),
+    };
+    assert_eq!(last_num, 2);
+}
+
+#[test]
+fn scale_selected_arrow_grows_shrinks_and_undoes() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::NumberedArrow);
+    fsm.pointer_down(AnnotationPoint::new(100.0, 100.0));
+    fsm.pointer_move(AnnotationPoint::new(200.0, 100.0));
+    fsm.pointer_up();
+    assert!(fsm.is_selected_arrow());
+
+    let (orig_start, orig_end, orig_w, orig_r) = match fsm.items[0].kind {
+        AnnotationKind::NumberedArrow {
+            start,
+            end,
+            stroke_width,
+            badge_radius,
+            ..
+        } => (start, end, stroke_width, badge_radius),
+        _ => unreachable!(),
+    };
+    let orig_len = orig_end.x - orig_start.x;
+
+    assert!(fsm.adjust_wheel_with_selection(2.0));
+    let (big_start, big_end, big_w, big_r) = match fsm.items[0].kind {
+        AnnotationKind::NumberedArrow {
+            start,
+            end,
+            stroke_width,
+            badge_radius,
+            ..
+        } => (start, end, stroke_width, badge_radius),
+        _ => unreachable!(),
+    };
+    assert!(big_end.x - big_start.x > orig_len);
+    assert!(big_w > orig_w);
+    assert!(big_r > orig_r);
+    assert!(((big_start.x + big_end.x) * 0.5 - 150.0).abs() < 0.01);
+
+    assert!(fsm.scale_selected_arrow(-3.0));
+    let (small_start, small_end, small_w, small_r) = match fsm.items[0].kind {
+        AnnotationKind::NumberedArrow {
+            start,
+            end,
+            stroke_width,
+            badge_radius,
+            ..
+        } => (start, end, stroke_width, badge_radius),
+        _ => unreachable!(),
+    };
+    assert!(small_end.x - small_start.x < orig_len);
+    assert!(small_w < orig_w);
+    assert!(small_r < orig_r);
+
+    // Extreme clamping stays bounded.
+    for _ in 0..40 {
+        assert!(fsm.scale_selected_arrow(-4.0));
+    }
+    let clamped_min = match fsm.items[0].kind {
+        AnnotationKind::NumberedArrow {
+            start,
+            end,
+            stroke_width,
+            badge_radius,
+            ..
+        } => (end.x - start.x, stroke_width, badge_radius),
+        _ => unreachable!(),
+    };
+    assert!(clamped_min.0 >= 15.9 && clamped_min.1 >= 1.0 && clamped_min.2 >= 10.0);
+
+    // Undo reverts scale cleanly.
+    assert!(fsm.undo());
+    assert!(fsm.is_selected_arrow());
+}
+
+#[test]
+fn dragging_arrow_endpoint_resizes_and_repositions_handle() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Arrow);
+    fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+    fsm.pointer_move(AnnotationPoint::new(140.0, 40.0));
+    fsm.pointer_up();
+
+    // Immediate endpoint drag right after drawing without switching tools.
+    fsm.pointer_down(AnnotationPoint::new(142.0, 42.0));
+    fsm.pointer_move(AnnotationPoint::new(220.0, 90.0));
+    fsm.pointer_up();
+    let (s1, e1) = fsm.items[0].arrow_endpoints().unwrap_or((
+        AnnotationPoint::new(0.0, 0.0),
+        AnnotationPoint::new(0.0, 0.0),
+    ));
+    assert!((s1.x - 40.0).abs() < 0.01 && (s1.y - 40.0).abs() < 0.01);
+    assert!((e1.x - 220.0).abs() < 0.01 && (e1.y - 90.0).abs() < 0.01);
+
+    // In Select mode, dragging Start moves only Start; dragging shaft translates both.
+    fsm.set_tool(AnnotationTool::Select);
+    fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+    fsm.pointer_move(AnnotationPoint::new(20.0, 30.0));
+    fsm.pointer_up();
+    let (s2, e2) = fsm.items[0].arrow_endpoints().unwrap_or((
+        AnnotationPoint::new(0.0, 0.0),
+        AnnotationPoint::new(0.0, 0.0),
+    ));
+    assert!((s2.x - 20.0).abs() < 0.01 && (s2.y - 30.0).abs() < 0.01);
+    assert!((e2.x - 220.0).abs() < 0.01 && (e2.y - 90.0).abs() < 0.01);
+
+    fsm.pointer_down(AnnotationPoint::new(120.0, 60.0));
+    fsm.pointer_move(AnnotationPoint::new(130.0, 70.0));
+    fsm.pointer_up();
+    let (s3, e3) = fsm.items[0].arrow_endpoints().unwrap_or((
+        AnnotationPoint::new(0.0, 0.0),
+        AnnotationPoint::new(0.0, 0.0),
+    ));
+    assert!((s3.x - 30.0).abs() < 0.01 && (s3.y - 40.0).abs() < 0.01);
+    assert!((e3.x - 230.0).abs() < 0.01 && (e3.y - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn live_recolor_and_glow_update_selected_arrow_with_undo() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_numbered_arrow_style(true);
+    fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+    fsm.pointer_move(AnnotationPoint::new(180.0, 80.0));
+    fsm.pointer_up();
+    let id = fsm.selected_id.expect("arrow stays selected after draw");
+    assert_eq!(
+        fsm.selected_item_tool(),
+        Some(AnnotationTool::NumberedArrow)
+    );
+    assert_eq!(fsm.selected_item_color(), Some(AnnotationColor::RED));
+
+    fsm.set_color(AnnotationColor::BLUE);
+    assert!(fsm.update_selected_color(AnnotationColor::BLUE));
+    assert_eq!(fsm.selected_id, Some(id));
+    assert_eq!(fsm.selected_item_color(), Some(AnnotationColor::BLUE));
+    assert_eq!(
+        fsm.selected_item_glow(),
+        Some(Some(AnnotationColor::GLOW_SKY))
+    );
+
+    fsm.set_glow_color(Some(AnnotationColor::GLOW_APRICOT));
+    assert!(fsm.update_selected_glow());
+    assert_eq!(
+        fsm.selected_item_glow(),
+        Some(Some(AnnotationColor::GLOW_APRICOT))
+    );
+
+    // Re-clicking same primary color resets glow override back to same-hue glow.
+    fsm.set_color(AnnotationColor::BLUE);
+    assert!(fsm.update_selected_color(AnnotationColor::BLUE));
+    assert_eq!(
+        fsm.selected_item_glow(),
+        Some(Some(AnnotationColor::GLOW_SKY))
+    );
+
+    fsm.set_glow_enabled(false);
+    assert!(fsm.update_selected_glow());
+    assert_eq!(fsm.selected_item_glow(), Some(None));
+
+    assert!(fsm.undo());
+    assert_eq!(
+        fsm.selected_item_glow(),
+        Some(Some(AnnotationColor::GLOW_SKY))
+    );
+}
+
+#[test]
+fn snipaste_style_conversion_exact_sizing_direct_manipulation_and_per_tool_memory() {
+    let mut fsm = AnnotationFsm::new();
+
+    // Per-tool stroke width memory stays isolated between Arrow, Shape, and Pen.
+    fsm.set_tool(AnnotationTool::Arrow);
+    fsm.set_stroke_width(15.0);
+    fsm.set_tool(AnnotationTool::Rect);
+    fsm.set_stroke_width(5.0);
+    fsm.set_tool(AnnotationTool::Pen);
+    fsm.set_stroke_width(2.0);
+    fsm.set_tool(AnnotationTool::Arrow);
+    assert!((fsm.stroke_width - 15.0).abs() < 0.01);
+    fsm.set_tool(AnnotationTool::Rect);
+    assert!((fsm.stroke_width - 5.0).abs() < 0.01);
+
+    // Draw a Rect, then directly drag its BottomRight handle and body without switching to Select.
+    fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(120.0, 80.0));
+    fsm.pointer_up();
+    let rect_id = fsm.selected_id.expect("rect stays selected after draw");
+    fsm.pointer_down(AnnotationPoint::new(120.0, 80.0));
+    fsm.pointer_move(AnnotationPoint::new(150.0, 100.0));
+    fsm.pointer_up();
+    match fsm.items[0].kind {
+        AnnotationKind::Rect { rect, .. } => {
+            assert!((rect.width - 130.0).abs() < 0.01 && (rect.height - 80.0).abs() < 0.01);
+        }
+        _ => unreachable!(),
+    }
+    fsm.pointer_down(AnnotationPoint::new(80.0, 60.0));
+    fsm.pointer_move(AnnotationPoint::new(90.0, 75.0));
+    fsm.pointer_up();
+    match fsm.items[0].kind {
+        AnnotationKind::Rect { rect, .. } => {
+            assert!((rect.x - 30.0).abs() < 0.01 && (rect.y - 35.0).abs() < 0.01);
+        }
+        _ => unreachable!(),
+    }
+
+    // Live convert Rect <-> Ellipse preserving bounds and selection.
+    assert!(fsm.convert_selected_shape_kind(true));
+    assert_eq!(fsm.selected_id, Some(rect_id));
+    assert!(matches!(fsm.items[0].kind, AnnotationKind::Ellipse { .. }));
+    assert!(fsm.undo());
+    assert!(matches!(fsm.items[0].kind, AnnotationKind::Rect { .. }));
+
+    // Draw a numbered tapered arrow, drag shaft directly in Arrow mode, resize width by exact 1px
+    // without moving endpoints, and live-convert between all 3 styles.
+    fsm.set_numbered_arrow_style(true);
+    fsm.pointer_down(AnnotationPoint::new(50.0, 200.0));
+    fsm.pointer_move(AnnotationPoint::new(200.0, 200.0));
+    fsm.pointer_up();
+    let arrow_id = fsm.selected_id.expect("arrow selected");
+
+    // Drag shaft body directly while still in NumberedArrow tool.
+    fsm.pointer_down(AnnotationPoint::new(125.0, 200.0));
+    fsm.pointer_move(AnnotationPoint::new(135.0, 210.0));
+    fsm.pointer_up();
+    let (s_before, e_before) = fsm.items[1]
+        .arrow_endpoints()
+        .expect("arrow endpoints after move");
+    assert!((s_before.x - 60.0).abs() < 0.01 && (s_before.y - 210.0).abs() < 0.01);
+    assert!((e_before.x - 210.0).abs() < 0.01 && (e_before.y - 210.0).abs() < 0.01);
+
+    // Exact +2px stroke width step leaves endpoints completely untouched.
+    assert!(fsm.adjust_size_with_selection(2.0, 2.0));
+    let (s_after, e_after) = fsm.items[1]
+        .arrow_endpoints()
+        .expect("arrow endpoints after width change");
+    assert_eq!(s_before, s_after);
+    assert_eq!(e_before, e_after);
+    assert_eq!(fsm.selected_item_stroke_width(), Some(17.0));
+
+    // Convert TaperedNumbered -> Tapered -> Regular -> TaperedNumbered keeping selection.
+    assert!(fsm.convert_selected_arrow_style(true, false));
+    assert_eq!(fsm.selected_id, Some(arrow_id));
+    assert_eq!(fsm.selected_arrow_style(), Some((true, false)));
+    assert!(fsm.convert_selected_arrow_style(false, false));
+    assert_eq!(fsm.selected_arrow_style(), Some((false, false)));
+    assert!(fsm.convert_selected_arrow_style(true, true));
+    assert_eq!(fsm.selected_arrow_style(), Some((true, true)));
+    assert!(fsm.undo());
+    assert_eq!(fsm.selected_arrow_style(), Some((false, false)));
+}
