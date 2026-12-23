@@ -59,6 +59,8 @@ pub fn decode_portal_png_to_frame(png_bytes: &[u8]) -> Result<CapturedDisplayFra
         display_id: 1,
         bounds: (0, 0, w as i32, h as i32),
         scale_factor: 1.0,
+        logical_x: 0.0,
+        logical_y: 0.0,
         logical_width: w as f32,
         logical_height: h as f32,
         width_px: w,

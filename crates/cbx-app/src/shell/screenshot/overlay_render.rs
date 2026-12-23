@@ -23,12 +23,58 @@ const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
 const LOUPE_CARD_W: f32 = 152.0;
 const LOUPE_CARD_H: f32 = 148.0;
-const VIRTUAL_TEXT_BOX_MIN_W: f32 = 132.0;
-const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
-const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 4.0;
-const VIRTUAL_TEXT_DRAG_HANDLE_H: f32 = 16.0;
+pub(super) const VIRTUAL_TEXT_BOX_MIN_W: f32 = 132.0;
+pub(super) const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
+pub(super) const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 4.0;
+pub(super) const VIRTUAL_TEXT_DRAG_HANDLE_H: f32 = 16.0;
 
 impl ScreenshotOverlayView {
+    pub(super) fn compute_text_wrap_width_phys_impl(
+        &self,
+        selection: SelectionRect,
+        font_px: f32,
+    ) -> f32 {
+        let scale = self.safe_scale();
+        let (_, _, sw, _) = self.selection_to_local(selection);
+        let max_w_logical = (sw - 8.0).max(VIRTUAL_TEXT_BOX_MIN_W);
+        (max_w_logical - VIRTUAL_TEXT_BOX_PAD_X * 2.0 - 8.0).max(font_px) * scale
+    }
+
+    pub(super) fn sync_active_text_layout(&mut self, id: u64, live_text: &str) {
+        let Some(sel) = self.fsm.active_selection() else {
+            return;
+        };
+        let Some((pos, _, _, font_size)) = self.annotations.text_item_by_id(id) else {
+            return;
+        };
+        let (sx, sy, sw, sh) = self.selection_to_local(sel);
+        let scale = self.safe_scale();
+        let font_px = (font_size / scale).clamp(10.0, 72.0);
+        let line_px = (font_px * 1.35).max(font_px + 4.0);
+        let raw_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
+        let max_w = (sw - 8.0).max(VIRTUAL_TEXT_BOX_MIN_W);
+        let (box_w, _, inner_box_h) = compute_virtual_text_box_metrics(
+            live_text,
+            font_px,
+            line_px,
+            VIRTUAL_TEXT_BOX_MIN_W,
+            max_w,
+            VIRTUAL_TEXT_BOX_PAD_Y,
+        );
+        let total_h = inner_box_h + VIRTUAL_TEXT_DRAG_HANDLE_H;
+        let box_x = raw_x.clamp(sx, (sx + sw - box_w).max(sx));
+        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_DRAG_HANDLE_H - VIRTUAL_TEXT_BOX_PAD_Y)
+            .clamp(sy, (sy + sh - total_h).max(sy));
+        let clamped_pos = cbx_model::AnnotationPoint::new(
+            (box_x + VIRTUAL_TEXT_BOX_PAD_X - sx) * scale,
+            (box_y + VIRTUAL_TEXT_DRAG_HANDLE_H + VIRTUAL_TEXT_BOX_PAD_Y - sy) * scale,
+        );
+        let wrap_w_phys = self.compute_text_wrap_width_phys_impl(sel, font_px);
+        let _ = self
+            .annotations
+            .set_text_layout_by_id(id, clamped_pos, Some(wrap_w_phys));
+    }
+
     pub(super) fn render_dim_mask(
         &self,
         disp_w: f32,
@@ -333,35 +379,56 @@ impl ScreenshotOverlayView {
         let (card_x, card_y) =
             compute_loupe_card_origin(lx, ly, disp_w, disp_h, LOUPE_CARD_W, LOUPE_CARD_H);
 
-        let mut rows = div()
-            .flex()
-            .flex_col()
+        let grid_side_px = side as f32 * LOUPE_GRID_CELL_PX;
+        let pixels = grid.pixels;
+        let grid_canvas = gpui_kit::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let cell_sz = gpui_kit::size(px(LOUPE_GRID_CELL_PX), px(LOUPE_GRID_CELL_PX));
+                for row in 0..side {
+                    for col in 0..side {
+                        let c = pixels
+                            .get(row.saturating_mul(side).saturating_add(col))
+                            .copied()
+                            .unwrap_or_else(|| RgbColor::new(0, 0, 0));
+                        let packed =
+                            (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                        let cell_bounds = gpui_kit::Bounds::new(
+                            gpui_kit::point(
+                                bounds.origin.x + px(col as f32 * LOUPE_GRID_CELL_PX),
+                                bounds.origin.y + px(row as f32 * LOUPE_GRID_CELL_PX),
+                            ),
+                            cell_sz,
+                        );
+                        window.paint_quad(gpui_kit::fill(cell_bounds, rgb(packed)));
+                    }
+                }
+                let center_bounds = gpui_kit::Bounds::new(
+                    gpui_kit::point(
+                        bounds.origin.x + px(center_idx as f32 * LOUPE_GRID_CELL_PX),
+                        bounds.origin.y + px(center_idx as f32 * LOUPE_GRID_CELL_PX),
+                    ),
+                    cell_sz,
+                );
+                window.paint_quad(gpui_kit::quad(
+                    center_bounds,
+                    gpui_kit::Corners::all(px(0.0)),
+                    gpui_kit::transparent_black(),
+                    gpui_kit::Edges::all(px(1.0)),
+                    rgb(0xFFFFFF),
+                    gpui_kit::BorderStyle::Solid,
+                ));
+            },
+        )
+        .w(px(grid_side_px))
+        .h(px(grid_side_px));
+
+        let rows = div()
             .rounded(px(6.0))
             .overflow_hidden()
             .border_1()
-            .border_color(hsla(0.0, 0.0, 1.0, 0.25));
-
-        for row in 0..side {
-            let mut row_el = div().flex().flex_row();
-            for col in 0..side {
-                let c = grid
-                    .pixels
-                    .get(row.saturating_mul(side).saturating_add(col))
-                    .copied()
-                    .unwrap_or_else(|| RgbColor::new(0, 0, 0));
-                let packed = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
-                let is_center = row == center_idx && col == center_idx;
-                let mut cell = div()
-                    .w(px(LOUPE_GRID_CELL_PX))
-                    .h(px(LOUPE_GRID_CELL_PX))
-                    .bg(rgb(packed));
-                if is_center {
-                    cell = cell.border_1().border_color(rgb(0xFFFFFF));
-                }
-                row_el = row_el.child(cell);
-            }
-            rows = rows.child(row_el);
-        }
+            .border_color(hsla(0.0, 0.0, 1.0, 0.25))
+            .child(grid_canvas);
 
         let color_text = format_color_copy_text(center, self.rgb_mode);
         let swatch_rgb =

@@ -25,6 +25,8 @@ fn make_uniform_frame(width: u32, height: u32, scale_factor: f32) -> Arc<Capture
     Arc::new(CapturedDisplayFrame {
         display_id: 1,
         bounds: (0, 0, width as i32, height as i32),
+        logical_x: 0.0,
+        logical_y: 0.0,
         logical_width: width as f32 / scale_factor,
         logical_height: height as f32 / scale_factor,
         scale_factor,

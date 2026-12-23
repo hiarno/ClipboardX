@@ -88,9 +88,10 @@ mod native {
     use cbx_model::{ScreenRect, ScreenWindowRect};
 
     use crate::ffi::ax_cg::{
-        AXUIElementCopyAttributeValue, AXUIElementCreateApplication, CFArrayGetCount,
-        CFArrayGetValueAtIndex, CfGuard, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE,
-        ax_value_get_value, cf_str, is_accessibility_trusted,
+        AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
+        AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetValueAtIndex, CfGuard,
+        K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE, ax_value_get_value, cf_str,
+        is_accessibility_trusted,
     };
     use crate::ffi::cocoa_display::CocoaMultiDisplaySpace;
     use crate::ffi::objc::{CgPoint, CgSize};
@@ -186,6 +187,11 @@ mod native {
         else {
             return Vec::new();
         };
+        // Bound per-call Mach IPC timeout so a hung foreground app cannot stall screenshot launch.
+        // SAFETY: `app_el` is a live `AXUIElementRef` created above.
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr().cast_mut(), 0.025);
+        }
 
         let mut win_arr_raw: *mut c_void = null_mut();
         // SAFETY: Copies `AXWindows` array from the live application `AXUIElementRef`.
@@ -228,6 +234,10 @@ mod native {
                 break;
             }
             *remaining_nodes = remaining_nodes.saturating_sub(1);
+            // SAFETY: `node` is a live `AXUIElementRef` retained inside the BFS queue.
+            unsafe {
+                let _ = AXUIElementSetMessagingTimeout(node.as_ptr().cast_mut(), 0.020);
+            }
 
             if depth > 0
                 && let Some((x, y, w, h)) = copy_ax_element_rect_pts(

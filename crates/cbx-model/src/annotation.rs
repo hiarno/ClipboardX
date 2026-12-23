@@ -252,6 +252,9 @@ pub enum AnnotationKind {
         text: String,
         color: AnnotationColor,
         font_size: f32,
+        /// Optional maximum line width in physical pixels for soft wrapping.
+        #[serde(default)]
+        max_width: Option<f32>,
     },
     CounterBubble {
         pos: AnnotationPoint,
@@ -325,29 +328,42 @@ impl AnnotationItem {
     }
 
     /// Computes the approximate bounding rectangle of a `Text` annotation in image pixels,
-    /// accounting for wider CJK glyphs alongside narrower ASCII characters.
+    /// accounting for wider CJK glyphs alongside narrower ASCII characters and optional soft wrapping.
     pub fn text_bounding_rect(&self) -> Option<AnnotationRect> {
         let AnnotationKind::Text {
             pos,
             text,
             font_size,
+            max_width,
             ..
         } = &self.kind
         else {
             return None;
         };
-        let mut max_units = 2.0_f32;
+        let wrap_w = max_width.filter(|w| w.is_finite() && *w > *font_size);
+        let mut max_line_w = 2.0 * *font_size;
         let mut line_count = 0usize;
         for line in text.split('\n') {
-            line_count += 1;
             let units: f32 = line
                 .chars()
                 .map(|c| if c.is_ascii() { 0.65 } else { 1.05 })
                 .sum();
-            max_units = max_units.max(units);
+            let raw_w = units * *font_size;
+            if let Some(mw) = wrap_w {
+                let wrapped_lines = (raw_w / mw).ceil().max(1.0) as usize;
+                line_count += wrapped_lines;
+                max_line_w = max_line_w.max(raw_w.min(mw));
+            } else {
+                line_count += 1;
+                max_line_w = max_line_w.max(raw_w);
+            }
         }
         let line_height = (*font_size * 1.35).max(*font_size + 4.0);
-        let w = (max_units * *font_size).max(48.0);
+        let w = if let Some(mw) = wrap_w {
+            max_line_w.min(mw).max(48.0)
+        } else {
+            max_line_w.max(48.0)
+        };
         let h = (line_count.max(1) as f32 * line_height).max(22.0);
         Some(AnnotationRect {
             x: pos.x,
@@ -358,6 +374,16 @@ impl AnnotationItem {
     }
 
     pub fn hit_test_arrow_endpoint(&self, p: AnnotationPoint) -> Option<ArrowEndpoint> {
+        self.hit_test_arrow_endpoint_with_scale(p, 1.0)
+    }
+
+    /// Hit-tests arrow start/end drag handles with radii scaled for HiDPI displays.
+    pub fn hit_test_arrow_endpoint_with_scale(
+        &self,
+        p: AnnotationPoint,
+        scale: f32,
+    ) -> Option<ArrowEndpoint> {
+        let safe_scale = safe_hit_scale(scale);
         let (start, end, start_r, end_r) = match &self.kind {
             AnnotationKind::Arrow {
                 start,
@@ -371,7 +397,8 @@ impl AnnotationItem {
                 stroke_width,
                 ..
             } => {
-                let r = (stroke_width * 1.5 + 10.0).clamp(12.0, 26.0);
+                let r = (stroke_width * 1.5 + 10.0 * safe_scale)
+                    .clamp(12.0 * safe_scale, 34.0 * safe_scale);
                 (*start, *end, r, r)
             }
             _ => return None,
@@ -421,8 +448,19 @@ impl AnnotationItem {
         p: AnnotationPoint,
         hit_radius: f32,
     ) -> Option<ResizeHandle> {
+        self.hit_test_rect_handle_with_scale(p, hit_radius, 1.0)
+    }
+
+    /// Hit-tests the 8 resize handles around a rect-based annotation using logical radius scaled
+    /// by `scale` for consistent HiDPI ergonomics.
+    pub fn hit_test_rect_handle_with_scale(
+        &self,
+        p: AnnotationPoint,
+        hit_radius_logical: f32,
+        scale: f32,
+    ) -> Option<ResizeHandle> {
         let r = self.rect_bounds()?;
-        let rad = hit_radius.max(6.0);
+        let rad = (hit_radius_logical * safe_hit_scale(scale)).max(6.0);
         let rad_sq = rad * rad;
         let mx = r.x + r.width * 0.5;
         let my = r.y + r.height * 0.5;
@@ -758,28 +796,95 @@ impl AnnotationItem {
     }
 
     pub fn hit_test(&self, p: AnnotationPoint) -> bool {
-        const PAD: f32 = 8.0;
+        self.hit_test_with_scale(p, 1.0)
+    }
+
+    /// Hit-tests this annotation with padding scaled for HiDPI displays (fallback pass includes
+    /// hollow `Rect` / `Ellipse` interiors).
+    pub fn hit_test_with_scale(&self, p: AnnotationPoint, scale: f32) -> bool {
+        let pad = 8.0 * safe_hit_scale(scale);
         match &self.kind {
             AnnotationKind::Rect { rect, .. }
             | AnnotationKind::Ellipse { rect, .. }
             | AnnotationKind::Mosaic { rect, .. }
             | AnnotationKind::Blur { rect, .. }
-            | AnnotationKind::Spotlight { rect, .. } => rect.contains_with_padding(p, PAD),
-            AnnotationKind::Arrow { start, end, .. } => {
-                point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2)
+            | AnnotationKind::Spotlight { rect, .. } => rect.contains_with_padding(p, pad),
+            _ => self.hit_test_precise_with_scale(p, scale),
+        }
+    }
+
+    /// Precise HiDPI-aware hit-test: hollow `Rect` / `Ellipse` match only near their borders so
+    /// annotations nested inside them stay directly selectable.
+    pub fn hit_test_precise_with_scale(&self, p: AnnotationPoint, scale: f32) -> bool {
+        let safe_scale = safe_hit_scale(scale);
+        let pad = 8.0 * safe_scale;
+        match &self.kind {
+            AnnotationKind::Rect {
+                rect, stroke_width, ..
+            } => {
+                let r = rect.normalized();
+                let tol = stroke_width.max(1.0) * 0.5 + pad;
+                let in_outer = r.contains_with_padding(p, tol);
+                if !in_outer {
+                    return false;
+                }
+                if r.width <= tol * 2.0 || r.height <= tol * 2.0 {
+                    return true;
+                }
+                let in_inner = p.x > r.x + tol
+                    && p.x < r.x + r.width - tol
+                    && p.y > r.y + tol
+                    && p.y < r.y + r.height - tol;
+                !in_inner
             }
+            AnnotationKind::Ellipse {
+                rect, stroke_width, ..
+            } => {
+                let r = rect.normalized();
+                let tol = stroke_width.max(1.0) * 0.5 + pad;
+                let rx = r.width * 0.5;
+                let ry = r.height * 0.5;
+                if rx <= tol || ry <= tol {
+                    return r.contains_with_padding(p, tol);
+                }
+                let cx = r.x + rx;
+                let cy = r.y + ry;
+                let dx = p.x - cx;
+                let dy = p.y - cy;
+                let outer = (dx / (rx + tol)).powi(2) + (dy / (ry + tol)).powi(2);
+                if outer > 1.0 {
+                    return false;
+                }
+                let inner_rx = (rx - tol).max(0.5);
+                let inner_ry = (ry - tol).max(0.5);
+                let inner = (dx / inner_rx).powi(2) + (dy / inner_ry).powi(2);
+                inner >= 1.0
+            }
+            AnnotationKind::Mosaic { rect, .. }
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Spotlight { rect, .. } => rect.contains_with_padding(p, pad),
+            AnnotationKind::Arrow {
+                start,
+                end,
+                stroke_width,
+                tapered,
+                ..
+            } => hit_test_arrow_body(p, *start, *end, *stroke_width, *tapered, pad, safe_scale),
             AnnotationKind::NumberedArrow {
                 start,
                 end,
+                stroke_width,
                 badge_radius,
+                tapered,
                 ..
             } => {
-                let on_shaft = point_to_segment_dist_sq(p, *start, *end) <= (PAD + 4.0).powi(2);
+                let on_arrow =
+                    hit_test_arrow_body(p, *start, *end, *stroke_width, *tapered, pad, safe_scale);
                 let badge = numbered_arrow_badge_center(*start, *end, *badge_radius);
                 let dx = p.x - badge.x;
                 let dy = p.y - badge.y;
-                let on_badge = dx * dx + dy * dy <= (badge_radius.max(10.0) + PAD).powi(2);
-                on_shaft || on_badge
+                let on_badge = dx * dx + dy * dy <= (badge_radius.max(10.0) + pad).powi(2);
+                on_arrow || on_badge
             }
             AnnotationKind::Freehand {
                 points,
@@ -791,7 +896,7 @@ impl AnnotationItem {
                 stroke_width,
                 ..
             } => {
-                let thresh = (stroke_width * 0.5 + PAD).powi(2);
+                let thresh = (stroke_width * 0.5 + pad).powi(2);
                 if points.len() == 1 {
                     let dx = p.x - points[0].x;
                     let dy = p.y - points[0].y;
@@ -803,15 +908,84 @@ impl AnnotationItem {
             }
             AnnotationKind::Text { .. } => self
                 .text_bounding_rect()
-                .is_some_and(|rect| rect.contains_with_padding(p, PAD)),
+                .is_some_and(|rect| rect.contains_with_padding(p, pad)),
             AnnotationKind::CounterBubble { pos, radius, .. } => {
                 let dx = p.x - pos.x;
                 let dy = p.y - pos.y;
-                dx * dx + dy * dy <= (*radius + PAD).powi(2)
+                dx * dx + dy * dy <= (*radius + pad).powi(2)
             }
             AnnotationKind::EraserStroke { .. } => false,
         }
     }
+}
+
+fn safe_hit_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn hit_test_arrow_body(
+    p: AnnotationPoint,
+    start: AnnotationPoint,
+    end: AnnotationPoint,
+    stroke_width: f32,
+    tapered: bool,
+    pad: f32,
+    safe_scale: f32,
+) -> bool {
+    let sw = stroke_width.max(1.5);
+    let shaft_thresh = (sw * 0.65 + pad + 4.0 * safe_scale).powi(2);
+    if point_to_segment_dist_sq(p, start, end) <= shaft_thresh {
+        return true;
+    }
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return false;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let (head_len, head_half) = if tapered {
+        let hl = (sw * 4.6).clamp(10.0, 72.0).min(len * 0.48);
+        let nh = (sw * 1.05).clamp(1.6, 14.0).min(len * 0.16);
+        let hh = (hl * 0.58).max(nh + 1.5).min(len * 0.42);
+        (hl, hh)
+    } else {
+        let hl = (sw * 4.0).clamp(10.0, 64.0).min(len * 0.65);
+        let hh = (hl * 0.52).min(len * 0.45);
+        (hl, hh)
+    };
+    let base = AnnotationPoint::new(end.x - ux * head_len, end.y - uy * head_len);
+    let px = -uy * head_half;
+    let py = ux * head_half;
+    let w1 = AnnotationPoint::new(base.x + px, base.y + py);
+    let w2 = AnnotationPoint::new(base.x - px, base.y - py);
+    let head_pad_sq = (pad * 0.85).powi(2);
+    point_in_triangle(p, end, w1, w2)
+        || point_to_segment_dist_sq(p, end, w1) <= head_pad_sq
+        || point_to_segment_dist_sq(p, end, w2) <= head_pad_sq
+        || point_to_segment_dist_sq(p, w1, w2) <= head_pad_sq
+}
+
+fn point_in_triangle(
+    p: AnnotationPoint,
+    a: AnnotationPoint,
+    b: AnnotationPoint,
+    c: AnnotationPoint,
+) -> bool {
+    let cross = |o: AnnotationPoint, u: AnnotationPoint, v: AnnotationPoint| {
+        (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x)
+    };
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
 }
 
 fn scale_rect_about_center(rect: &mut AnnotationRect, factor: f32) {

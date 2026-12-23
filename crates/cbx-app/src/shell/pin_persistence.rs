@@ -250,6 +250,17 @@ impl PinStickerView {
             }
         };
         let next_origin = (logical_origin.0 + dx, logical_origin.1 + dy);
+        if self
+            .runtime
+            .platform
+            .window_frame
+            .nudge_window_by_logical_delta(handle, dx, dy)
+        {
+            self.gesture_state.nudge_origin = Some((next_origin.0, next_origin.1, Instant::now()));
+            self.schedule_pin_persist(cx);
+            cx.notify();
+            return true;
+        }
         let scale_factor = window.scale_factor();
         let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
             scale_factor

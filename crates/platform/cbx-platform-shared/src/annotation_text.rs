@@ -73,9 +73,33 @@ fn probe_macos_assets_v2_pingfang() -> Option<PathBuf> {
     None
 }
 
+/// Preloads the system CJK fallback font into the process cache (intended to be called off the UI
+/// thread when a user selects the text annotation tool).
+pub fn prewarm_cjk_fallback_font() {
+    let _ = load_system_cjk_font_cached();
+}
+
+pub(crate) fn primary_embedded_font() -> Option<FontRef<'static>> {
+    FontRef::try_from_slice(EMBEDDED_FONT_BYTES).ok()
+}
+
+pub(crate) fn fallback_cjk_font() -> Option<FontRef<'static>> {
+    let cached = load_system_cjk_font_cached()?;
+    FontRef::try_from_slice_and_index(&cached.bytes, cached.face_index).ok()
+}
+
+/// Returns `true` if the system CJK fallback font cache has already been initialized.
+#[cfg(test)]
+pub(crate) fn is_cjk_font_loaded() -> bool {
+    CJK_FONT_LOADED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static CJK_FONT_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load_system_cjk_font_cached() -> Option<&'static CachedFallbackFont> {
     static FONT: OnceLock<Option<CachedFallbackFont>> = OnceLock::new();
     FONT.get_or_init(|| {
+        CJK_FONT_LOADED.store(true, std::sync::atomic::Ordering::Release);
         if let Some(pingfang) = probe_macos_assets_v2_pingfang()
             && let Ok(raw) = std::fs::read(pingfang)
             && let Some(face_index) = find_outlineable_cjk_face_index(&raw)
@@ -100,88 +124,177 @@ fn load_system_cjk_font_cached() -> Option<&'static CachedFallbackFont> {
     .as_ref()
 }
 
-pub(crate) fn primary_embedded_font() -> Option<FontRef<'static>> {
-    FontRef::try_from_slice(EMBEDDED_FONT_BYTES).ok()
+/// Styling and optional wrapping parameters for rasterizing a text annotation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextDrawSpec {
+    pub(crate) origin_x: f32,
+    pub(crate) origin_y: f32,
+    pub(crate) font_size: f32,
+    pub(crate) color: AnnotationColor,
+    pub(crate) max_width: Option<f32>,
 }
 
-pub(crate) fn fallback_cjk_font() -> Option<FontRef<'static>> {
-    let cached = load_system_cjk_font_cached()?;
-    FontRef::try_from_slice_and_index(&cached.bytes, cached.face_index).ok()
+struct GlyphEntry {
+    ch: char,
+    use_fallback: bool,
+    glyph_id: ab_glyph::GlyphId,
+    advance: f32,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "glyph rasterizer accepts target pixmap, primary/fallback fonts, text payload, origin, size, and RGBA color"
-)]
+fn resolve_glyph(
+    ch: char,
+    font: &FontRef<'_>,
+    scale: PxScale,
+    fallback_slot: &mut Option<Option<FontRef<'static>>>,
+) -> GlyphEntry {
+    let scaled_primary = font.as_scaled(scale);
+    let primary_id = scaled_primary.glyph_id(ch);
+    if primary_id.0 != 0 {
+        return GlyphEntry {
+            ch,
+            use_fallback: false,
+            glyph_id: primary_id,
+            advance: scaled_primary.h_advance(primary_id),
+        };
+    }
+    let fb = fallback_slot.get_or_insert_with(fallback_cjk_font);
+    if let Some(fb_font) = fb.as_ref() {
+        let scaled_fb = fb_font.as_scaled(scale);
+        let fb_id = scaled_fb.glyph_id(ch);
+        if fb_id.0 != 0 {
+            return GlyphEntry {
+                ch,
+                use_fallback: true,
+                glyph_id: fb_id,
+                advance: scaled_fb.h_advance(fb_id),
+            };
+        }
+    }
+    GlyphEntry {
+        ch,
+        use_fallback: false,
+        glyph_id: primary_id,
+        advance: scaled_primary.h_advance(primary_id),
+    }
+}
+
+fn wrap_paragraph_lines(entries: Vec<GlyphEntry>, max_width: f32) -> Vec<Vec<GlyphEntry>> {
+    let mut lines: Vec<Vec<GlyphEntry>> = Vec::new();
+    let mut current: Vec<GlyphEntry> = Vec::new();
+    let mut current_w = 0.0_f32;
+    let mut last_break_idx: Option<usize> = None;
+
+    for entry in entries {
+        let is_space = entry.ch == ' ' || entry.ch == '\t';
+        if current_w > 0.0 && current_w + entry.advance > max_width {
+            if let Some(space_idx) = last_break_idx
+                && space_idx + 1 < current.len()
+            {
+                let tail = current.split_off(space_idx + 1);
+                if let Some(last_sp) = current.last()
+                    && (last_sp.ch == ' ' || last_sp.ch == '\t')
+                {
+                    let _ = current.pop();
+                }
+                lines.push(current);
+                current_w = tail.iter().map(|g| g.advance).sum();
+                current = tail;
+                last_break_idx = None;
+            } else {
+                lines.push(current);
+                current = Vec::new();
+                current_w = 0.0;
+                last_break_idx = None;
+                if is_space {
+                    continue;
+                }
+            }
+        }
+        if is_space {
+            last_break_idx = Some(current.len());
+        }
+        current_w += entry.advance;
+        current.push(entry);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 pub(crate) fn draw_text_ab_glyph(
     pixmap: &mut Pixmap,
     font: &FontRef<'_>,
-    fallback_font: Option<&FontRef<'_>>,
     text: &str,
-    origin_x: f32,
-    origin_y: f32,
-    font_size: f32,
-    color: AnnotationColor,
+    spec: TextDrawSpec,
 ) {
-    let clamped_size = font_size.clamp(8.0, 160.0);
+    let clamped_size = spec.font_size.clamp(8.0, 160.0);
     let scale = PxScale::from(clamped_size);
     let scaled_primary = font.as_scaled(scale);
-    let scaled_fallback = fallback_font.map(|f| f.as_scaled(scale));
     let line_height = (clamped_size * 1.35).max(clamped_size + 4.0);
-    let mut baseline = origin_y + scaled_primary.ascent();
+    let wrap_w = spec
+        .max_width
+        .filter(|w| w.is_finite() && *w > clamped_size);
+    let mut baseline = spec.origin_y + scaled_primary.ascent();
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
+    let mut fallback_slot: Option<Option<FontRef<'static>>> = None;
 
-    let mut cursor_x = origin_x;
-    for ch in text.chars() {
-        if ch == '\r' {
-            continue;
-        }
-        if ch == '\n' {
-            cursor_x = origin_x;
-            baseline += line_height;
-            continue;
-        }
-        let primary_id = scaled_primary.glyph_id(ch);
-        let (use_font, glyph_id, advance) = if primary_id.0 != 0 {
-            (font, primary_id, scaled_primary.h_advance(primary_id))
-        } else if let (Some(fb), Some(s_fb)) = (fallback_font, scaled_fallback.as_ref()) {
-            let fb_id = s_fb.glyph_id(ch);
-            if fb_id.0 != 0 {
-                (fb, fb_id, s_fb.h_advance(fb_id))
-            } else {
-                (font, primary_id, scaled_primary.h_advance(primary_id))
-            }
-        } else {
-            (font, primary_id, scaled_primary.h_advance(primary_id))
+    for raw_para in text.split('\n') {
+        let entries: Vec<GlyphEntry> = raw_para
+            .chars()
+            .filter(|&c| c != '\r')
+            .map(|ch| resolve_glyph(ch, font, scale, &mut fallback_slot))
+            .collect();
+        let visual_lines = match wrap_w {
+            Some(mw) => wrap_paragraph_lines(entries, mw),
+            None => vec![entries],
         };
-
-        let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline));
-        if let Some(outlined) = use_font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if px < 0 || py < 0 || px >= pw || py >= ph {
-                    return;
+        for line in visual_lines {
+            let mut cursor_x = spec.origin_x;
+            for entry in line {
+                let use_font = if entry.use_fallback {
+                    fallback_slot
+                        .as_ref()
+                        .and_then(|o| o.as_ref())
+                        .unwrap_or(font)
+                } else {
+                    font
+                };
+                let glyph = entry
+                    .glyph_id
+                    .with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline));
+                if let Some(outlined) = use_font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    outlined.draw(|gx, gy, cov| {
+                        let px = bounds.min.x as i32 + gx as i32;
+                        let py = bounds.min.y as i32 + gy as i32;
+                        if px < 0 || py < 0 || px >= pw || py >= ph {
+                            return;
+                        }
+                        let src_a = (cov * f32::from(spec.color.a) / 255.0).clamp(0.0, 1.0);
+                        if src_a <= 0.001 {
+                            return;
+                        }
+                        let inv_a = 1.0 - src_a;
+                        let idx = (py as usize * pw as usize + px as usize) * 4;
+                        let sr = f32::from(spec.color.r) * src_a;
+                        let sg = f32::from(spec.color.g) * src_a;
+                        let sb = f32::from(spec.color.b) * src_a;
+                        let sa = 255.0 * src_a;
+                        data[idx] = (sr + f32::from(data[idx]) * inv_a).clamp(0.0, 255.0) as u8;
+                        data[idx + 1] =
+                            (sg + f32::from(data[idx + 1]) * inv_a).clamp(0.0, 255.0) as u8;
+                        data[idx + 2] =
+                            (sb + f32::from(data[idx + 2]) * inv_a).clamp(0.0, 255.0) as u8;
+                        data[idx + 3] =
+                            (sa + f32::from(data[idx + 3]) * inv_a).clamp(0.0, 255.0) as u8;
+                    });
                 }
-                let src_a = (cov * f32::from(color.a) / 255.0).clamp(0.0, 1.0);
-                if src_a <= 0.001 {
-                    return;
-                }
-                let inv_a = 1.0 - src_a;
-                let idx = (py as usize * pw as usize + px as usize) * 4;
-                let sr = f32::from(color.r) * src_a;
-                let sg = f32::from(color.g) * src_a;
-                let sb = f32::from(color.b) * src_a;
-                let sa = 255.0 * src_a;
-                data[idx] = (sr + f32::from(data[idx]) * inv_a).clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (sg + f32::from(data[idx + 1]) * inv_a).clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (sb + f32::from(data[idx + 2]) * inv_a).clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (sa + f32::from(data[idx + 3]) * inv_a).clamp(0.0, 255.0) as u8;
-            });
+                cursor_x += entry.advance;
+            }
+            baseline += line_height;
         }
-        cursor_x += advance;
     }
 }

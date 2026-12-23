@@ -524,6 +524,8 @@ mod win_impl {
                 },
                 bounds,
                 scale_factor,
+                logical_x: bounds.0 as f32 / scale_factor.max(0.5),
+                logical_y: bounds.1 as f32 / scale_factor.max(0.5),
                 logical_width: (w as f32 / scale_factor.max(0.5)).max(1.0),
                 logical_height: (h as f32 / scale_factor.max(0.5)).max(1.0),
                 width_px: w,

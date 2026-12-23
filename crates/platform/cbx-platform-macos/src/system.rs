@@ -585,6 +585,7 @@ mod tests {
                     text: "HELLO WORLD".to_owned(),
                     color: AnnotationColor::BLACK,
                     font_size: 36.0,
+                    max_width: None,
                 },
             },
             AnnotationItem {
@@ -594,6 +595,7 @@ mod tests {
                     text: "CLIPBOARDX 2026".to_owned(),
                     color: AnnotationColor::BLACK,
                     font_size: 36.0,
+                    max_width: None,
                 },
             },
         ];

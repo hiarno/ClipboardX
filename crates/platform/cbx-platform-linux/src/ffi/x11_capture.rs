@@ -313,6 +313,8 @@ pub(crate) mod linux_impl {
                         display_id: idx as u32 + 1,
                         bounds,
                         scale_factor: 1.0,
+                        logical_x: bounds.0 as f32,
+                        logical_y: bounds.1 as f32,
                         logical_width: w as f32,
                         logical_height: h as f32,
                         width_px: w,

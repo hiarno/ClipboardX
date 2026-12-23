@@ -39,6 +39,7 @@ enum ActiveGesture {
 pub struct AnnotationFsm {
     pub tool: AnnotationTool,
     pub arrow_tapered: bool,
+    pub display_scale: f32,
     pub color: AnnotationColor,
     pub glow_enabled: bool,
     pub glow_color_override: Option<AnnotationColor>,
@@ -70,6 +71,7 @@ impl AnnotationFsm {
         Self {
             tool: AnnotationTool::Select,
             arrow_tapered: false,
+            display_scale: 1.0,
             color: AnnotationColor::RED,
             glow_enabled: true,
             glow_color_override: None,
@@ -293,18 +295,18 @@ impl AnnotationFsm {
 
     /// Returns the topmost rect-based annotation ID and resize handle under `pos`.
     pub fn hit_test_rect_handle(&self, pos: AnnotationPoint) -> Option<(u64, ResizeHandle)> {
+        let s = self.display_scale;
         if let Some(sel) = self.selected_id
             && let Some(item) = self.items.iter().find(|it| it.id == sel)
-            && let Some(handle) = item.hit_test_rect_handle(pos, 10.0)
+            && let Some(handle) = item.hit_test_rect_handle_with_scale(pos, 10.0, s)
         {
             return Some((sel, handle));
         }
         if self.tool == AnnotationTool::Select {
-            return self
-                .items
-                .iter()
-                .rev()
-                .find_map(|it| it.hit_test_rect_handle(pos, 10.0).map(|h| (it.id, h)));
+            return self.items.iter().rev().find_map(|it| {
+                it.hit_test_rect_handle_with_scale(pos, 10.0, s)
+                    .map(|h| (it.id, h))
+            });
         }
         None
     }
@@ -314,10 +316,11 @@ impl AnnotationFsm {
         let Some(sel) = self.selected_id else {
             return false;
         };
+        let s = self.display_scale;
         self.items
             .iter()
             .find(|it| it.id == sel)
-            .is_some_and(|it| it.hit_test(pos))
+            .is_some_and(|it| it.hit_test_with_scale(pos, s))
     }
 
     /// Adjusts stroke width (`±1px` per step) or text font size (`±font_step_px` per step) on the
@@ -368,16 +371,17 @@ impl AnnotationFsm {
 
     /// Returns the topmost arrow ID and endpoint handle under `pos`, preferring the active selection.
     pub fn hit_test_arrow_endpoint(&self, pos: AnnotationPoint) -> Option<(u64, ArrowEndpoint)> {
+        let s = self.display_scale;
         if let Some(sel) = self.selected_id
             && let Some(item) = self.items.iter().find(|it| it.id == sel)
-            && let Some(ep) = item.hit_test_arrow_endpoint(pos)
+            && let Some(ep) = item.hit_test_arrow_endpoint_with_scale(pos, s)
         {
             return Some((sel, ep));
         }
-        self.items
-            .iter()
-            .rev()
-            .find_map(|it| it.hit_test_arrow_endpoint(pos).map(|ep| (it.id, ep)))
+        self.items.iter().rev().find_map(|it| {
+            it.hit_test_arrow_endpoint_with_scale(pos, s)
+                .map(|ep| (it.id, ep))
+        })
     }
 
     /// Uniformly scales the currently selected annotation about its geometric center.
@@ -511,12 +515,7 @@ impl AnnotationFsm {
                 });
                 return;
             }
-            let hit = self
-                .items
-                .iter()
-                .rev()
-                .find(|it| it.hit_test(pos))
-                .map(|it| it.id);
+            let hit = self.hit_test_item(pos);
             self.selected_id = hit;
             if let Some(item_id) = hit {
                 self.gesture = Some(ActiveGesture::Moving {
@@ -553,7 +552,7 @@ impl AnnotationFsm {
         ) && let Some(sel) = self.selected_id
             && let Some(item) = self.items.iter().find(|it| it.id == sel)
         {
-            if let Some(ep) = item.hit_test_arrow_endpoint(pos) {
+            if let Some(ep) = item.hit_test_arrow_endpoint_with_scale(pos, self.display_scale) {
                 self.gesture = Some(ActiveGesture::ResizingArrow {
                     item_id: sel,
                     endpoint: ep,
@@ -561,7 +560,9 @@ impl AnnotationFsm {
                 });
                 return;
             }
-            if let Some(handle) = item.hit_test_rect_handle(pos, 10.0) {
+            if let Some(handle) =
+                item.hit_test_rect_handle_with_scale(pos, 10.0, self.display_scale)
+            {
                 self.gesture = Some(ActiveGesture::ResizingRect {
                     item_id: sel,
                     handle,
@@ -569,7 +570,7 @@ impl AnnotationFsm {
                 });
                 return;
             }
-            if item.hit_test(pos) {
+            if item.hit_test_with_scale(pos, self.display_scale) {
                 self.gesture = Some(ActiveGesture::Moving {
                     item_id: sel,
                     last_pos: pos,
@@ -607,6 +608,7 @@ impl AnnotationFsm {
                         text: String::new(),
                         color: self.color,
                         font_size: self.font_size,
+                        max_width: None,
                     },
                 });
                 self.selected_id = Some(id);
@@ -837,21 +839,31 @@ impl AnnotationFsm {
         self.gesture = None;
     }
 
-    /// Returns the topmost annotation ID under `pos`, if any.
+    /// Returns the topmost annotation ID under `pos` (borders before hollow interiors).
     pub fn hit_test_item(&self, pos: AnnotationPoint) -> Option<u64> {
+        let s = self.display_scale;
         self.items
             .iter()
             .rev()
-            .find(|it| it.hit_test(pos))
+            .find(|it| it.hit_test_precise_with_scale(pos, s))
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .rev()
+                    .find(|it| it.hit_test_with_scale(pos, s))
+            })
             .map(|it| it.id)
     }
 
     /// Returns the topmost `Text` annotation ID under `pos`, if any.
     pub fn hit_test_text_item(&self, pos: AnnotationPoint) -> Option<u64> {
+        let s = self.display_scale;
         self.items
             .iter()
             .rev()
-            .find(|it| matches!(it.kind, AnnotationKind::Text { .. }) && it.hit_test(pos))
+            .find(|it| {
+                matches!(it.kind, AnnotationKind::Text { .. }) && it.hit_test_with_scale(pos, s)
+            })
             .map(|it| it.id)
     }
 
@@ -870,6 +882,7 @@ impl AnnotationFsm {
                     text,
                     color,
                     font_size,
+                    ..
                 } => Some((*pos, text.as_str(), *color, *font_size)),
                 _ => None,
             }
@@ -908,6 +921,48 @@ impl AnnotationFsm {
             return true;
         }
         false
+    }
+
+    /// Updates the origin and optional soft-wrap width of a `Text` annotation by `id`.
+    pub fn set_text_layout_by_id(
+        &mut self,
+        id: u64,
+        pos: AnnotationPoint,
+        max_width: Option<f32>,
+    ) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return false;
+        }
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
+            && let AnnotationKind::Text {
+                pos: ref mut p,
+                max_width: ref mut mw,
+                ..
+            } = item.kind
+        {
+            *p = pos;
+            *mw = max_width.filter(|w| w.is_finite() && *w > 0.0);
+            return true;
+        }
+        false
+    }
+
+    /// Translates every committed, draft, and undo/redo annotation by `(dx, dy)`.
+    pub fn translate_all_items(&mut self, dx: f32, dy: f32) {
+        if dx.abs() < f32::EPSILON && dy.abs() < f32::EPSILON {
+            return;
+        }
+        for item in &mut self.items {
+            item.translate(dx, dy);
+        }
+        if let Some(ref mut d) = self.draft {
+            d.translate(dx, dy);
+        }
+        for snap in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            for item in snap {
+                item.translate(dx, dy);
+            }
+        }
     }
 
     /// Updates the image-space origin of a specific `Text` annotation by `id` while dragging
@@ -1345,54 +1400,36 @@ impl AnnotationFsm {
             .any(|it| it.id == sel && matches!(it.kind, AnnotationKind::Text { .. }))
     }
 
+    fn selected_text_mut(&mut self) -> Option<&mut String> {
+        let sel = self.selected_id?;
+        self.items.iter_mut().find_map(|it| match &mut it.kind {
+            AnnotationKind::Text { text, .. } if it.id == sel => Some(text),
+            _ => None,
+        })
+    }
+
     /// Appends `s` to the currently selected `Text` annotation.
     pub fn append_text_to_selected(&mut self, s: &str) -> bool {
-        let Some(sel) = self.selected_id else {
-            return false;
-        };
         if s.is_empty() {
             return false;
         }
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel)
-            && let AnnotationKind::Text {
-                text: ref mut t, ..
-            } = item.kind
-        {
+        self.selected_text_mut().is_some_and(|t| {
             t.push_str(s);
-            return true;
-        }
-        false
+            true
+        })
     }
 
     /// Removes the trailing Unicode scalar value from the currently selected `Text` annotation.
     pub fn pop_char_from_selected_text(&mut self) -> bool {
-        let Some(sel) = self.selected_id else {
-            return false;
-        };
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel)
-            && let AnnotationKind::Text {
-                text: ref mut t, ..
-            } = item.kind
-        {
-            return t.pop().is_some();
-        }
-        false
+        self.selected_text_mut().is_some_and(|t| t.pop().is_some())
     }
 
     /// Updates the text string of the currently selected `Text` annotation.
     pub fn set_selected_text(&mut self, text: String) -> bool {
-        let Some(sel) = self.selected_id else {
-            return false;
-        };
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == sel)
-            && let AnnotationKind::Text {
-                text: ref mut t, ..
-            } = item.kind
-        {
+        self.selected_text_mut().is_some_and(|t| {
             *t = text;
-            return true;
-        }
-        false
+            true
+        })
     }
 
     /// Returns committed annotations plus any in-progress draft stroke for live preview.

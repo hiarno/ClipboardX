@@ -13,7 +13,9 @@ use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
     RgbColor, ScreenPixelGrid, ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
-use cbx_platform_shared::annotation_raster::composite_annotations_for_preview_excluding;
+use cbx_platform_shared::{
+    CachedAnnotationCompositor, PreviewRenderRequest, prewarm_cjk_fallback_font,
+};
 use cbx_shell_fsm::{
     AnnotationFsm, ScreenshotEffect, ScreenshotFsm, ScreenshotInput, ScreenshotState,
     SelectionDragOp,
@@ -102,16 +104,12 @@ pub(crate) enum ScreenshotOutcome {
 }
 
 const ANNOTATION_DRAG_PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
+const TOOL_PREFS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
 
-struct AnnotationBaseCache {
-    local_rect: SelectionRect,
-    committed_items: Vec<AnnotationItem>,
-    selected_id: Option<u64>,
-    editing_text_id: Option<u64>,
-    moving_item_id: Option<u64>,
-    width: u32,
-    height: u32,
-    base_bgra: Vec<u8>,
+fn selection_crop_source_key(r: SelectionRect) -> u64 {
+    let a = ((r.x as u32) as u64) << 32 | (r.y as u32) as u64;
+    let b = ((r.width) as u64) << 32 | (r.height) as u64;
+    a ^ b.rotate_left(17)
 }
 
 /// Active drag gesture repositioning the live virtual text input box inside the selection.
@@ -128,8 +126,11 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) frame: Arc<CapturedDisplayFrame>,
     gpu_image: Option<CachedGpuImage>,
     annotated_preview: Option<CachedGpuImage>,
-    annotation_base_cache: Option<AnnotationBaseCache>,
+    annotation_compositor: CachedAnnotationCompositor,
+    cached_crop: Option<(SelectionRect, u32, u32, Vec<u8>)>,
     last_annotation_preview_at: Option<Instant>,
+    tool_prefs_persist_gen: u64,
+    tool_prefs_dirty: bool,
     pub(super) annotations: AnnotationFsm,
     pub(super) shape_mode: ShapeSubTool,
     pub(super) arrow_mode: ArrowSubTool,
@@ -235,6 +236,7 @@ impl ScreenshotOverlayView {
         };
         let prefs = runtime.snapshot_config().window.screenshot_tool_prefs();
         let mut annotations = AnnotationFsm::new();
+        annotations.display_scale = init_scale;
         annotations.set_stroke_width_for_tool(AnnotationTool::Rect, prefs.shape_stroke_width);
         annotations.set_stroke_width_for_tool(AnnotationTool::Arrow, prefs.arrow_stroke_width);
         annotations.set_stroke_width_for_tool(AnnotationTool::Pen, prefs.pen_stroke_width);
@@ -271,8 +273,11 @@ impl ScreenshotOverlayView {
             frame,
             gpu_image,
             annotated_preview: None,
-            annotation_base_cache: None,
+            annotation_compositor: CachedAnnotationCompositor::new(),
+            cached_crop: None,
             last_annotation_preview_at: None,
+            tool_prefs_persist_gen: 0,
+            tool_prefs_dirty: false,
             annotations,
             shape_mode,
             arrow_mode,
@@ -301,6 +306,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.flush_tool_prefs();
+        self.annotation_compositor.invalidate();
+        self.cached_crop = None;
         if let Some(image) = self.gpu_image.take() {
             release_gpu_image(image, Some(window), cx);
         }
@@ -371,6 +379,8 @@ impl ScreenshotOverlayView {
                 selection.x.saturating_add(cw as i32),
                 selection.y.saturating_add(ch as i32),
             ),
+            logical_x: self.frame.logical_x + local_rect.x as f32 / scale,
+            logical_y: self.frame.logical_y + local_rect.y as f32 / scale,
             logical_width: cw as f32 / scale,
             logical_height: ch as f32 / scale,
             scale_factor: self.frame.scale_factor,
@@ -403,10 +413,19 @@ impl ScreenshotOverlayView {
         let Some(sel) = self.fsm.active_selection() else {
             return;
         };
-        let marks = self.annotations.all_items();
-        let has_visible_marks = marks.iter().any(|it| self.editing_text_id != Some(it.id));
+        let has_visible_marks = self
+            .annotations
+            .items
+            .iter()
+            .any(|it| self.editing_text_id != Some(it.id))
+            || self
+                .annotations
+                .draft
+                .as_ref()
+                .is_some_and(|d| self.editing_text_id != Some(d.id));
         if !has_visible_marks {
-            self.annotation_base_cache = None;
+            self.annotation_compositor.invalidate();
+            self.cached_crop = None;
             if let Some(old) = self.annotated_preview.take() {
                 release_gpu_image(old, Some(window), cx);
             }
@@ -418,33 +437,11 @@ impl ScreenshotOverlayView {
             sel.width,
             sel.height,
         );
-
-        let moving_id = self.annotations.active_moving_item_id();
-        let static_items_match = |cached: &[AnnotationItem]| {
-            let mut iter = self
-                .annotations
-                .items
-                .iter()
-                .filter(|it| Some(it.id) != moving_id);
-            for expected in cached {
-                let Some(actual) = iter.next() else {
-                    return false;
-                };
-                if actual != expected {
-                    return false;
-                }
-            }
-            iter.next().is_none()
-        };
-
-        let cache_hit = self.annotation_base_cache.as_ref().is_some_and(|c| {
-            c.local_rect == local_rect
-                && c.selected_id == self.annotations.selected_id
-                && c.editing_text_id == self.editing_text_id
-                && c.moving_item_id == moving_id
-                && static_items_match(&c.committed_items)
-        });
-        if !cache_hit {
+        if self
+            .cached_crop
+            .as_ref()
+            .is_none_or(|(rect, _, _, _)| *rect != local_rect)
+        {
             let Some((cw, ch, cropped)) = crop_bgra_from_slice(
                 self.frame.width_px,
                 self.frame.height_px,
@@ -453,70 +450,40 @@ impl ScreenshotOverlayView {
             ) else {
                 return;
             };
-            let static_items: Vec<AnnotationItem> = self
-                .annotations
-                .items
-                .iter()
-                .filter(|it| Some(it.id) != moving_id)
-                .cloned()
-                .collect();
-            let base_bgra = if static_items.is_empty() {
-                cropped
-            } else {
-                composite_annotations_for_preview_excluding(
-                    cw,
-                    ch,
-                    &cropped,
-                    &static_items,
-                    self.annotations.selected_id,
-                    self.editing_text_id,
-                )
-            };
-            self.annotation_base_cache = Some(AnnotationBaseCache {
-                local_rect,
-                committed_items: static_items,
-                selected_id: self.annotations.selected_id,
-                editing_text_id: self.editing_text_id,
-                moving_item_id: moving_id,
-                width: cw,
-                height: ch,
-                base_bgra,
-            });
+            self.cached_crop = Some((local_rect, cw, ch, cropped));
         }
-
-        let Some(ref cache) = self.annotation_base_cache else {
+        let Some((_, cw, ch, ref cropped)) = self.cached_crop else {
             return;
         };
-        let moving_item =
-            moving_id.and_then(|id| self.annotations.items.iter().find(|it| it.id == id));
-        let composited = if let Some(active_item) = moving_item {
-            composite_annotations_for_preview_excluding(
-                cache.width,
-                cache.height,
-                &cache.base_bgra,
-                std::slice::from_ref(active_item),
-                self.annotations.selected_id,
-                self.editing_text_id,
-            )
-        } else if let Some(ref draft) = self.annotations.draft {
-            composite_annotations_for_preview_excluding(
-                cache.width,
-                cache.height,
-                &cache.base_bgra,
-                std::slice::from_ref(draft),
-                self.annotations.selected_id,
-                self.editing_text_id,
-            )
-        } else {
-            cache.base_bgra.clone()
+        let handle_scale = self.safe_scale();
+        let Some(composited) = self
+            .annotation_compositor
+            .render_preview(PreviewRenderRequest {
+                source_key: selection_crop_source_key(local_rect),
+                width: cw,
+                height: ch,
+                raw_bgra: cropped,
+                items: &self.annotations.items,
+                draft: self.annotations.draft.as_ref(),
+                moving_id: self.annotations.active_moving_item_id(),
+                selected_id: self.annotations.selected_id,
+                hidden_id: self.editing_text_id,
+                handle_scale,
+            })
+        else {
+            return;
         };
 
         self.last_annotation_preview_at = Some(Instant::now());
-        if let Some(next) = CachedGpuImage::from_bgra_image(cache.width, cache.height, composited)
+        if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
             && let Some(old) = self.annotated_preview.replace(next)
         {
             release_gpu_image(old, Some(window), cx);
         }
+    }
+
+    fn compute_text_wrap_width_phys(&self, selection: SelectionRect, font_px: f32) -> f32 {
+        self.compute_text_wrap_width_phys_impl(selection, font_px)
     }
 
     pub(super) fn begin_text_editing(
@@ -526,9 +493,23 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        cx.background_executor()
+            .spawn(async {
+                prewarm_cjk_fallback_font();
+            })
+            .detach();
         self.text_box_drag = None;
         self.editing_text_id = Some(id);
         let val = initial_text.to_owned();
+        if let Some(sel) = self.fsm.active_selection()
+            && let Some((pos, _, _, font_size)) = self.annotations.text_item_by_id(id)
+        {
+            let font_px = (font_size / self.safe_scale()).clamp(10.0, 72.0);
+            let wrap_w = self.compute_text_wrap_width_phys(sel, font_px);
+            let _ = self
+                .annotations
+                .set_text_layout_by_id(id, pos, Some(wrap_w));
+        }
         self.text_input
             .update(cx, |s, cx| s.set_value(val, window, cx));
         window.activate_window();
@@ -625,6 +606,7 @@ impl ScreenshotOverlayView {
             .value()
             .trim_end_matches('\n')
             .to_owned();
+        self.sync_active_text_layout(id, &live);
         self.annotations.update_text_by_id(id, live);
         let _ = self.annotations.finalize_empty_text(id);
         self.text_input
@@ -704,7 +686,7 @@ impl ScreenshotOverlayView {
         } else {
             self.annotations.set_tool(tool);
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
     }
 
@@ -765,7 +747,7 @@ impl ScreenshotOverlayView {
         } else {
             self.apply_arrow_mode();
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
     }
 
@@ -821,8 +803,33 @@ impl ScreenshotOverlayView {
         } else {
             self.annotations.set_tool(tool);
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
+    }
+
+    pub(super) fn schedule_persist_tool_prefs(&mut self, cx: &mut Context<'_, Self>) {
+        self.tool_prefs_dirty = true;
+        self.tool_prefs_persist_gen = self.tool_prefs_persist_gen.wrapping_add(1);
+        let generation = self.tool_prefs_persist_gen;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(TOOL_PREFS_PERSIST_DEBOUNCE)
+                .await;
+            let _ = weak.update(cx, |this, _| {
+                if this.tool_prefs_persist_gen == generation && this.tool_prefs_dirty {
+                    this.flush_tool_prefs();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn flush_tool_prefs(&mut self) {
+        if !self.tool_prefs_dirty {
+            return;
+        }
+        self.tool_prefs_dirty = false;
+        self.persist_tool_prefs();
     }
 
     pub(super) fn persist_tool_prefs(&self) {
@@ -868,7 +875,7 @@ impl ScreenshotOverlayView {
         if self.annotations.update_selected_glow() {
             self.refresh_annotated_preview(window, cx);
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
     }
 
@@ -886,7 +893,7 @@ impl ScreenshotOverlayView {
         if self.annotations.update_selected_glow() {
             self.refresh_annotated_preview(window, cx);
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
     }
 
@@ -902,6 +909,13 @@ impl ScreenshotOverlayView {
         } else {
             tool
         };
+        if next == AnnotationTool::Text {
+            cx.background_executor()
+                .spawn(async {
+                    prewarm_cjk_fallback_font();
+                })
+                .detach();
+        }
         self.annotations.set_tool(next);
         cx.notify();
     }
@@ -920,7 +934,7 @@ impl ScreenshotOverlayView {
         } else if self.annotations.update_selected_color(color) {
             self.refresh_annotated_preview(window, cx);
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
     }
 
@@ -942,7 +956,7 @@ impl ScreenshotOverlayView {
             if !self.is_text_input_focused(window, cx) {
                 focus_textarea(&self.text_input, None, window, cx);
             }
-            self.persist_tool_prefs();
+            self.schedule_persist_tool_prefs(cx);
             cx.notify();
             return;
         }
@@ -952,7 +966,7 @@ impl ScreenshotOverlayView {
         {
             self.refresh_annotated_preview(window, cx);
         }
-        self.persist_tool_prefs();
+        self.schedule_persist_tool_prefs(cx);
         cx.notify();
     }
 
@@ -1031,7 +1045,7 @@ impl ScreenshotOverlayView {
                 self.annotations
                     .selected_id
                     .and_then(|sel| self.annotations.items.iter().find(|it| it.id == sel))
-                    .and_then(|it| it.hit_test_arrow_endpoint(pt))
+                    .and_then(|it| it.hit_test_arrow_endpoint_with_scale(pt, self.safe_scale()))
                     .is_some()
             }
         });
@@ -1185,7 +1199,7 @@ impl ScreenshotOverlayView {
         if self.emitted {
             return;
         }
-        self.persist_tool_prefs();
+        self.flush_tool_prefs();
         self.emitted = true;
         (self.on_outcome)(outcome);
     }
@@ -1195,6 +1209,8 @@ impl ScreenshotOverlayView {
         self.editing_text_id = None;
         self.text_box_drag = None;
         self.annotations.reset_for_new_selection();
+        self.annotation_compositor.invalidate();
+        self.cached_crop = None;
         if let Some(old) = self.annotated_preview.take() {
             release_gpu_image(old, Some(window), cx);
         }
@@ -1225,13 +1241,23 @@ impl ScreenshotOverlayView {
                 selection: prev, ..
             },
             ScreenshotState::Selected {
-                selection: next, ..
+                selection: next,
+                drag,
             },
         ) = (prev_state, next_state)
             && prev != next
-            && self.annotated_preview.is_some()
         {
-            self.refresh_annotated_preview(window, cx);
+            if !self.annotations.items.is_empty() && (prev.x != next.x || prev.y != next.y) {
+                self.annotations
+                    .translate_all_items((prev.x - next.x) as f32, (prev.y - next.y) as f32);
+            }
+            if self.annotated_preview.is_some() || !self.annotations.items.is_empty() {
+                if drag.is_some() {
+                    self.refresh_annotated_preview_throttled(window, cx);
+                } else {
+                    self.refresh_annotated_preview(window, cx);
+                }
+            }
         }
         match effect {
             ScreenshotEffect::None => {}
@@ -1397,6 +1423,8 @@ mod commit_tests {
         let frame = Arc::new(CapturedDisplayFrame {
             display_id: 1,
             bounds: (0, 0, 640, 400),
+            logical_x: 0.0,
+            logical_y: 0.0,
             logical_width: 640.0,
             logical_height: 400.0,
             scale_factor: 1.0,

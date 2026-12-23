@@ -48,6 +48,8 @@ pub(crate) const fn select_capture_strategy(sc_manager_available: bool) -> Scree
 pub(crate) struct DisplayCaptureTarget {
     pub(crate) display_id: u32,
     pub(crate) bounds_phys: ScreenRect,
+    pub(crate) logical_x: f32,
+    pub(crate) logical_y: f32,
     pub(crate) logical_width: f32,
     pub(crate) logical_height: f32,
     pub(crate) scale_factor: f32,
@@ -123,6 +125,8 @@ pub(crate) fn build_display_capture_targets(
         targets.push(DisplayCaptureTarget {
             display_id,
             bounds_phys,
+            logical_x: x as f32,
+            logical_y: y as f32,
             logical_width: w as f32,
             logical_height: h as f32,
             scale_factor,
@@ -1192,6 +1196,8 @@ mod native {
         let frame = CapturedDisplayFrame {
             display_id: target.display_id,
             bounds: target.bounds_phys,
+            logical_x: target.logical_x,
+            logical_y: target.logical_y,
             logical_width: target.logical_width,
             logical_height: target.logical_height,
             scale_factor: target.scale_factor,

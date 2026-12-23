@@ -168,6 +168,8 @@ mod tests {
         CapturedDisplayFrame {
             display_id: 1,
             bounds: (0, 0, w as i32, h as i32),
+            logical_x: 0.0,
+            logical_y: 0.0,
             logical_width: w as f32,
             logical_height: h as f32,
             scale_factor: 1.0,
@@ -282,6 +284,8 @@ mod tests {
             let frame = CapturedDisplayFrame {
                 display_id: 0,
                 bounds: (0, 0, fw as i32, fh as i32),
+                logical_x: 0.0,
+                logical_y: 0.0,
                 logical_width: fw as f32,
                 logical_height: fh as f32,
                 scale_factor: 1.0,

@@ -35,6 +35,8 @@ fn make_synthetic_frame(width: u32, height: u32) -> Arc<CapturedDisplayFrame> {
     Arc::new(CapturedDisplayFrame {
         display_id: 1,
         bounds: (0, 0, width as i32, height as i32),
+        logical_x: 0.0,
+        logical_y: 0.0,
         logical_width: width as f32,
         logical_height: height as f32,
         scale_factor: 1.0,

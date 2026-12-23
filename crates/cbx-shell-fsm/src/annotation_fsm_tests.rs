@@ -551,3 +551,46 @@ fn snipaste_style_conversion_exact_sizing_direct_manipulation_and_per_tool_memor
     assert!(fsm.undo());
     assert_eq!(fsm.selected_arrow_style(), Some((false, false)));
 }
+
+#[test]
+fn two_pass_hit_test_selects_arrow_nested_inside_hollow_rect_and_respects_hidpi_scale() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.display_scale = 2.0;
+    fsm.set_tool(AnnotationTool::Arrow);
+    fsm.pointer_down(AnnotationPoint::new(80.0, 80.0));
+    fsm.pointer_move(AnnotationPoint::new(160.0, 80.0));
+    fsm.pointer_up();
+    let arrow_id = fsm.selected_id.expect("arrow id");
+
+    // Draw a larger hollow Rect enclosing the arrow on top of it.
+    fsm.set_tool(AnnotationTool::Rect);
+    fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(220.0, 140.0));
+    fsm.pointer_up();
+    let rect_id = fsm.selected_id.expect("rect id");
+
+    fsm.set_tool(AnnotationTool::Select);
+    // Clicking the arrow inside the hollow rect must select the arrow, not the enclosing rect.
+    assert_eq!(
+        fsm.hit_test_item(AnnotationPoint::new(120.0, 80.0)),
+        Some(arrow_id)
+    );
+    // Clicking empty space inside the hollow rect falls back to selecting the rect.
+    assert_eq!(
+        fsm.hit_test_item(AnnotationPoint::new(50.0, 120.0)),
+        Some(rect_id)
+    );
+    // Clicking the rect border hits the rect directly.
+    assert_eq!(
+        fsm.hit_test_item(AnnotationPoint::new(20.0, 80.0)),
+        Some(rect_id)
+    );
+
+    // Translating all items keeps undo/redo snapshots aligned.
+    fsm.translate_all_items(-10.0, -20.0);
+    let moved = fsm.items[1].rect_bounds().expect("rect bounds");
+    assert!((moved.x - 10.0).abs() < 0.01 && (moved.y - 0.0).abs() < 0.01);
+    assert!(fsm.undo());
+    let undone_arrow = fsm.items[0].arrow_endpoints().expect("arrow endpoints");
+    assert!((undone_arrow.0.x - 70.0).abs() < 0.01 && (undone_arrow.0.y - 60.0).abs() < 0.01);
+}

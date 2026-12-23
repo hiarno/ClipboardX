@@ -88,6 +88,20 @@ pub(crate) fn compute_moved_cocoa_origin(
     Some((pt_x, cocoa_y))
 }
 
+/// Applies a logical top-left delta `(dx_pts, dy_pts)` directly to a Cocoa bottom-left window
+/// frame origin `(cocoa_x, cocoa_y)` (flipping the Y sign for AppKit's upward axis).
+pub(crate) fn compute_nudged_cocoa_origin(
+    cocoa_x: f64,
+    cocoa_y: f64,
+    dx_pts: f32,
+    dy_pts: f32,
+) -> Option<(f64, f64)> {
+    if !cocoa_x.is_finite() || !cocoa_y.is_finite() || !dx_pts.is_finite() || !dy_pts.is_finite() {
+        return None;
+    }
+    Some((cocoa_x + f64::from(dx_pts), cocoa_y - f64::from(dy_pts)))
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::ffi::c_void;
@@ -122,6 +136,12 @@ mod native {
         handle: NativeWindowHandle,
         phys_x: i32,
         phys_y: i32,
+    }
+
+    struct NudgeWindowTask {
+        handle: NativeWindowHandle,
+        dx_pts: f32,
+        dy_pts: f32,
     }
 
     struct SetWindowVisibleTask {
@@ -291,6 +311,53 @@ mod native {
         true
     }
 
+    unsafe extern "C" fn apply_nudge_window_trampoline(ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `nudge_window_by_logical_delta`.
+        let task = unsafe { Box::from_raw(ctx.cast::<NudgeWindowTask>()) };
+        // SAFETY: Runs asynchronously on the main GCD queue outside any GPUI `App` borrow so
+        // AppKit `windowDidMove` delegate callbacks never hit `RefCell already borrowed`.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
+                return;
+            };
+            let frame = msg_rect0(win, sel(c"frame"));
+            let Some((next_x, next_y)) = super::compute_nudged_cocoa_origin(
+                frame.origin.x,
+                frame.origin.y,
+                task.dx_pts,
+                task.dy_pts,
+            ) else {
+                return;
+            };
+            msg_void1_point(
+                win,
+                sel(c"setFrameOrigin:"),
+                CgPoint {
+                    x: next_x,
+                    y: next_y,
+                },
+            );
+        }
+    }
+
+    pub(super) fn nudge_window_by_logical_delta(
+        handle: NativeWindowHandle,
+        dx_pts: f32,
+        dy_pts: f32,
+    ) -> bool {
+        let boxed = Box::new(NudgeWindowTask {
+            handle,
+            dx_pts,
+            dy_pts,
+        });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_nudge_window_trampoline,
+        );
+        true
+    }
+
     unsafe extern "C" fn apply_set_window_visible_trampoline(ctx: *mut c_void) {
         let _pool = AutoreleasePool::new();
         // SAFETY: `ctx` was allocated via `Box::into_raw` in `set_window_visible`.
@@ -345,6 +412,15 @@ pub(crate) fn move_window_visual_to(
     phys_y: i32,
 ) -> bool {
     native::move_window_visual_to(handle, phys_x, phys_y)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn nudge_window_by_logical_delta(
+    handle: cbx_model::NativeWindowHandle,
+    dx_pts: f32,
+    dy_pts: f32,
+) -> bool {
+    native::nudge_window_by_logical_delta(handle, dx_pts, dy_pts)
 }
 
 #[cfg(target_os = "macos")]
@@ -432,5 +508,18 @@ mod tests {
             compute_moved_cocoa_origin(primary_h, &space, 3080, 20, 200.0),
             Some((1640.0, 500.0))
         );
+    }
+
+    #[test]
+    fn compute_nudged_cocoa_origin_applies_logical_delta_with_flipped_y() {
+        assert_eq!(
+            compute_nudged_cocoa_origin(1640.0, 500.0, 10.0, -1.0),
+            Some((1650.0, 501.0))
+        );
+        assert_eq!(
+            compute_nudged_cocoa_origin(100.0, 200.0, -5.0, 12.0),
+            Some((95.0, 188.0))
+        );
+        assert_eq!(compute_nudged_cocoa_origin(f64::NAN, 0.0, 1.0, 0.0), None);
     }
 }

@@ -854,7 +854,10 @@ impl Render for PinStickerView {
         let (w, h) = self.visual_size();
         let kind = self.payload.item.summary.kind;
         let subtype = self.payload.item.summary.subtype;
-        let card: AnyElement = if kind == ClipKind::Image {
+        let is_frameless = self.payload.mode == PinStickerMode::FramelessCapture;
+        let card: AnyElement = if is_frameless {
+            self.render_frameless_capture_sticker(w, h, &palette)
+        } else if kind == ClipKind::Image {
             self.render_image_sticker(w, h, &palette, cx)
         } else if matches!(kind, ClipKind::Text | ClipKind::RichText)
             && subtype == SmartSubtype::Color
@@ -862,13 +865,6 @@ impl Render for PinStickerView {
             self.render_color_sticker(w, h, &palette, cx)
         } else {
             self.render_note_sticker(w, h, &palette, cx)
-        };
-
-        let is_frameless = self.payload.mode == PinStickerMode::FramelessCapture;
-        let card: AnyElement = if is_frameless {
-            self.render_frameless_capture_sticker(w, h, &palette)
-        } else {
-            card
         };
         let card_radius = if is_frameless { 0.0 } else { style.card_radius };
 
@@ -902,6 +898,9 @@ impl Render for PinStickerView {
                     .child(card),
             );
         if self.editing_annotations {
+            if let Some(text_box) = self.render_sticker_text_input_box(&palette, cx) {
+                shell = shell.child(text_box);
+            }
             shell = shell.child(self.render_annotation_toolbar(w, &palette, cx));
         }
         if self.ocr_overlay.active {
@@ -933,6 +932,70 @@ impl Render for PinStickerView {
 }
 
 impl PinStickerView {
+    /// Renders the live IME-capable virtual text box while editing a text annotation on a sticker.
+    fn render_sticker_text_input_box(
+        &self,
+        palette: &ThemePalette,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let id = self.editing_text_id?;
+        let input = self.annotation_text_input.as_ref()?;
+        let (pos, _, color, font_size) = self.annotations.text_item_by_id(id)?;
+        let (img_w, img_h) = self.effective_source_dims()?;
+        let (ox, oy, draw_w, draw_h) = self.image_viewport_in_sticker();
+        let margin = pin_window_style_spec().outer_margin;
+        let rel_ox = ox - margin;
+        let rel_oy = oy - margin;
+        let scale_x = draw_w / img_w.max(1) as f32;
+        let scale_y = draw_h / img_h.max(1) as f32;
+        let font_px = (font_size * scale_y).clamp(10.0, 48.0);
+        let line_px = (font_px * 1.35).max(font_px + 4.0);
+        let box_w = (draw_w * 0.72).clamp(112.0, draw_w.max(112.0));
+        let box_x =
+            (rel_ox + pos.x * scale_x - 4.0).clamp(rel_ox, (rel_ox + draw_w - box_w).max(rel_ox));
+        let box_y = (rel_oy + pos.y * scale_y - 3.0)
+            .clamp(rel_oy, (rel_oy + draw_h - (line_px + 12.0)).max(rel_oy));
+        let box_bg = if color == AnnotationColor::WHITE {
+            hsla(0.0, 0.0, 0.06, 0.42)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.24)
+        };
+        let text_ink = gpui_kit::rgb(color.to_hex_u32());
+        let val = input.read(cx).value();
+        let visual_lines = val.split('\n').count().max(1);
+        let text_h = visual_lines as f32 * line_px + 8.0;
+        Some(
+            div()
+                .id("pin-sticker-text-input-box")
+                .occlude()
+                .absolute()
+                .left(px(box_x))
+                .top(px(box_y))
+                .w(px(box_w))
+                .p(px(4.0))
+                .rounded(px(5.0))
+                .bg(box_bg)
+                .border_1()
+                .border_color(palette.accent_blue)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(cbx_ui_primitives::textarea_shield(
+                    "pin-sticker-text-input-shield",
+                    gpui_kit::component::input::Textarea::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .h(px(text_h))
+                        .p_0()
+                        .font_family(ui_font_family())
+                        .text_size(px(font_px))
+                        .line_height(px(line_px))
+                        .text_color(text_ink)
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        )
+    }
+
     /// Renders a pure borderless 1:1 image capture sticker with zero title bar or frame chrome.
     fn render_frameless_capture_sticker(
         &self,
@@ -1020,12 +1083,22 @@ impl PinStickerView {
                     palette.text_secondary
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    if this.editing_text_id.is_some() {
+                        this.finish_sticker_text_editing(win, cx);
+                    }
                     let next = if this.annotations.tool == tool {
                         AnnotationTool::Select
                     } else {
                         tool
                     };
+                    if next == AnnotationTool::Text {
+                        cx.background_executor()
+                            .spawn(async {
+                                cbx_platform_shared::prewarm_cjk_fallback_font();
+                            })
+                            .detach();
+                    }
                     this.annotations.set_tool(next);
                     cx.notify();
                     cx.stop_propagation();
@@ -1129,6 +1202,9 @@ impl PinStickerView {
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, win, cx| {
+                    if this.editing_text_id.is_some() {
+                        this.finish_sticker_text_editing(win, cx);
+                    }
                     if this.annotations.undo() {
                         this.rebuild_transformed_gpu_image(win, cx);
                         cx.notify();
@@ -1154,6 +1230,9 @@ impl PinStickerView {
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, win, cx| {
+                    if this.editing_text_id.is_some() {
+                        this.finish_sticker_text_editing(win, cx);
+                    }
                     if this.annotations.redo() {
                         this.rebuild_transformed_gpu_image(win, cx);
                         cx.notify();

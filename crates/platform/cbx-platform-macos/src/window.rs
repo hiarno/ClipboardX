@@ -944,28 +944,6 @@ mod macos_impl {
             flush_ca_transaction();
         }
 
-        fn begin_atomic_window_transition(
-            &self,
-            phys_vis_x: i32,
-            phys_vis_y: i32,
-            phys_vis_w: i32,
-            phys_vis_h: i32,
-            flush_before_capture: bool,
-        ) -> bool {
-            let _ = (
-                phys_vis_x,
-                phys_vis_y,
-                phys_vis_w,
-                phys_vis_h,
-                flush_before_capture,
-            );
-            false
-        }
-
-        fn finish_atomic_window_transition(&self, wait_vsync: bool) {
-            let _ = wait_vsync;
-        }
-
         fn defers_screenshot_overlay_show(&self) -> bool {
             true
         }
@@ -989,6 +967,15 @@ mod macos_impl {
             phys_y: i32,
         ) -> bool {
             crate::ffi::overlay_window::move_window_visual_to(handle, phys_x, phys_y)
+        }
+
+        fn nudge_window_by_logical_delta(
+            &self,
+            handle: NativeWindowHandle,
+            dx_pts: f32,
+            dy_pts: f32,
+        ) -> bool {
+            crate::ffi::overlay_window::nudge_window_by_logical_delta(handle, dx_pts, dy_pts)
         }
 
         fn set_window_visible(&self, handle: NativeWindowHandle, visible: bool) -> bool {

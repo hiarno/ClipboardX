@@ -52,6 +52,7 @@ struct OverlayLaunchContext {
 /// Parameters for instantaneously opening a desktop pin sticker from a cropped screenshot region.
 pub(crate) struct ScreenshotPinRequest {
     pub(crate) selection: cbx_model::ScreenRect,
+    pub(crate) logical_origin: (f32, f32),
     pub(crate) logical_w: f32,
     pub(crate) logical_h: f32,
     pub(crate) width_px: u32,
@@ -202,24 +203,16 @@ impl ShellController {
         let compositor = launch.compositor;
         let session_gen = launch.session_gen;
         let pending_count = Rc::clone(&launch.pending_count);
-        let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
-            frame.scale_factor
-        } else {
-            1.0
-        };
         let defer_show = self
             .runtime
             .platform
             .window_frame
             .defers_screenshot_overlay_show();
         let logical_bounds = Bounds::new(
-            point(
-                px(frame.bounds.0 as f32 / scale),
-                px(frame.bounds.1 as f32 / scale),
-            ),
+            point(px(frame.logical_x), px(frame.logical_y)),
             size(
-                px((frame.bounds.2.saturating_sub(frame.bounds.0) as f32 / scale).max(1.0)),
-                px((frame.bounds.3.saturating_sub(frame.bounds.1) as f32 / scale).max(1.0)),
+                px(frame.logical_width.max(1.0)),
+                px(frame.logical_height.max(1.0)),
             ),
         );
 
@@ -551,6 +544,7 @@ impl ShellController {
     ) -> u64 {
         let ScreenshotPinRequest {
             selection,
+            logical_origin,
             logical_w,
             logical_h,
             width_px,
@@ -606,8 +600,8 @@ impl ShellController {
         } else {
             1.0
         };
-        let origin_x = (selection.0 as f32 / scale) - PIN_WINDOW_MARGIN;
-        let origin_y = (selection.1 as f32 / scale) - PIN_WINDOW_MARGIN;
+        let origin_x = logical_origin.0 - PIN_WINDOW_MARGIN;
+        let origin_y = logical_origin.1 - PIN_WINDOW_MARGIN;
         let bounds = WindowBounds::Windowed(Bounds::new(
             point(px(origin_x), px(origin_y)),
             size(total_w, total_h),

@@ -107,6 +107,7 @@ fn out_of_bounds_marks_do_not_panic() {
                 text: "Clip".to_owned(),
                 color: AnnotationColor::BLUE,
                 font_size: 16.0,
+                max_width: None,
             },
         },
     ];
@@ -388,6 +389,7 @@ fn preview_excluding_omits_active_text_mark_to_avoid_double_rendering() {
             text: "Hello".to_owned(),
             color: AnnotationColor::RED,
             font_size: 20.0,
+            max_width: None,
         },
     };
     let with_text = composite_annotations_for_preview_excluding(
@@ -416,6 +418,7 @@ fn multiline_text_annotation_renders_second_line_below_first_line() {
             text: "Hello".to_owned(),
             color: AnnotationColor::RED,
             font_size: 20.0,
+            max_width: None,
         },
     };
     let multi = AnnotationItem {
@@ -425,6 +428,7 @@ fn multiline_text_annotation_renders_second_line_below_first_line() {
             text: "Hello\nWorld".to_owned(),
             color: AnnotationColor::RED,
             font_size: 20.0,
+            max_width: None,
         },
     };
     let out_single = composite_annotations_onto_bgra(w, h, &src, &[single]);

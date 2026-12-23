@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
@@ -704,63 +704,47 @@ pub(crate) fn execute_save_action(
         return;
     }
 
-    let (tx, rx) = mpsc::channel::<Result<CroppedPngResult, String>>();
-    let sink_encode_err = sink.clone();
-    let _ = spawn_tracked_task(
-        "cbx-screenshot-save-encode",
-        move || {
-            let _ = tx.send(crop_and_encode_selection(&frame, selection, &annotations));
-        },
-        move |err| {
-            sink_encode_err.push_toast(
-                crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
-            );
-        },
-    );
+    let encode_frame = Arc::clone(&frame);
+    let encode_annotations = annotations;
+    let encode_task = cx.background_executor().spawn(async move {
+        crop_and_encode_selection(&encode_frame, selection, &encode_annotations)
+    });
 
     let default_dir = runtime.backup_dir();
     let modal_guard = runtime.enter_modal_dialog();
     let path_rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
-    cx.spawn(async move |_cx| {
+    cx.spawn(async move |cx| {
         let _modal_guard = modal_guard;
         let Ok(Ok(Some(path))) = path_rx.await else {
             return;
         };
-        let encoded = match rx.recv() {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => {
+        let encoded = match encode_task.await {
+            Ok(res) => res,
+            Err(err) => {
                 sink.push_toast(crate::t!("screenshot.save_failed", error = err).into_owned());
                 return;
             }
-            Err(_) => return,
         };
-        let sink_write_err = sink.clone();
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&suggested)
             .to_owned();
-        let _ = spawn_tracked_task(
-            "cbx-screenshot-save-write",
-            move || match cbx_engine::write_bytes_atomic(&path, &encoded.png_bytes) {
-                Ok(()) => {
-                    sink.push_toast(
-                        crate::t!("screenshot.saved_toast", name = file_name).into_owned(),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "screenshot dialog save failed");
-                    sink.push_toast(
-                        crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
-                    );
-                }
-            },
-            move |err| {
-                sink_write_err.push_toast(
+        let write_result = cx
+            .background_executor()
+            .spawn(async move { cbx_engine::write_bytes_atomic(&path, &encoded.png_bytes) })
+            .await;
+        match write_result {
+            Ok(()) => {
+                sink.push_toast(crate::t!("screenshot.saved_toast", name = file_name).into_owned());
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "screenshot dialog save failed");
+                sink.push_toast(
                     crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
                 );
-            },
-        );
+            }
+        }
     })
     .detach();
 }
@@ -777,7 +761,6 @@ pub(crate) fn execute_pin_action(
 ) {
     let engine = shell.runtime.engine.clone();
     let sink = shell.runtime.event_sink();
-    let sink_err = sink.clone();
     let sink_ui = shell.runtime.event_sink();
     let weak_shell = shell.weak_self.clone();
     let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
@@ -794,6 +777,10 @@ pub(crate) fn execute_pin_action(
         selection.y.saturating_sub(frame.bounds.1),
         selection.width,
         selection.height,
+    );
+    let logical_origin = (
+        frame.logical_x + local_rect.x as f32 / scale,
+        frame.logical_y + local_rect.y as f32 / scale,
     );
     let Some((width_px, height_px, cropped)) = crop_bgra_region(&frame, local_rect) else {
         sink.push_toast(
@@ -816,6 +803,7 @@ pub(crate) fn execute_pin_action(
     let sticker_id = shell.open_pin_sticker_from_screenshot(
         crate::shell::screenshot::ScreenshotPinRequest {
             selection: phys_rect,
+            logical_origin,
             logical_w,
             logical_h,
             width_px,
@@ -825,82 +813,51 @@ pub(crate) fn execute_pin_action(
         cx,
     );
 
-    let (tx, rx) = mpsc::channel::<Result<cbx_model::ClipItemId, String>>();
-    let _ = spawn_tracked_task(
-        "cbx-screenshot-pin",
-        move || {
-            let png_bytes = match encode_bgra_to_png_bytes(width_px, height_px, &bgra_for_ingest) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let _ = tx.send(Err(err.to_string()));
-                    return;
-                }
-            };
-            let event = CapturedClipboardEvent {
-                payload: ClipboardPayload::Image {
-                    png_bytes,
-                    width: width_px,
-                    height: height_px,
-                },
-                native_formats: Vec::new(),
-                source_app_name: Some("ClipboardX".to_owned()),
-                source_app_id: None,
-                source_window_title: None,
-                captured_at_ms: now_epoch_ms(),
-            };
-            match engine.ingest_event(event) {
-                Ok(Some(item_id)) => {
-                    sink.notify_ui(UiEvent::HistoryUpdated);
-                    let _ = tx.send(Ok(item_id));
-                }
-                Ok(None) => {
-                    let _ = tx.send(Err("screenshot clip was not persisted".to_owned()));
-                }
-                Err(err) => {
-                    let _ = tx.send(Err(err.to_string()));
-                }
+    let ingest_task = cx.background_executor().spawn(async move {
+        let png_bytes = encode_bgra_to_png_bytes(width_px, height_px, &bgra_for_ingest)
+            .map_err(|err| err.to_string())?;
+        let event = CapturedClipboardEvent {
+            payload: ClipboardPayload::Image {
+                png_bytes,
+                width: width_px,
+                height: height_px,
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("ClipboardX".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: now_epoch_ms(),
+        };
+        match engine.ingest_event(event) {
+            Ok(Some(item_id)) => {
+                sink.notify_ui(UiEvent::HistoryUpdated);
+                Ok(item_id)
             }
-        },
-        move |err| {
-            sink_err.push_toast(
-                crate::t!("screenshot.pin_failed", error = err.to_string()).into_owned(),
-            );
-        },
-    );
+            Ok(None) => Err("screenshot clip was not persisted".to_owned()),
+            Err(err) => Err(err.to_string()),
+        }
+    });
 
-    cx.spawn(async move |cx| {
-        loop {
-            match rx.try_recv() {
-                Ok(Ok(item_id)) => {
-                    for _ in 0..25 {
-                        let attached = cx.update(|cx| {
-                            weak_shell.upgrade().is_none_or(|ctrl| {
-                                ctrl.borrow_mut()
-                                    .attach_ingested_clip_to_sticker(sticker_id, item_id, cx)
-                            })
-                        });
-                        if attached {
-                            return;
-                        }
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(8))
-                            .await;
-                    }
+    cx.spawn(async move |cx| match ingest_task.await {
+        Ok(item_id) => {
+            for _ in 0..25 {
+                let attached = cx.update(|cx| {
+                    weak_shell.upgrade().is_none_or(|ctrl| {
+                        ctrl.borrow_mut()
+                            .attach_ingested_clip_to_sticker(sticker_id, item_id, cx)
+                    })
+                });
+                if attached {
                     return;
                 }
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "screenshot pin history ingest failed");
-                    sink_ui
-                        .push_toast(crate::t!("screenshot.pin_failed", error = err).into_owned());
-                    return;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(8))
-                        .await;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return,
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(8))
+                    .await;
             }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "screenshot pin history ingest failed");
+            sink_ui.push_toast(crate::t!("screenshot.pin_failed", error = err).into_owned());
         }
     })
     .detach();

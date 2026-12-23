@@ -10,6 +10,10 @@ pub struct CapturedDisplayFrame {
     pub display_id: u32,
     /// Global physical virtual-desktop rectangle `(left, top, right, bottom)` in pixels.
     pub bounds: ScreenRect,
+    /// Display top-left origin X coordinate in logical desktop points / DIPs.
+    pub logical_x: f32,
+    /// Display top-left origin Y coordinate in logical desktop points / DIPs.
+    pub logical_y: f32,
     /// Logical display width in points / DIPs.
     pub logical_width: f32,
     /// Logical display height in points / DIPs.
@@ -246,6 +250,8 @@ mod tests {
         let valid = CapturedDisplayFrame {
             display_id: 1,
             bounds: (0, 0, 4, 2),
+            logical_x: 0.0,
+            logical_y: 0.0,
             logical_width: 2.0,
             logical_height: 1.0,
             scale_factor: 2.0,

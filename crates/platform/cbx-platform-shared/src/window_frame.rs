@@ -204,6 +204,17 @@ pub trait WindowFrameBackend: Send + Sync {
         false
     }
 
+    /// Nudges an arbitrary native window handle by `(dx_pts, dy_pts)` in logical points relative
+    /// to its current OS frame origin (avoiding cross-DPI physical coordinate round-trip drift).
+    fn nudge_window_by_logical_delta(
+        &self,
+        _handle: NativeWindowHandle,
+        _dx_pts: f32,
+        _dy_pts: f32,
+    ) -> bool {
+        false
+    }
+
     /// Shows or hides an arbitrary native window handle without destroying its surface.
     fn set_window_visible(&self, _handle: NativeWindowHandle, _visible: bool) -> bool {
         false
