@@ -951,8 +951,6 @@ impl PinStickerView {
         let font_px = (font_size * scale_y).clamp(10.0, 48.0);
         let line_px = (font_px * 1.35).max(font_px + 4.0);
         let box_w = (draw_w * 0.72).clamp(112.0, draw_w.max(112.0));
-        let box_x =
-            (rel_ox + pos.x * scale_x - 4.0).clamp(rel_ox, (rel_ox + draw_w - box_w).max(rel_ox));
         let box_y = (rel_oy + pos.y * scale_y - 3.0)
             .clamp(rel_oy, (rel_oy + draw_h - (line_px + 12.0)).max(rel_oy));
         let box_bg = if color == AnnotationColor::WHITE {
@@ -962,8 +960,18 @@ impl PinStickerView {
         };
         let text_ink = gpui_kit::rgb(color.to_hex_u32());
         let val = input.read(cx).value();
-        let visual_lines = val.split('\n').count().max(1);
-        let text_h = visual_lines as f32 * line_px + 8.0;
+        let (computed_w, text_h, _) =
+            crate::shell::screenshot::actions::compute_virtual_text_box_metrics(
+                &val,
+                font_px,
+                line_px,
+                box_w.min(112.0),
+                box_w,
+                4.0,
+            );
+        let eff_box_w = computed_w.max(box_w.min(112.0)).min(draw_w.max(112.0));
+        let box_x = (rel_ox + pos.x * scale_x - 4.0)
+            .clamp(rel_ox, (rel_ox + draw_w - eff_box_w).max(rel_ox));
         Some(
             div()
                 .id("pin-sticker-text-input-box")
@@ -971,7 +979,7 @@ impl PinStickerView {
                 .absolute()
                 .left(px(box_x))
                 .top(px(box_y))
-                .w(px(box_w))
+                .w(px(eff_box_w))
                 .p(px(4.0))
                 .rounded(px(5.0))
                 .bg(box_bg)
@@ -1125,8 +1133,9 @@ impl PinStickerView {
             .border_1()
             .border_color(palette.divider_subtle)
             .shadow(pin_sticker_shadows(palette.is_dark))
+            .overflow_x_scroll()
             .flex()
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
             .gap(px(2.5))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -1165,7 +1174,13 @@ impl PinStickerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, win, cx| {
                         this.annotations.set_color(color);
-                        if this.annotations.update_selected_color(color) {
+                        if let Some(id) = this.editing_text_id {
+                            let fs = this.annotations.font_size;
+                            this.annotations.update_text_style_by_id(id, color, fs);
+                            if let Some(ref input) = this.annotation_text_input {
+                                crate::focus_driver::focus_textarea(input, None, win, cx);
+                            }
+                        } else if this.annotations.update_selected_color(color) {
                             this.rebuild_transformed_gpu_image(win, cx);
                         }
                         cx.notify();

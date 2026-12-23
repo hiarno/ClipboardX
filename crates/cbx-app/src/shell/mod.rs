@@ -95,6 +95,7 @@ pub(super) enum ShellAction {
     ContextPopupDismissed,
     ColorLoupeFinished(crate::shell::color_loupe::ColorLoupeOutcome),
     ScreenshotFinished(crate::shell::screenshot::ScreenshotOutcome),
+    ScreenshotSelectionStarted(u32),
 }
 
 /// Coordinates the single resident borderless floating window, custom shadow hit-test passthrough,
@@ -129,6 +130,7 @@ pub struct ShellController {
     pub(super) screenshot_opening: bool,
     pub(super) screenshot_session_gen: Rc<Cell<u64>>,
     pub(super) delayed_screenshot_gen: Rc<Cell<u64>>,
+    pub(super) screenshot_prev_foreground: Option<cbx_model::ForegroundWindowToken>,
     pub(super) stickers_hidden: bool,
     pub(super) hover_preview_window: Option<(AnyWindowHandle, Entity<HoverPreviewPopupView>)>,
     pub(super) hover_preview_native_handle: Option<NativeWindowHandle>,
@@ -245,6 +247,7 @@ impl ShellController {
             screenshot_opening: false,
             screenshot_session_gen: Rc::new(Cell::new(0)),
             delayed_screenshot_gen: Rc::new(Cell::new(0)),
+            screenshot_prev_foreground: None,
             stickers_hidden: false,
             hover_preview_window: None,
             hover_preview_native_handle: None,
@@ -1163,6 +1166,9 @@ impl ShellController {
                 }
                 ShellAction::ScreenshotFinished(outcome) => {
                     self.handle_screenshot_outcome(outcome, cx);
+                }
+                ShellAction::ScreenshotSelectionStarted(display_id) => {
+                    self.clear_sibling_screenshot_selections(display_id, cx);
                 }
                 ShellAction::CapsuleExpandFull => {
                     self.close_hover_preview(cx);

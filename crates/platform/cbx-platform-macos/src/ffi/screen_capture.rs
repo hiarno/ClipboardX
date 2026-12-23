@@ -22,8 +22,12 @@ pub(crate) fn should_reuse_sck_cache(
     active_display_ids: &[u32],
     cached_sticker_ids: &[u64],
     active_sticker_ids: &[u64],
+    exclude_own_windows: bool,
+    cached_has_own_app: bool,
 ) -> bool {
-    cached_display_ids == active_display_ids && cached_sticker_ids == active_sticker_ids
+    (!exclude_own_windows || cached_has_own_app)
+        && cached_display_ids == active_display_ids
+        && cached_sticker_ids == active_sticker_ids
 }
 
 /// Selected native macOS screen-capture backend strategy.
@@ -251,6 +255,7 @@ mod native {
         content: ObjcOwnedGuard,
         display_ids: Vec<u32>,
         pin_sticker_window_ids: Vec<u64>,
+        has_own_app: bool,
         fetched_at: Instant,
     }
 
@@ -882,9 +887,34 @@ mod native {
         *guard = None;
     }
 
+    fn sck_content_contains_pid(content: &ObjcOwnedGuard, target_pid: i32) -> bool {
+        if target_pid <= 0 {
+            return false;
+        }
+        // SAFETY: Scans `SCShareableContent.applications` for a matching `processID`.
+        unsafe {
+            let apps = msg_ptr0(content.as_ptr(), sel(c"applications"));
+            if apps.is_null() {
+                return false;
+            }
+            let count = msg_usize0(apps, sel(c"count"));
+            let obj_at = sel(c"objectAtIndex:");
+            let pid_sel = sel(c"processID");
+            for i in 0..count {
+                let app = msg_ptr1_usize(apps, obj_at, i);
+                if !app.is_null() && msg_i32_0(app, pid_sel) == target_pid {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
     fn fetch_shareable_content_cached(
         active_display_ids: &[u32],
         pin_sticker_ids: &[u64],
+        own_pid: i32,
+        exclude_own_windows: bool,
     ) -> (Option<ObjcOwnedGuard>, bool) {
         {
             let guard = match sck_content_cache().lock() {
@@ -898,6 +928,8 @@ mod native {
                     active_display_ids,
                     &cached.pin_sticker_window_ids,
                     pin_sticker_ids,
+                    exclude_own_windows,
+                    cached.has_own_app,
                 )
                 && let Some(retained) = ObjcOwnedGuard::retain(cached.content.as_ptr())
             {
@@ -908,9 +940,14 @@ mod native {
         let Some(fresh) = fetch_shareable_content() else {
             return (None, false);
         };
+        let has_own_app = sck_content_contains_pid(&fresh, own_pid);
         let all_stickers_present = pin_sticker_ids.is_empty()
             || collect_sck_excepting_windows(&fresh, pin_sticker_ids).1 == pin_sticker_ids.len();
-        if all_stickers_present && let Some(for_cache) = ObjcOwnedGuard::retain(fresh.as_ptr()) {
+        let can_cache_own_app = !exclude_own_windows || own_pid <= 0 || has_own_app;
+        if all_stickers_present
+            && can_cache_own_app
+            && let Some(for_cache) = ObjcOwnedGuard::retain(fresh.as_ptr())
+        {
             let mut guard = match sck_content_cache().lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -919,6 +956,7 @@ mod native {
                 content: for_cache,
                 display_ids: active_display_ids.to_vec(),
                 pin_sticker_window_ids: pin_sticker_ids.to_vec(),
+                has_own_app,
                 fetched_at: Instant::now(),
             });
         }
@@ -1085,17 +1123,21 @@ mod native {
             return Vec::new();
         }
 
+        let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
         let strategy = select_capture_strategy(is_sc_screenshot_manager_available());
         let active_display_ids: Vec<u32> = targets.iter().map(|t| t.display_id).collect();
         let pin_sticker_ids = appkit::visible_pin_sticker_window_ids();
         let (sck_content, used_cached_sck) = if strategy == ScreenCaptureStrategy::ScreenCaptureKit
         {
-            fetch_shareable_content_cached(&active_display_ids, &pin_sticker_ids)
+            fetch_shareable_content_cached(
+                &active_display_ids,
+                &pin_sticker_ids,
+                own_pid,
+                exclude_own_windows,
+            )
         } else {
             (None, false)
         };
-
-        let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
         // SAFETY: Builds autoreleased `NSArray` instances for `SCContentFilter` exclusions when
         // ScreenCaptureKit content is available, excepting visible pin stickers.
         let (excluded_apps, excepting_windows) = unsafe {

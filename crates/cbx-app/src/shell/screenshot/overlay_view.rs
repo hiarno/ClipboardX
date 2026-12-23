@@ -13,9 +13,7 @@ use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationPoint, AnnotationTool, CapturedDisplayFrame,
     RgbColor, ScreenPixelGrid, ScreenWindowRect, ScreenshotAction, SelectionRect,
 };
-use cbx_platform_shared::{
-    CachedAnnotationCompositor, PreviewRenderRequest, prewarm_cjk_fallback_font,
-};
+use cbx_platform_shared::{CachedAnnotationCompositor, prewarm_cjk_fallback_font};
 use cbx_shell_fsm::{
     AnnotationFsm, ScreenshotEffect, ScreenshotFsm, ScreenshotInput, ScreenshotState,
     SelectionDragOp,
@@ -103,14 +101,7 @@ pub(crate) enum ScreenshotOutcome {
     Cancelled,
 }
 
-const ANNOTATION_DRAG_PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
 const TOOL_PREFS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
-
-fn selection_crop_source_key(r: SelectionRect) -> u64 {
-    let a = ((r.x as u32) as u64) << 32 | (r.y as u32) as u64;
-    let b = ((r.width) as u64) << 32 | (r.height) as u64;
-    a ^ b.rotate_left(17)
-}
 
 /// Active drag gesture repositioning the live virtual text input box inside the selection.
 #[derive(Debug, Clone, Copy)]
@@ -125,10 +116,10 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) frame: Arc<CapturedDisplayFrame>,
     gpu_image: Option<CachedGpuImage>,
-    annotated_preview: Option<CachedGpuImage>,
-    annotation_compositor: CachedAnnotationCompositor,
-    cached_crop: Option<(SelectionRect, u32, u32, Vec<u8>)>,
-    last_annotation_preview_at: Option<Instant>,
+    pub(super) annotated_preview: Option<CachedGpuImage>,
+    pub(super) annotation_compositor: CachedAnnotationCompositor,
+    pub(super) cached_crop: Option<(SelectionRect, u32, u32, f32, Vec<u8>)>,
+    pub(super) last_annotation_preview_at: Option<Instant>,
     tool_prefs_persist_gen: u64,
     tool_prefs_dirty: bool,
     pub(super) annotations: AnnotationFsm,
@@ -150,6 +141,7 @@ pub(crate) struct ScreenshotOverlayView {
     emitted: bool,
     pub(super) focus_handle: FocusHandle,
     on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
+    pub(super) on_selection_started: Option<Rc<dyn Fn(u32)>>,
 }
 
 impl Focusable for ScreenshotOverlayView {
@@ -297,6 +289,7 @@ impl ScreenshotOverlayView {
             emitted: false,
             focus_handle,
             on_outcome,
+            on_selection_started: None,
         }
     }
 
@@ -388,98 +381,6 @@ impl ScreenshotOverlayView {
             height_px: ch,
             bgra_bytes: cropped,
         })
-    }
-
-    /// Throttled preview update for high-frequency pointer drag (`~60fps` cap) while reusing the
-    /// cached committed-annotation base layer so prior heavy marks (mosaic/blur) are not re-rasterized.
-    pub(super) fn refresh_annotated_preview_throttled(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(last) = self.last_annotation_preview_at
-            && last.elapsed() < ANNOTATION_DRAG_PREVIEW_INTERVAL
-        {
-            return;
-        }
-        self.refresh_annotated_preview(window, cx);
-    }
-
-    pub(super) fn refresh_annotated_preview(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(sel) = self.fsm.active_selection() else {
-            return;
-        };
-        let has_visible_marks = self
-            .annotations
-            .items
-            .iter()
-            .any(|it| self.editing_text_id != Some(it.id))
-            || self
-                .annotations
-                .draft
-                .as_ref()
-                .is_some_and(|d| self.editing_text_id != Some(d.id));
-        if !has_visible_marks {
-            self.annotation_compositor.invalidate();
-            self.cached_crop = None;
-            if let Some(old) = self.annotated_preview.take() {
-                release_gpu_image(old, Some(window), cx);
-            }
-            return;
-        }
-        let local_rect = SelectionRect::new(
-            sel.x.saturating_sub(self.frame.bounds.0),
-            sel.y.saturating_sub(self.frame.bounds.1),
-            sel.width,
-            sel.height,
-        );
-        if self
-            .cached_crop
-            .as_ref()
-            .is_none_or(|(rect, _, _, _)| *rect != local_rect)
-        {
-            let Some((cw, ch, cropped)) = crop_bgra_from_slice(
-                self.frame.width_px,
-                self.frame.height_px,
-                self.frame_bgra_slice(),
-                local_rect,
-            ) else {
-                return;
-            };
-            self.cached_crop = Some((local_rect, cw, ch, cropped));
-        }
-        let Some((_, cw, ch, ref cropped)) = self.cached_crop else {
-            return;
-        };
-        let handle_scale = self.safe_scale();
-        let Some(composited) = self
-            .annotation_compositor
-            .render_preview(PreviewRenderRequest {
-                source_key: selection_crop_source_key(local_rect),
-                width: cw,
-                height: ch,
-                raw_bgra: cropped,
-                items: &self.annotations.items,
-                draft: self.annotations.draft.as_ref(),
-                moving_id: self.annotations.active_moving_item_id(),
-                selected_id: self.annotations.selected_id,
-                hidden_id: self.editing_text_id,
-                handle_scale,
-            })
-        else {
-            return;
-        };
-
-        self.last_annotation_preview_at = Some(Instant::now());
-        if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
-            && let Some(old) = self.annotated_preview.replace(next)
-        {
-            release_gpu_image(old, Some(window), cx);
-        }
     }
 
     fn compute_text_wrap_width_phys(&self, selection: SelectionRect, font_px: f32) -> f32 {
@@ -1204,7 +1105,11 @@ impl ScreenshotOverlayView {
         (self.on_outcome)(outcome);
     }
 
-    fn clear_selection_overlays(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn clear_selection_overlays(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.annotating_active = false;
         self.editing_text_id = None;
         self.text_box_drag = None;

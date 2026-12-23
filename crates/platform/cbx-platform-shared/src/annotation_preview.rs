@@ -5,7 +5,7 @@
 //! the static committed-layer pixmap so dragging vector marks, erasers, spotlights, or mosaic
 //! brushes avoids redundant full-frame BGRA conversions and re-rasterization.
 
-use cbx_model::{AnnotationItem, AnnotationKind, AnnotationRect};
+use cbx_model::{AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect};
 use tiny_skia::Pixmap;
 
 use crate::annotation_raster::{
@@ -14,6 +14,226 @@ use crate::annotation_raster::{
     premul_pixmap_to_bgra,
 };
 use crate::annotation_text::primary_embedded_font;
+
+/// Maximum longest edge (physical pixels) for real-time interactive annotation previews.
+/// Full-resolution source buffers are always used for final export/OCR/save.
+pub const INTERACTIVE_PREVIEW_MAX_EDGE: u32 = 2048;
+
+fn scale_point(pt: AnnotationPoint, scale: f32) -> AnnotationPoint {
+    AnnotationPoint::new(pt.x * scale, pt.y * scale)
+}
+
+fn scale_rect(rect: AnnotationRect, scale: f32) -> AnnotationRect {
+    AnnotationRect {
+        x: rect.x * scale,
+        y: rect.y * scale,
+        width: rect.width * scale,
+        height: rect.height * scale,
+    }
+}
+
+/// Scales an [`AnnotationItem`]'s coordinates, stroke widths, font size, and pixel-effect sizes
+/// uniformly by `scale` for rendering onto a downsampled interactive preview buffer.
+pub fn scale_annotation_item(item: &AnnotationItem, scale: f32) -> AnnotationItem {
+    if !scale.is_finite() || (scale - 1.0).abs() <= 0.001 {
+        return item.clone();
+    }
+    let s = scale.clamp(0.05, 8.0);
+    let kind = match &item.kind {
+        AnnotationKind::Rect {
+            rect,
+            color,
+            stroke_width,
+            glow_color,
+        } => AnnotationKind::Rect {
+            rect: scale_rect(*rect, s),
+            color: *color,
+            stroke_width: (stroke_width * s).max(1.0),
+            glow_color: *glow_color,
+        },
+        AnnotationKind::Ellipse {
+            rect,
+            color,
+            stroke_width,
+            glow_color,
+        } => AnnotationKind::Ellipse {
+            rect: scale_rect(*rect, s),
+            color: *color,
+            stroke_width: (stroke_width * s).max(1.0),
+            glow_color: *glow_color,
+        },
+        AnnotationKind::Arrow {
+            start,
+            end,
+            color,
+            stroke_width,
+            tapered,
+            glow_color,
+        } => AnnotationKind::Arrow {
+            start: scale_point(*start, s),
+            end: scale_point(*end, s),
+            color: *color,
+            stroke_width: (stroke_width * s).max(1.0),
+            tapered: *tapered,
+            glow_color: *glow_color,
+        },
+        AnnotationKind::NumberedArrow {
+            start,
+            end,
+            number,
+            color,
+            stroke_width,
+            badge_radius,
+            tapered,
+            glow_color,
+        } => AnnotationKind::NumberedArrow {
+            start: scale_point(*start, s),
+            end: scale_point(*end, s),
+            number: *number,
+            color: *color,
+            stroke_width: (stroke_width * s).max(1.0),
+            badge_radius: (badge_radius * s).max(4.0),
+            tapered: *tapered,
+            glow_color: *glow_color,
+        },
+        AnnotationKind::Freehand {
+            points,
+            color,
+            stroke_width,
+            highlighter,
+            glow_color,
+        } => AnnotationKind::Freehand {
+            points: points.iter().map(|&p| scale_point(p, s)).collect(),
+            color: *color,
+            stroke_width: (stroke_width * s).max(1.0),
+            highlighter: *highlighter,
+            glow_color: *glow_color,
+        },
+        AnnotationKind::Mosaic { rect, block_size } => AnnotationKind::Mosaic {
+            rect: scale_rect(*rect, s),
+            block_size: ((*block_size as f32 * s).round() as u32).max(2),
+        },
+        AnnotationKind::MosaicStroke {
+            points,
+            stroke_width,
+            block_size,
+        } => AnnotationKind::MosaicStroke {
+            points: points.iter().map(|&p| scale_point(p, s)).collect(),
+            stroke_width: (stroke_width * s).max(1.0),
+            block_size: ((*block_size as f32 * s).round() as u32).max(2),
+        },
+        AnnotationKind::Blur { rect, radius } => AnnotationKind::Blur {
+            rect: scale_rect(*rect, s),
+            radius: ((*radius as f32 * s).round() as u32).clamp(1, 24),
+        },
+        AnnotationKind::Text {
+            pos,
+            text,
+            color,
+            font_size,
+            max_width,
+        } => AnnotationKind::Text {
+            pos: scale_point(*pos, s),
+            text: text.clone(),
+            color: *color,
+            font_size: (font_size * s).max(8.0),
+            max_width: max_width.map(|mw| mw * s),
+        },
+        AnnotationKind::CounterBubble {
+            pos,
+            number,
+            color,
+            radius,
+            glow_color,
+        } => AnnotationKind::CounterBubble {
+            pos: scale_point(*pos, s),
+            number: *number,
+            color: *color,
+            radius: (radius * s).max(4.0),
+            glow_color: *glow_color,
+        },
+        AnnotationKind::Spotlight { rect, dim_alpha } => AnnotationKind::Spotlight {
+            rect: scale_rect(*rect, s),
+            dim_alpha: *dim_alpha,
+        },
+        AnnotationKind::EraserStroke {
+            points,
+            stroke_width,
+        } => AnnotationKind::EraserStroke {
+            points: points.iter().map(|&p| scale_point(p, s)).collect(),
+            stroke_width: (stroke_width * s).max(1.0),
+        },
+    };
+    AnnotationItem { id: item.id, kind }
+}
+
+/// Downsamples a tightly packed BGRA8888 buffer using fast `f32` bilinear interpolation when its
+/// longest edge exceeds `max_edge`, returning `(out_w, out_h, scale_factor, bgra_bytes)`.
+pub fn downsample_bgra_for_preview(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    max_edge: u32,
+) -> Option<(u32, u32, f32, Vec<u8>)> {
+    let sw = usize::try_from(width).ok()?;
+    let sh = usize::try_from(height).ok()?;
+    let expected = sw.checked_mul(sh)?.checked_mul(4)?;
+    if sw == 0 || sh == 0 || max_edge == 0 || bgra.len() < expected {
+        return None;
+    }
+    let src_max = width.max(height);
+    if src_max <= max_edge {
+        return Some((width, height, 1.0, bgra[..expected].to_vec()));
+    }
+    let scale = max_edge as f32 / src_max as f32;
+    let dst_w = ((width as f32 * scale).round() as u32).clamp(1, max_edge);
+    let dst_h = ((height as f32 * scale).round() as u32).clamp(1, max_edge);
+    let dw = usize::try_from(dst_w).ok()?;
+    let dh = usize::try_from(dst_h).ok()?;
+    let dst_len = dw.checked_mul(dh)?.checked_mul(4)?;
+    let mut out = vec![0u8; dst_len];
+
+    let x_ratio = sw as f32 / dw as f32;
+    let y_ratio = sh as f32 / dh as f32;
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    for dy in 0..dh {
+        let sy_f = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, max_y);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy1 = sy_f - y0 as f32;
+        let wy0 = 1.0 - wy1;
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        let dst_row = dy * dw;
+        for dx in 0..dw {
+            let sx_f = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, max_x);
+            let x0 = sx_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx1 = sx_f - x0 as f32;
+            let wx0 = 1.0 - wx1;
+
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let di = (dst_row + dx) * 4;
+            for c in 0..4 {
+                let v = bgra[i00 + c] as f32 * w00
+                    + bgra[i10 + c] as f32 * w10
+                    + bgra[i01 + c] as f32 * w01
+                    + bgra[i11 + c] as f32 * w11;
+                out[di + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some((dst_w, dst_h, dst_w as f32 / width as f32, out))
+}
 
 /// Input bundle passed to [`CachedAnnotationCompositor::render_preview`].
 pub struct PreviewRenderRequest<'a> {
@@ -38,6 +258,7 @@ pub struct CachedAnnotationCompositor {
     raw_pixmap: Option<Pixmap>,
     clean_spotlight_pixmap: Option<Pixmap>,
     base_pixmap: Option<Pixmap>,
+    work_pixmap: Option<Pixmap>,
     cached_spotlight_sig: Vec<(AnnotationRect, u8)>,
     cached_static_items: Vec<AnnotationItem>,
     cached_after_items: Vec<AnnotationItem>,
@@ -62,6 +283,7 @@ impl CachedAnnotationCompositor {
         self.raw_pixmap = None;
         self.clean_spotlight_pixmap = None;
         self.base_pixmap = None;
+        self.work_pixmap = None;
         self.cached_spotlight_sig.clear();
         self.cached_static_items.clear();
         self.cached_after_items.clear();
@@ -124,14 +346,16 @@ impl CachedAnnotationCompositor {
             spotlight_sig.push((rect, dim_alpha));
         }
 
-        let spotlight_changed =
-            self.clean_spotlight_pixmap.is_none() || self.cached_spotlight_sig != spotlight_sig;
+        let spotlight_changed = self.cached_spotlight_sig != spotlight_sig
+            || (!spotlight_sig.is_empty() && self.clean_spotlight_pixmap.is_none());
         if spotlight_changed {
-            let mut clean = self.raw_pixmap.as_ref()?.clone();
-            if !spotlight_sig.is_empty() {
+            if spotlight_sig.is_empty() {
+                self.clean_spotlight_pixmap = None;
+            } else {
+                let mut clean = self.raw_pixmap.as_ref()?.clone();
                 apply_spotlights_pixmap(&mut clean, &spotlight_sig);
+                self.clean_spotlight_pixmap = Some(clean);
             }
-            self.clean_spotlight_pixmap = Some(clean);
             self.cached_spotlight_sig = spotlight_sig;
             self.base_pixmap = None;
             self.clear_incremental_brush();
@@ -170,7 +394,10 @@ impl CachedAnnotationCompositor {
             && items_match(&self.cached_after_items, &after_items);
         let font = primary_embedded_font();
         if !base_valid {
-            let clean = self.clean_spotlight_pixmap.as_ref()?;
+            let clean = self
+                .clean_spotlight_pixmap
+                .as_ref()
+                .or(self.raw_pixmap.as_ref())?;
             let mut base = clean.clone();
             let owned_static: Vec<AnnotationItem> =
                 static_items.iter().map(|it| (*it).clone()).collect();
@@ -196,21 +423,34 @@ impl CachedAnnotationCompositor {
             return Some(out);
         }
 
-        // Step D2: General draft / moving-item / selection-handle path on a single premul pixmap.
+        // Step D2: General draft / moving-item / selection-handle path reusing `work_pixmap`.
         self.clear_incremental_brush();
-        let clean_ref = self.clean_spotlight_pixmap.as_ref()?;
+        let clean_ref = self
+            .clean_spotlight_pixmap
+            .as_ref()
+            .or(self.raw_pixmap.as_ref())?;
         let base_ref = self.base_pixmap.as_ref()?;
-        let mut work = base_ref.clone();
+        let reuse_work = self
+            .work_pixmap
+            .as_ref()
+            .is_some_and(|w| w.width() == req.width && w.height() == req.height);
+        let work = if reuse_work && let Some(existing) = self.work_pixmap.as_mut() {
+            existing.data_mut().copy_from_slice(base_ref.data());
+            existing
+        } else {
+            self.work_pixmap = Some(base_ref.clone());
+            self.work_pixmap.as_mut()?
+        };
         if let Some(active) = moving_item {
             apply_annotations_onto_pixmap(
-                &mut work,
+                work,
                 Some(clean_ref),
                 std::slice::from_ref(active),
                 font.as_ref(),
             );
             if !self.cached_after_items.is_empty() {
                 apply_annotations_onto_pixmap(
-                    &mut work,
+                    work,
                     Some(clean_ref),
                     &self.cached_after_items,
                     font.as_ref(),
@@ -221,7 +461,7 @@ impl CachedAnnotationCompositor {
             && !matches!(draft.kind, AnnotationKind::Spotlight { .. })
         {
             apply_annotations_onto_pixmap(
-                &mut work,
+                work,
                 Some(clean_ref),
                 std::slice::from_ref(draft),
                 font.as_ref(),
@@ -232,11 +472,11 @@ impl CachedAnnotationCompositor {
             && req.hidden_id != Some(sel_id)
             && let Some(sel_item) = req.items.iter().find(|it| it.id == sel_id)
         {
-            draw_selection_handles_on_pixmap(&mut work, sel_item, req.handle_scale);
+            draw_selection_handles_on_pixmap(work, sel_item, req.handle_scale);
         }
 
         let mut out = vec![0u8; expected];
-        premul_pixmap_to_bgra(&work, &mut out);
+        premul_pixmap_to_bgra(work, &mut out);
         Some(out)
     }
 
@@ -250,7 +490,10 @@ impl CachedAnnotationCompositor {
             AnnotationKind::EraserStroke { points, .. } => (points.len(), true),
             _ => return None,
         };
-        let clean_ref = self.clean_spotlight_pixmap.as_ref()?;
+        let clean_ref = self
+            .clean_spotlight_pixmap
+            .as_ref()
+            .or(self.raw_pixmap.as_ref())?;
         let base_ref = self.base_pixmap.as_ref()?;
         if self.inc_draft_id != Some(draft.id) || points_len < self.inc_point_count {
             self.inc_draft_id = Some(draft.id);
@@ -549,5 +792,85 @@ mod tests {
         assert_ne!(frame1, src);
         assert_ne!(frame2, frame1);
         assert_eq!(frame2.len(), src.len());
+    }
+
+    #[test]
+    fn scale_annotation_item_and_downsample_preview_preserve_geometry() {
+        let src = vec![0x80u8; 400 * 200 * 4];
+        let (dw, dh, scale, down) = downsample_bgra_for_preview(400, 200, &src, 200).unwrap();
+        assert_eq!((dw, dh), (200, 100));
+        assert!((scale - 0.5).abs() < 0.01);
+        assert_eq!(down.len(), 200 * 100 * 4);
+
+        let item = AnnotationItem {
+            id: 7,
+            kind: AnnotationKind::Text {
+                pos: AnnotationPoint::new(100.0, 40.0),
+                text: "Hello".to_owned(),
+                color: AnnotationColor::RED,
+                font_size: 24.0,
+                max_width: Some(200.0),
+            },
+        };
+        let scaled = scale_annotation_item(&item, 0.5);
+        match scaled.kind {
+            AnnotationKind::Text {
+                pos,
+                font_size,
+                max_width,
+                ..
+            } => {
+                assert_eq!(pos, AnnotationPoint::new(50.0, 20.0));
+                assert_eq!(font_size, 12.0);
+                assert_eq!(max_width, Some(100.0));
+            }
+            _ => panic!("expected Text annotation"),
+        }
+
+        let rect_item = AnnotationItem {
+            id: 8,
+            kind: AnnotationKind::Mosaic {
+                rect: AnnotationRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 80.0,
+                },
+                block_size: 16,
+            },
+        };
+        match scale_annotation_item(&rect_item, 0.5).kind {
+            AnnotationKind::Mosaic { rect, block_size } => {
+                assert_eq!(rect.x, 5.0);
+                assert_eq!(rect.width, 50.0);
+                assert_eq!(block_size, 8);
+            }
+            _ => panic!("expected Mosaic annotation"),
+        }
+    }
+
+    #[test]
+    fn preview_without_spotlight_skips_clean_spotlight_clone() {
+        let w = 16u32;
+        let h = 16u32;
+        let src = vec![200u8; (w * h * 4) as usize];
+        let mut compositor = CachedAnnotationCompositor::new();
+        let out = compositor
+            .render_preview(PreviewRenderRequest {
+                source_key: 11,
+                width: w,
+                height: h,
+                raw_bgra: &src,
+                items: &[],
+                draft: None,
+                moving_id: None,
+                selected_id: None,
+                hidden_id: None,
+                handle_scale: 1.0,
+            })
+            .unwrap();
+        assert_eq!(out.len(), src.len());
+        assert!(compositor.clean_spotlight_pixmap.is_none());
+        assert!(compositor.work_pixmap.is_some());
     }
 }

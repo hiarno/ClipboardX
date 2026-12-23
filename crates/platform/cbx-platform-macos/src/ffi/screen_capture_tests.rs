@@ -145,8 +145,31 @@ fn filter_and_map_cg_windows_drops_non_zero_layer_tiny_and_own_pid_and_preserves
     assert_eq!(kept.len(), 3);
     assert_eq!(kept[0].window_id, 99);
     assert_eq!(kept[0].bounds, (220, 120, 420, 320));
-    assert!(should_reuse_sck_cache(&[1], &[1], &[99], &[99]));
-    assert!(!should_reuse_sck_cache(&[1], &[1], &[99], &[99, 100]));
+    assert!(should_reuse_sck_cache(&[1], &[1], &[99], &[99], true, true));
+    assert!(!should_reuse_sck_cache(
+        &[1],
+        &[1],
+        &[99],
+        &[99],
+        true,
+        false
+    ));
+    assert!(should_reuse_sck_cache(
+        &[1],
+        &[1],
+        &[99],
+        &[99],
+        false,
+        false
+    ));
+    assert!(!should_reuse_sck_cache(
+        &[1],
+        &[1],
+        &[99],
+        &[99, 100],
+        true,
+        true
+    ));
 
     // When exclude_own_windows = false, own PID window is preserved at z_order 0.
     let included = filter_and_map_cg_windows(&raw, &space, own_pid, false, &[]);

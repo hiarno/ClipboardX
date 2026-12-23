@@ -112,77 +112,108 @@ impl ShellController {
         self.close_external_context_menu(cx);
         self.close_tray_menu(cx);
 
-        let display = Arc::clone(&self.runtime.platform.display);
-        let (mut frames, window_rects) = std::thread::scope(|scope| {
-            let rects_handle = scope.spawn(|| display.visible_window_rects(true));
-            let captured = display.capture_all_displays(true);
-            let rects = rects_handle.join().unwrap_or_default();
-            (captured, rects)
-        });
-        if frames.is_empty() {
-            tracing::warn!("capture_all_displays returned zero frames");
-            self.runtime
-                .push_toast(crate::t!("screenshot.capture_empty_toast").into_owned());
-            return;
-        }
-
+        self.screenshot_prev_foreground = self
+            .runtime
+            .platform
+            .window_focus
+            .capture_foreground_window();
         self.screenshot_opening = true;
         let session_gen = self.screenshot_session_gen.get().wrapping_add(1);
         self.screenshot_session_gen.set(session_gen);
-        let pending_count = Rc::new(Cell::new(frames.len()));
-
         ensure_embedded_fonts_registered(cx);
         let compositor = cx.compositor_name();
-        let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
-        let focus_idx = cursor_pos
-            .and_then(|pt| {
-                frames.iter().position(|f| {
-                    pt.0 >= f.bounds.0
-                        && pt.0 < f.bounds.2
-                        && pt.1 >= f.bounds.1
-                        && pt.1 < f.bounds.3
+        let display = Arc::clone(&self.runtime.platform.display);
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let (mut frames, window_rects, cursor_pos) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (captured, rects) = std::thread::scope(|scope| {
+                        let rects_handle = scope.spawn(|| display.visible_window_rects(true));
+                        let captured = display.capture_all_displays(true);
+                        let rects = rects_handle.join().unwrap_or_default();
+                        (captured, rects)
+                    });
+                    let cursor = display.cursor_screen_pos();
+                    (captured, rects, cursor)
                 })
-            })
-            .unwrap_or(0);
-        if focus_idx > 0 && focus_idx < frames.len() {
-            frames.swap(0, focus_idx);
-        }
-
-        let launch = OverlayLaunchContext {
-            window_rects,
-            compositor,
-            session_gen,
-            pending_count,
-        };
-        let mut frame_iter = frames.into_iter();
-        if let Some(primary_frame) = frame_iter.next() {
-            self.open_single_display_overlay(primary_frame, &launch, true, cx);
-        }
-        let secondary_frames: Vec<CapturedDisplayFrame> = frame_iter.collect();
-        if !secondary_frames.is_empty() {
-            let weak_ctrl = self.weak_self.clone();
-            let deferred_launch = launch.clone();
-            cx.defer(move |cx| {
+                .await;
+            cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     return;
                 };
                 let mut shell = ctrl.borrow_mut();
-                if shell.screenshot_session_gen.get() != deferred_launch.session_gen {
-                    let remaining = deferred_launch
-                        .pending_count
-                        .get()
-                        .saturating_sub(secondary_frames.len());
-                    deferred_launch.pending_count.set(remaining);
-                    if remaining == 0 {
-                        shell.screenshot_opening = false;
-                    }
+                if shell.screenshot_session_gen.get() != session_gen {
                     return;
                 }
-                for raw_frame in secondary_frames {
-                    shell.open_single_display_overlay(raw_frame, &deferred_launch, false, cx);
+                if frames.is_empty() {
+                    shell.screenshot_opening = false;
+                    shell.screenshot_prev_foreground = None;
+                    tracing::warn!("capture_all_displays returned zero frames");
+                    shell
+                        .runtime
+                        .push_toast(crate::t!("screenshot.capture_empty_toast").into_owned());
+                    return;
+                }
+
+                let pending_count = Rc::new(Cell::new(frames.len()));
+                let focus_idx = cursor_pos
+                    .and_then(|pt| {
+                        frames.iter().position(|f| {
+                            pt.0 >= f.bounds.0
+                                && pt.0 < f.bounds.2
+                                && pt.1 >= f.bounds.1
+                                && pt.1 < f.bounds.3
+                        })
+                    })
+                    .unwrap_or(0);
+                if focus_idx > 0 && focus_idx < frames.len() {
+                    frames.swap(0, focus_idx);
+                }
+
+                let launch = OverlayLaunchContext {
+                    window_rects,
+                    compositor,
+                    session_gen,
+                    pending_count,
+                };
+                let mut frame_iter = frames.into_iter();
+                if let Some(primary_frame) = frame_iter.next() {
+                    shell.open_single_display_overlay(primary_frame, &launch, true, cx);
+                }
+                let secondary_frames: Vec<CapturedDisplayFrame> = frame_iter.collect();
+                if !secondary_frames.is_empty() {
+                    let weak_inner = shell.weak_self.clone();
+                    let deferred_launch = launch.clone();
+                    cx.defer(move |cx| {
+                        let Some(ctrl) = weak_inner.upgrade() else {
+                            return;
+                        };
+                        let mut shell = ctrl.borrow_mut();
+                        if shell.screenshot_session_gen.get() != deferred_launch.session_gen {
+                            let remaining = deferred_launch
+                                .pending_count
+                                .get()
+                                .saturating_sub(secondary_frames.len());
+                            deferred_launch.pending_count.set(remaining);
+                            if remaining == 0 {
+                                shell.screenshot_opening = false;
+                            }
+                            return;
+                        }
+                        for raw_frame in secondary_frames {
+                            shell.open_single_display_overlay(
+                                raw_frame,
+                                &deferred_launch,
+                                false,
+                                cx,
+                            );
+                        }
+                    });
                 }
             });
-        }
+        })
+        .detach();
     }
 
     fn open_single_display_overlay(
@@ -234,7 +265,9 @@ impl ShellController {
         let runtime = Rc::clone(&self.runtime);
         let platform = Arc::clone(&self.runtime.platform);
         let action_tx = self.action_tx.clone();
+        let action_tx_sel = self.action_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
+        let wake_sel = Rc::clone(&self.wake_drain);
         let frame_bounds = frame.bounds;
         let built_view_slot: Rc<RefCell<Option<Entity<ScreenshotOverlayView>>>> =
             Rc::new(RefCell::new(None));
@@ -249,8 +282,12 @@ impl ShellController {
                 let _ = action_tx.send(ShellAction::ScreenshotFinished(outcome));
                 wake();
             });
+            let on_selection_started: Rc<dyn Fn(u32)> = Rc::new(move |display_id| {
+                let _ = action_tx_sel.send(ShellAction::ScreenshotSelectionStarted(display_id));
+                wake_sel();
+            });
             let view = cx.new(|cx| {
-                ScreenshotOverlayView::new_with_gpu_image(
+                let mut ov = ScreenshotOverlayView::new_with_gpu_image(
                     runtime,
                     frame,
                     gpu_image,
@@ -258,7 +295,9 @@ impl ShellController {
                     on_outcome,
                     window,
                     cx,
-                )
+                );
+                ov.set_on_selection_started(on_selection_started);
+                ov
             });
             *built_view_writer.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, 0.0, window, cx)
@@ -412,12 +451,46 @@ impl ShellController {
         .detach();
     }
 
+    /// Clears selection state on every screenshot overlay except `active_display_id` so
+    /// multi-display capture sessions maintain at most one active selection.
+    pub(crate) fn clear_sibling_screenshot_selections(
+        &mut self,
+        active_display_id: u32,
+        cx: &mut App,
+    ) {
+        for overlay in &self.screenshot_overlays {
+            let view = overlay.view.clone();
+            let _ = overlay.handle.update(cx, |_, window, cx| {
+                view.update(cx, |ov, cx| {
+                    if ov.frame.display_id != active_display_id {
+                        ov.reset_selection_from_sibling(window, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    fn restore_focus_after_screenshot(&mut self, cx: &mut App) {
+        let prev_fg = self.screenshot_prev_foreground.take();
+        let platform = Arc::clone(&self.runtime.platform);
+        cx.spawn(async move |_| {
+            platform.window_frame.relinquish_screenshot_overlay_focus();
+            if let Some(token) = prev_fg {
+                let _ = platform.window_focus.restore_foreground_window(token);
+            }
+        })
+        .detach();
+    }
+
     /// Handles the terminal outcome from any per-display screenshot overlay.
     pub(crate) fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, cx: &mut App) {
         self.close_all_screenshot_overlays(cx);
         match outcome {
-            ScreenshotOutcome::Cancelled => {}
+            ScreenshotOutcome::Cancelled => {
+                self.restore_focus_after_screenshot(cx);
+            }
             ScreenshotOutcome::DelayRecapture { delay_secs } => {
+                self.screenshot_prev_foreground = None;
                 self.start_delayed_screenshot_session(delay_secs, cx);
             }
             ScreenshotOutcome::ColorPicked { text } => {
@@ -434,6 +507,7 @@ impl ShellController {
                         crate::t!("screenshot.color_copied_toast", color = text).into_owned(),
                     );
                 }
+                self.restore_focus_after_screenshot(cx);
             }
             ScreenshotOutcome::Commit {
                 action,
@@ -443,17 +517,34 @@ impl ShellController {
             } => match action {
                 ScreenshotAction::Copy => {
                     execute_copy_action(&self.runtime, frame, selection, annotations);
+                    self.restore_focus_after_screenshot(cx);
                 }
                 ScreenshotAction::Ocr => {
                     execute_ocr_action(&self.runtime, frame, selection, annotations);
+                    self.restore_focus_after_screenshot(cx);
                 }
                 ScreenshotAction::Save => {
+                    let has_direct_dir = self
+                        .runtime
+                        .snapshot_config()
+                        .portable
+                        .screenshot_save_dir
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
                     execute_save_action(&self.runtime, frame, selection, annotations, cx);
+                    if has_direct_dir {
+                        self.restore_focus_after_screenshot(cx);
+                    } else {
+                        self.screenshot_prev_foreground = None;
+                    }
                 }
                 ScreenshotAction::Pin => {
+                    self.screenshot_prev_foreground = None;
                     execute_pin_action(self, frame, selection, annotations, cx);
                 }
-                ScreenshotAction::Cancel => {}
+                ScreenshotAction::Cancel => {
+                    self.restore_focus_after_screenshot(cx);
+                }
             },
         }
     }
@@ -498,7 +589,9 @@ impl ShellController {
             } else {
                 let view = view.clone();
                 let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));
+                    view.update(cx, |v, cx| {
+                        v.release_gpu_resources_for_hide(Some(window), cx)
+                    });
                 });
                 if let Some(h) = *native {
                     self.runtime
@@ -693,12 +786,17 @@ impl ShellController {
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
                         if let Some(h) = opened_native {
-                            let margin_phys = (PIN_WINDOW_MARGIN * scale).round() as i32;
-                            let _ = platform.window_frame.move_window_visual_to(
-                                h,
-                                selection.0.saturating_sub(margin_phys),
-                                selection.1.saturating_sub(margin_phys),
-                            );
+                            let moved_logical = platform
+                                .window_frame
+                                .move_window_logical_origin_to(h, origin_x, origin_y);
+                            if !moved_logical {
+                                let margin_phys = (PIN_WINDOW_MARGIN * scale).round() as i32;
+                                let _ = platform.window_frame.move_window_visual_to(
+                                    h,
+                                    selection.0.saturating_sub(margin_phys),
+                                    selection.1.saturating_sub(margin_phys),
+                                );
+                            }
                         }
                         shell
                             .pin_stickers

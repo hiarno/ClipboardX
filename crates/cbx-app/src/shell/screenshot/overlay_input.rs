@@ -18,17 +18,42 @@ use crate::shell::screenshot::overlay_view::{
 };
 
 impl ScreenshotOverlayView {
+    pub(crate) fn set_on_selection_started(&mut self, cb: std::rc::Rc<dyn Fn(u32)>) {
+        self.on_selection_started = Some(cb);
+    }
+
+    pub(crate) fn reset_selection_from_sibling(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if matches!(self.fsm.state(), ScreenshotState::Selected { .. }) {
+            let _ = self.fsm.transition(ScreenshotInput::StartSession {
+                display_bounds: self.frame.bounds,
+            });
+            self.clear_selection_overlays(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn handle_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.editing_text_id.is_none()
-            && !self.ocr_panel.is_open()
-            && !self.focus_handle.is_focused(window)
-        {
-            focus_raw_handle(&self.focus_handle, window, cx);
+        if self.editing_text_id.is_none() && !self.ocr_panel.is_open() {
+            if !window.is_window_active()
+                && let Some(native) = crate::platform_bridge::extract_native_window_handle(window)
+            {
+                self.runtime
+                    .platform
+                    .window_frame
+                    .focus_screenshot_overlay_window(native);
+            }
+            if !self.focus_handle.is_focused(window) {
+                focus_raw_handle(&self.focus_handle, window, cx);
+            }
         }
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
@@ -222,6 +247,14 @@ impl ScreenshotOverlayView {
         if ev.click_count >= 2 {
             self.apply_fsm_input(ScreenshotInput::DoubleClick { pos }, window, cx);
             return;
+        }
+        if let Some(ref cb) = self.on_selection_started
+            && matches!(
+                self.fsm.state(),
+                ScreenshotState::HoverSnap { .. } | ScreenshotState::Idle
+            )
+        {
+            cb(self.frame.display_id);
         }
         self.apply_fsm_input(
             ScreenshotInput::PointerDown {

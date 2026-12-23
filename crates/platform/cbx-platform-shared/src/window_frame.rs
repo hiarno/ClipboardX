@@ -189,6 +189,14 @@ pub trait WindowFrameBackend: Send + Sync {
     ) {
     }
 
+    /// Promotes a screenshot overlay window to key-window focus when the pointer moves across
+    /// displays so single-key shortcuts continue targeting the display under the cursor.
+    fn focus_screenshot_overlay_window(&self, _handle: NativeWindowHandle) {}
+
+    /// Relinquishes screenshot overlay key-window focus and deactivates the app when a capture
+    /// session exits without opening a new sticker or modal save dialog.
+    fn relinquish_screenshot_overlay_focus(&self) {}
+
     /// Toggles OS pointer click-through on an arbitrary native window handle (e.g. pinned stickers).
     fn set_window_click_through(&self, _handle: NativeWindowHandle, _enabled: bool) -> bool {
         false
@@ -200,6 +208,18 @@ pub trait WindowFrameBackend: Send + Sync {
         _handle: NativeWindowHandle,
         _phys_x: i32,
         _phys_y: i32,
+    ) -> bool {
+        false
+    }
+
+    /// Moves an arbitrary native window handle's outer top-left origin directly to global
+    /// logical coordinates `(logical_x, logical_y)` without physical-pixel round-tripping across
+    /// heterogeneous DPI monitor boundaries.
+    fn move_window_logical_origin_to(
+        &self,
+        _handle: NativeWindowHandle,
+        _logical_x: f32,
+        _logical_y: f32,
     ) -> bool {
         false
     }

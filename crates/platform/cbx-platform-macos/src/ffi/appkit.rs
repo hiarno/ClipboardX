@@ -640,14 +640,15 @@ fn primary_display_height_pts() -> f64 {
     }
 }
 
-/// Snapshots `(primary_height_pts, CocoaMultiDisplaySpace)` across all active `NSScreen` displays.
-pub(crate) fn snapshot_display_space() -> (f64, CocoaMultiDisplaySpace) {
+static LAST_DISPLAY_SPACE: Mutex<Option<(f64, CocoaMultiDisplaySpace)>> = Mutex::new(None);
+
+fn snapshot_display_space_on_main_thread() -> (f64, CocoaMultiDisplaySpace) {
     let _pool = AutoreleasePool::new();
     let mut primary_h = primary_display_height_pts();
     let mut raw_screens = Vec::new();
 
     // SAFETY: Enumerates `[NSScreen screens]` and reads `frame`, `visibleFrame`, and
-    // `backingScaleFactor` for each screen within an active autorelease pool.
+    // `backingScaleFactor` for each screen on AppKit's main thread within an active autorelease pool.
     unsafe {
         let screens = msg_ptr0(cls(c"NSScreen"), sel(c"screens"));
         let count = msg_usize0(screens, sel(c"count"));
@@ -701,7 +702,30 @@ pub(crate) fn snapshot_display_space() -> (f64, CocoaMultiDisplaySpace) {
         }
     }
 
-    (primary_h, CocoaMultiDisplaySpace::new(&raw_screens))
+    let snapshot = (primary_h, CocoaMultiDisplaySpace::new(&raw_screens));
+    if let Ok(mut cache) = LAST_DISPLAY_SPACE.lock() {
+        *cache = Some(snapshot.clone());
+    }
+    snapshot
+}
+
+/// Snapshots `(primary_height_pts, CocoaMultiDisplaySpace)` across all active `NSScreen` displays,
+/// always executing AppKit `[NSScreen screens]` access safely on the main thread.
+pub(crate) fn snapshot_display_space() -> (f64, CocoaMultiDisplaySpace) {
+    if is_main_thread() {
+        snapshot_display_space_on_main_thread()
+    } else if is_appkit_main_runloop_active() {
+        run_on_main_thread_sync(snapshot_display_space_on_main_thread)
+    } else if let Ok(cache) = LAST_DISPLAY_SPACE.lock()
+        && let Some(cached) = cache.as_ref()
+    {
+        cached.clone()
+    } else {
+        (
+            primary_display_height_pts(),
+            CocoaMultiDisplaySpace::new(&[]),
+        )
+    }
 }
 
 fn cocoa_frame_to_phys_rect(frame: CgRect) -> ScreenRect {

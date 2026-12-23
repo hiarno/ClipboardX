@@ -243,32 +243,32 @@ impl PinStickerView {
         false
     }
 
-    fn event_pos_to_ocr_norm(&self, ev_x: f32, ev_y: f32, card_w: f32, card_h: f32) -> (f32, f32) {
+    fn ocr_viewport_in_shell(&self) -> (f32, f32, f32, f32) {
         let margin = crate::shell::pin_sticker::PIN_WINDOW_MARGIN;
-        let lx = (ev_x - margin).clamp(0.0, card_w.max(1.0));
-        let ly = (ev_y - margin).clamp(0.0, card_h.max(1.0));
+        let (ox, oy, draw_w, draw_h) = self.image_viewport_in_sticker();
+        (ox - margin, oy - margin, draw_w.max(1.0), draw_h.max(1.0))
+    }
+
+    fn event_pos_to_ocr_norm(&self, ev_x: f32, ev_y: f32) -> (f32, f32) {
+        let (ox, oy, draw_w, draw_h) = self.image_viewport_in_sticker();
+        let lx = (ev_x - ox).clamp(0.0, draw_w.max(1.0));
+        let ly = (ev_y - oy).clamp(0.0, draw_h.max(1.0));
         (
-            (lx / card_w.max(1.0)).clamp(0.0, 1.0),
-            (ly / card_h.max(1.0)).clamp(0.0, 1.0),
+            (lx / draw_w.max(1.0)).clamp(0.0, 1.0),
+            (ly / draw_h.max(1.0)).clamp(0.0, 1.0),
         )
     }
 
     pub(super) fn handle_ocr_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
-        card_w: f32,
-        card_h: f32,
         cx: &mut Context<'_, Self>,
     ) {
         if !self.ocr_overlay.selection.has_blocks() {
             return;
         }
-        let (nx, ny) = self.event_pos_to_ocr_norm(
-            f32::from(ev.position.x),
-            f32::from(ev.position.y),
-            card_w,
-            card_h,
-        );
+        let (nx, ny) =
+            self.event_pos_to_ocr_norm(f32::from(ev.position.x), f32::from(ev.position.y));
         if ev.click_count >= 2
             && let Some(idx) = self.ocr_overlay.selection.hit_test(nx, ny)
             && let Some(blk) = self.ocr_overlay.selection.blocks.get(idx)
@@ -300,19 +300,13 @@ impl PinStickerView {
     pub(super) fn handle_ocr_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        card_w: f32,
-        card_h: f32,
         cx: &mut Context<'_, Self>,
     ) {
         if !self.ocr_overlay.selection.has_blocks() {
             return;
         }
-        let (nx, ny) = self.event_pos_to_ocr_norm(
-            f32::from(ev.position.x),
-            f32::from(ev.position.y),
-            card_w,
-            card_h,
-        );
+        let (nx, ny) =
+            self.event_pos_to_ocr_norm(f32::from(ev.position.x), f32::from(ev.position.y));
         if let Some(origin) = self.ocr_overlay.selection.drag_origin {
             let moved = (nx - origin.0).abs().max((ny - origin.1).abs());
             if self.ocr_overlay.selection.dragging || moved >= DRAG_ACTIVATION_NORM {
@@ -345,11 +339,12 @@ impl PinStickerView {
     /// Renders the interactive OCR/QR highlight boxes and compact action pill over the sticker.
     pub(super) fn render_sticker_ocr_overlay(
         &self,
-        card_w: f32,
-        card_h: f32,
+        _card_w: f32,
+        _card_h: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let (vp_x, vp_y, vp_w, vp_h) = self.ocr_viewport_in_shell();
         let mut layer = div()
             .id("pin-sticker-ocr-overlay")
             .occlude()
@@ -358,13 +353,13 @@ impl PinStickerView {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev, _, cx| {
-                    this.handle_ocr_mouse_down(ev, card_w, card_h, cx);
+                cx.listener(|this, ev, _, cx| {
+                    this.handle_ocr_mouse_down(ev, cx);
                     cx.stop_propagation();
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, ev, _, cx| {
-                this.handle_ocr_mouse_move(ev, card_w, card_h, cx);
+            .on_mouse_move(cx.listener(|this, ev, _, cx| {
+                this.handle_ocr_mouse_move(ev, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -384,10 +379,10 @@ impl PinStickerView {
             } else {
                 (hsla(0.59, 0.60, 0.72, 0.10), hsla(0.59, 0.70, 0.62, 0.35))
             };
-            let bx = (blk.bounds.x * card_w).floor();
-            let by = (blk.bounds.y * card_h).floor();
-            let bw = (blk.bounds.width * card_w).ceil().max(6.0);
-            let bh = (blk.bounds.height * card_h).ceil().max(6.0);
+            let bx = (vp_x + blk.bounds.x * vp_w).floor();
+            let by = (vp_y + blk.bounds.y * vp_h).floor();
+            let bw = (blk.bounds.width * vp_w).ceil().max(6.0);
+            let bh = (blk.bounds.height * vp_h).ceil().max(6.0);
             layer = layer.child(
                 div()
                     .absolute()
@@ -406,10 +401,10 @@ impl PinStickerView {
             layer = layer.child(
                 div()
                     .absolute()
-                    .left(px((drag.x * card_w).floor()))
-                    .top(px((drag.y * card_h).floor()))
-                    .w(px((drag.width * card_w).ceil().max(2.0)))
-                    .h(px((drag.height * card_h).ceil().max(2.0)))
+                    .left(px((vp_x + drag.x * vp_w).floor()))
+                    .top(px((vp_y + drag.y * vp_h).floor()))
+                    .w(px((drag.width * vp_w).ceil().max(2.0)))
+                    .h(px((drag.height * vp_h).ceil().max(2.0)))
                     .rounded(px(2.0))
                     .bg(hsla(0.59, 0.90, 0.55, 0.14))
                     .border_1()

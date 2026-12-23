@@ -88,6 +88,28 @@ pub(crate) fn compute_moved_cocoa_origin(
     Some((pt_x, cocoa_y))
 }
 
+/// Converts a global top-left logical point origin `(logical_x, logical_y)` into the Cocoa
+/// bottom-left window frame origin `(cocoa_x, cocoa_y)` preserving `window_height_pts`.
+pub(crate) fn compute_logical_cocoa_origin(
+    primary_h: f64,
+    logical_x: f32,
+    logical_y: f32,
+    window_height_pts: f64,
+) -> Option<(f64, f64)> {
+    if !primary_h.is_finite()
+        || !logical_x.is_finite()
+        || !logical_y.is_finite()
+        || !window_height_pts.is_finite()
+        || window_height_pts < 0.0
+    {
+        return None;
+    }
+    Some((
+        f64::from(logical_x),
+        primary_h - (f64::from(logical_y) + window_height_pts),
+    ))
+}
+
 /// Applies a logical top-left delta `(dx_pts, dy_pts)` directly to a Cocoa bottom-left window
 /// frame origin `(cocoa_x, cocoa_y)` (flipping the Y sign for AppKit's upward axis).
 pub(crate) fn compute_nudged_cocoa_origin(
@@ -111,20 +133,21 @@ mod native {
 
     use super::{
         NS_SCREEN_SAVER_WINDOW_LEVEL, NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
-        SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR, compute_moved_cocoa_origin,
-        compute_overlay_cocoa_frame, screenshot_overlay_style_mask,
+        SCREENSHOT_OVERLAY_COLLECTION_BEHAVIOR, compute_logical_cocoa_origin,
+        compute_moved_cocoa_origin, compute_overlay_cocoa_frame, screenshot_overlay_style_mask,
     };
     use crate::ffi::appkit::{
         apply_transparent_custom_shadow_chrome, bind_role_handle, cursor_screen_pos_phys,
         dispatch_main_async, display_window_content_layers_sync,
         ensure_accessory_activation_policy, flush_ca_transaction, order_panel_front_and_make_key,
-        resolve_live_nswindow_from_handle, restore_window_first_responder_from_handle,
-        set_window_becomes_key_only_if_needed, shared_application, snapshot_display_space,
+        relinquish_all_own_key_windows, resolve_live_nswindow_from_handle,
+        restore_window_first_responder_from_handle, set_window_becomes_key_only_if_needed,
+        shared_application, snapshot_display_space,
     };
     use crate::ffi::objc::{
-        AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_rect0, msg_usize0, msg_void_set_frame,
-        msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_point, msg_void1_ptr,
-        msg_void1_usize, sel,
+        AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_rect0, msg_usize0,
+        msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_point,
+        msg_void1_ptr, msg_void1_usize, sel,
     };
 
     struct ConfigureOverlayTask {
@@ -136,6 +159,16 @@ mod native {
         handle: NativeWindowHandle,
         phys_x: i32,
         phys_y: i32,
+    }
+
+    struct MoveWindowLogicalTask {
+        handle: NativeWindowHandle,
+        logical_x: f32,
+        logical_y: f32,
+    }
+
+    struct FocusOverlayTask {
+        handle: NativeWindowHandle,
     }
 
     struct NudgeWindowTask {
@@ -282,6 +315,86 @@ mod native {
         );
     }
 
+    unsafe extern "C" fn apply_focus_overlay_trampoline(ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `focus_screenshot_overlay_window`.
+        let task = unsafe { Box::from_raw(ctx.cast::<FocusOverlayTask>()) };
+        // SAFETY: Runs on the main GCD queue outside GPUI `App` borrows; validates live window.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
+                return;
+            };
+            if !msg_bool0(win, sel(c"isKeyWindow")) {
+                order_panel_front_and_make_key(win);
+                restore_window_first_responder_from_handle(win, task.handle);
+            }
+        }
+    }
+
+    pub(super) fn focus_screenshot_overlay_window(handle: NativeWindowHandle) {
+        let boxed = Box::new(FocusOverlayTask { handle });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_focus_overlay_trampoline,
+        );
+    }
+
+    unsafe extern "C" fn apply_relinquish_overlay_focus_trampoline(_ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        relinquish_all_own_key_windows();
+    }
+
+    pub(super) fn relinquish_screenshot_overlay_focus() {
+        dispatch_main_async(null_mut(), apply_relinquish_overlay_focus_trampoline);
+    }
+
+    unsafe extern "C" fn apply_move_window_logical_trampoline(ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `move_window_logical_origin_to`.
+        let task = unsafe { Box::from_raw(ctx.cast::<MoveWindowLogicalTask>()) };
+        let (primary_h, _) = snapshot_display_space();
+        // SAFETY: Runs on the main GCD queue outside GPUI `App` borrows; validates live window.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
+                return;
+            };
+            let frame = msg_rect0(win, sel(c"frame"));
+            let Some((cocoa_x, cocoa_y)) = compute_logical_cocoa_origin(
+                primary_h,
+                task.logical_x,
+                task.logical_y,
+                frame.size.height,
+            ) else {
+                return;
+            };
+            msg_void1_point(
+                win,
+                sel(c"setFrameOrigin:"),
+                CgPoint {
+                    x: cocoa_x,
+                    y: cocoa_y,
+                },
+            );
+        }
+    }
+
+    pub(super) fn move_window_logical_origin_to(
+        handle: NativeWindowHandle,
+        logical_x: f32,
+        logical_y: f32,
+    ) -> bool {
+        let boxed = Box::new(MoveWindowLogicalTask {
+            handle,
+            logical_x,
+            logical_y,
+        });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_move_window_logical_trampoline,
+        );
+        true
+    }
+
     pub(super) fn set_window_click_through(handle: NativeWindowHandle, enabled: bool) -> bool {
         let _pool = AutoreleasePool::new();
         // SAFETY: Resolves `handle` against live `[NSApp windows]` and toggles mouse pass-through.
@@ -398,6 +511,25 @@ pub(crate) fn configure_screenshot_overlay_window(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn focus_screenshot_overlay_window(handle: cbx_model::NativeWindowHandle) {
+    native::focus_screenshot_overlay_window(handle);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn relinquish_screenshot_overlay_focus() {
+    native::relinquish_screenshot_overlay_focus();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn move_window_logical_origin_to(
+    handle: cbx_model::NativeWindowHandle,
+    logical_x: f32,
+    logical_y: f32,
+) -> bool {
+    native::move_window_logical_origin_to(handle, logical_x, logical_y)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn set_window_click_through(
     handle: cbx_model::NativeWindowHandle,
     enabled: bool,
@@ -508,6 +640,22 @@ mod tests {
             compute_moved_cocoa_origin(primary_h, &space, 3080, 20, 200.0),
             Some((1640.0, 500.0))
         );
+    }
+
+    #[test]
+    fn compute_logical_cocoa_origin_avoids_cross_dpi_seam_jump() {
+        // Primary 2x (0..1440, h=900) + right external 1x bottom-aligned (1440..3360, top=-180).
+        // Pinning near the external left edge yields outer origin (1432.0, 270.0) after -10pt
+        // shadow margin, which crosses x=1440 in logical space; direct logical mapping keeps Y exact.
+        assert_eq!(
+            compute_logical_cocoa_origin(900.0, 1432.0, 270.0, 200.0),
+            Some((1432.0, 430.0))
+        );
+        assert_eq!(
+            compute_logical_cocoa_origin(900.0, f32::NAN, 0.0, 200.0),
+            None
+        );
+        assert_eq!(compute_logical_cocoa_origin(900.0, 0.0, 0.0, -1.0), None);
     }
 
     #[test]

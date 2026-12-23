@@ -1153,21 +1153,47 @@ impl ShellController {
             (None, (0, 0))
         };
 
-        let mode = crate::shell::pin_sticker::pin_sticker_mode_for_kind(item.summary.kind);
+        let mode = restored
+            .as_ref()
+            .and_then(|r| r.frameless)
+            .filter(|_| item.summary.kind == ClipKind::Image)
+            .map(|is_frameless| {
+                if is_frameless {
+                    crate::shell::pin_sticker::PinStickerMode::FramelessCapture
+                } else {
+                    crate::shell::pin_sticker::PinStickerMode::Card
+                }
+            })
+            .unwrap_or_else(|| {
+                crate::shell::pin_sticker::pin_sticker_mode_for_kind(item.summary.kind)
+            });
         let source_dims =
             if item.summary.kind == ClipKind::Image && image_dims.0 > 0 && image_dims.1 > 0 {
                 Some(image_dims)
             } else {
                 None
             };
+        let display_scale = self
+            .active_window
+            .as_ref()
+            .and_then(|(handle, _)| handle.update(cx, |_, window, _| window.scale_factor()).ok())
+            .or_else(|| {
+                self.runtime
+                    .platform
+                    .display
+                    .cursor_screen_pos()
+                    .and_then(|(x, y)| self.runtime.platform.display.monitor_scale_factor_at(x, y))
+            })
+            .unwrap_or(1.0);
         let (default_base_w, default_base_h) = if mode
             == crate::shell::pin_sticker::PinStickerMode::FramelessCapture
             && image_dims.0 > 0
             && image_dims.1 > 0
         {
-            (
-                (image_dims.0 as f32).clamp(48.0, 960.0),
-                (image_dims.1 as f32).clamp(48.0, 760.0),
+            crate::shell::pin_persistence::compute_frameless_pin_base_size(
+                image_dims.0,
+                image_dims.1,
+                display_scale,
             )
         } else {
             let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
@@ -1192,8 +1218,19 @@ impl ShellController {
             .as_ref()
             .and_then(|r| r.opacity)
             .filter(|o| o.is_finite() && (0.20..=1.0).contains(o));
+        let restored_rot = restored
+            .as_ref()
+            .map_or(0, |r| r.rotation_quarter_turns % 4);
+        let restored_flip_h = restored.as_ref().is_some_and(|r| r.flip_h);
+        let restored_flip_v = restored.as_ref().is_some_and(|r| r.flip_v);
+        let restored_frameless = restored.as_ref().and_then(|r| r.frameless);
         let eff_scale = restored_scale.unwrap_or(1.0);
-        let (total_w, total_h) = pin_window_total_size(base_w * eff_scale, base_h * eff_scale);
+        let (vis_w, vis_h) = if restored_rot % 2 == 1 {
+            (base_h * eff_scale, base_w * eff_scale)
+        } else {
+            (base_w * eff_scale, base_h * eff_scale)
+        };
+        let (total_w, total_h) = pin_window_total_size(vis_w, vis_h);
 
         let sticker_id = self.pin_sticker_seq;
         self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
@@ -1305,12 +1342,16 @@ impl ShellController {
             let view = cx.new(|cx| {
                 let mut v =
                     PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx);
-                if let Some(s) = restored_scale {
-                    v.scale = s;
-                }
-                if let Some(o) = restored_opacity {
-                    v.opacity = o;
-                }
+                v.apply_restored_state(
+                    restored_scale,
+                    restored_opacity,
+                    restored_rot,
+                    restored_flip_h,
+                    restored_flip_v,
+                    restored_frameless,
+                    window,
+                    cx,
+                );
                 v
             });
             *built_view_capture.borrow_mut() = Some(view.clone());

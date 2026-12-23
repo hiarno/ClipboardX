@@ -1,23 +1,38 @@
 //! Overlay chrome, virtual text input box, and pixel magnifier loupe render helpers for
 //! [`ScreenshotOverlayView`].
 
+use std::time::Instant;
+
 use cbx_model::{
     AnnotationColor, DEFAULT_COLOR_PICKER_GRID_RADIUS, ResizeHandle, RgbColor, SelectionRect,
+};
+use cbx_platform_shared::{
+    INTERACTIVE_PREVIEW_MAX_EDGE, PreviewRenderRequest, downsample_bgra_for_preview,
+    scale_annotation_item,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ScrollEvent, div, hsla, px, rgb,
+    ScrollEvent, Window, div, hsla, px, rgb,
 };
 
+use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::shell::screenshot::actions::{
-    compute_loupe_card_origin, compute_virtual_text_box_metrics, format_color_copy_text,
-    render_dim_mask_quads, resize_handle_cursor,
+    compute_loupe_card_origin, compute_virtual_text_box_metrics, crop_bgra_from_slice,
+    format_color_copy_text, render_dim_mask_quads, resize_handle_cursor,
 };
 use crate::shell::screenshot::overlay_view::ScreenshotOverlayView;
 use crate::t;
+
+const ANNOTATION_DRAG_PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+fn selection_crop_source_key(r: SelectionRect) -> u64 {
+    let a = ((r.x as u32) as u64) << 32 | (r.y as u32) as u64;
+    let b = ((r.width) as u64) << 32 | (r.height) as u64;
+    a ^ b.rotate_left(17)
+}
 
 const HANDLE_VISUAL_SIZE: f32 = 7.0;
 const LOUPE_GRID_CELL_PX: f32 = 10.0;
@@ -29,6 +44,131 @@ pub(super) const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 4.0;
 pub(super) const VIRTUAL_TEXT_DRAG_HANDLE_H: f32 = 16.0;
 
 impl ScreenshotOverlayView {
+    /// Throttled preview update for high-frequency pointer drag (`~60fps` cap) while reusing the
+    /// cached committed-annotation base layer so prior heavy marks (mosaic/blur) are not re-rasterized.
+    pub(super) fn refresh_annotated_preview_throttled(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(last) = self.last_annotation_preview_at
+            && last.elapsed() < ANNOTATION_DRAG_PREVIEW_INTERVAL
+        {
+            return;
+        }
+        self.refresh_annotated_preview(window, cx);
+    }
+
+    pub(super) fn refresh_annotated_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(sel) = self.fsm.active_selection() else {
+            return;
+        };
+        let has_visible_marks = self
+            .annotations
+            .items
+            .iter()
+            .any(|it| self.editing_text_id != Some(it.id))
+            || self
+                .annotations
+                .draft
+                .as_ref()
+                .is_some_and(|d| self.editing_text_id != Some(d.id));
+        if !has_visible_marks {
+            self.annotation_compositor.invalidate();
+            self.cached_crop = None;
+            if let Some(old) = self.annotated_preview.take() {
+                release_gpu_image(old, Some(window), cx);
+            }
+            return;
+        }
+        let local_rect = SelectionRect::new(
+            sel.x.saturating_sub(self.frame.bounds.0),
+            sel.y.saturating_sub(self.frame.bounds.1),
+            sel.width,
+            sel.height,
+        );
+        if self
+            .cached_crop
+            .as_ref()
+            .is_none_or(|(rect, _, _, _, _)| *rect != local_rect)
+        {
+            let Some((cw, ch, cropped)) = crop_bgra_from_slice(
+                self.frame.width_px,
+                self.frame.height_px,
+                self.frame_bgra_slice(),
+                local_rect,
+            ) else {
+                return;
+            };
+            let Some((pw, ph, pscale, preview_buf)) =
+                downsample_bgra_for_preview(cw, ch, &cropped, INTERACTIVE_PREVIEW_MAX_EDGE)
+            else {
+                return;
+            };
+            self.cached_crop = Some((local_rect, pw, ph, pscale, preview_buf));
+        }
+        let Some((_, cw, ch, pscale, ref cropped)) = self.cached_crop else {
+            return;
+        };
+        let needs_scale = (pscale - 1.0).abs() > 0.001;
+        let scaled_items: Vec<cbx_model::AnnotationItem> = if needs_scale {
+            self.annotations
+                .items
+                .iter()
+                .map(|it| scale_annotation_item(it, pscale))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let scaled_draft = if needs_scale {
+            self.annotations
+                .draft
+                .as_ref()
+                .map(|d| scale_annotation_item(d, pscale))
+        } else {
+            None
+        };
+        let items_slice = if needs_scale {
+            &scaled_items[..]
+        } else {
+            &self.annotations.items[..]
+        };
+        let draft_ref = if needs_scale {
+            scaled_draft.as_ref()
+        } else {
+            self.annotations.draft.as_ref()
+        };
+        let handle_scale = self.safe_scale() * pscale;
+        let Some(composited) = self
+            .annotation_compositor
+            .render_preview(PreviewRenderRequest {
+                source_key: selection_crop_source_key(local_rect),
+                width: cw,
+                height: ch,
+                raw_bgra: cropped,
+                items: items_slice,
+                draft: draft_ref,
+                moving_id: self.annotations.active_moving_item_id(),
+                selected_id: self.annotations.selected_id,
+                hidden_id: self.editing_text_id,
+                handle_scale,
+            })
+        else {
+            return;
+        };
+
+        self.last_annotation_preview_at = Some(Instant::now());
+        if let Some(next) = CachedGpuImage::from_bgra_image(cw, ch, composited)
+            && let Some(old) = self.annotated_preview.replace(next)
+        {
+            release_gpu_image(old, Some(window), cx);
+        }
+    }
+
     pub(super) fn compute_text_wrap_width_phys_impl(
         &self,
         selection: SelectionRect,

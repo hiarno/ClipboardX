@@ -28,6 +28,7 @@ impl PinStickerView {
             PinStickerMode::Card => PinStickerMode::FramelessCapture,
         };
         self.apply_window_size(window);
+        self.schedule_pin_persist(cx);
         cx.notify();
     }
 
@@ -49,10 +50,13 @@ impl PinStickerView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let is_image = self.payload.item.summary.kind == ClipKind::Image;
+        let compact_menu = card_h < 180.0;
+        let row_h = if compact_menu { 20.0_f32 } else { 22.0_f32 };
+        let menu_pad = if compact_menu { 3.0_f32 } else { 4.0_f32 };
         let row_count = if is_image { 13.0_f32 } else { 6.0_f32 };
         let menu_w = 176.0_f32.min((card_w - 8.0).max(128.0));
-        let natural_h = row_count * 22.0 + (row_count - 1.0) * 1.0 + 8.0;
-        let max_h = (card_h - 8.0).max(96.0);
+        let natural_h = row_count * row_h + (row_count - 1.0) * 1.0 + menu_pad * 2.0;
+        let max_h = (card_h - 8.0).max(28.0);
         let menu_h = natural_h.min(max_h);
         let left = mx.min((card_w - menu_w - 4.0).max(4.0)).max(4.0);
         let top = my.min((card_h - menu_h - 4.0).max(4.0)).max(4.0);
@@ -66,7 +70,7 @@ impl PinStickerView {
             .w(px(menu_w))
             .max_h(px(max_h))
             .overflow_y_scroll()
-            .p(px(4.0))
+            .p(px(menu_pad))
             .rounded(px(8.0))
             .bg(palette.bg_window)
             .border_1()

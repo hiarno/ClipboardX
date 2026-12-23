@@ -956,6 +956,14 @@ mod macos_impl {
             crate::ffi::overlay_window::configure_screenshot_overlay_window(handle, phys_bounds);
         }
 
+        fn focus_screenshot_overlay_window(&self, handle: NativeWindowHandle) {
+            crate::ffi::overlay_window::focus_screenshot_overlay_window(handle);
+        }
+
+        fn relinquish_screenshot_overlay_focus(&self) {
+            crate::ffi::overlay_window::relinquish_screenshot_overlay_focus();
+        }
+
         fn set_window_click_through(&self, handle: NativeWindowHandle, enabled: bool) -> bool {
             crate::ffi::overlay_window::set_window_click_through(handle, enabled)
         }
@@ -967,6 +975,15 @@ mod macos_impl {
             phys_y: i32,
         ) -> bool {
             crate::ffi::overlay_window::move_window_visual_to(handle, phys_x, phys_y)
+        }
+
+        fn move_window_logical_origin_to(
+            &self,
+            handle: NativeWindowHandle,
+            logical_x: f32,
+            logical_y: f32,
+        ) -> bool {
+            crate::ffi::overlay_window::move_window_logical_origin_to(handle, logical_x, logical_y)
         }
 
         fn nudge_window_by_logical_delta(

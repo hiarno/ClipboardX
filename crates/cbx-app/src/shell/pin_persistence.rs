@@ -44,6 +44,41 @@ pub(super) struct PersistedPinSticker {
     pub(super) scale: Option<f32>,
     #[serde(default)]
     pub(super) opacity: Option<f32>,
+    #[serde(default)]
+    pub(super) rotation_quarter_turns: u8,
+    #[serde(default)]
+    pub(super) flip_h: bool,
+    #[serde(default)]
+    pub(super) flip_v: bool,
+    #[serde(default)]
+    pub(super) frameless: Option<bool>,
+}
+
+/// Computes aspect-preserving logical base dimensions `(w_pt, h_pt)` for a frameless image
+/// sticker opened from history, dividing physical pixels by `display_scale` so Retina captures
+/// open at 1:1 physical crispness rather than double size and extreme aspect ratios never stretch.
+pub(super) fn compute_frameless_pin_base_size(
+    orig_w: u32,
+    orig_h: u32,
+    display_scale: f32,
+) -> (f32, f32) {
+    let safe_scale = if display_scale.is_finite() {
+        display_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let lw = (orig_w.max(1) as f32 / safe_scale).max(1.0);
+    let lh = (orig_h.max(1) as f32 / safe_scale).max(1.0);
+    let max_fit = (960.0 / lw).min(760.0 / lh).min(1.0);
+    let mut w = lw * max_fit;
+    let mut h = lh * max_fit;
+    let longest = w.max(h);
+    if longest < 48.0 {
+        let up = (48.0 / longest).min(960.0 / w).min(760.0 / h);
+        w *= up;
+        h *= up;
+    }
+    (w.round().clamp(24.0, 960.0), h.round().clamp(24.0, 760.0))
 }
 
 /// Loads persisted pin stickers from `<data_dir>/pinned_stickers.json`, returning an empty list
@@ -194,7 +229,76 @@ pub(super) fn pin_nudge_delta(key: &str, shift_held: bool) -> Option<(f32, f32)>
     }
 }
 
+/// Attaches a bounds/scale observer on `window` so native macOS drags persist updated origins
+/// and moving a sticker across 1x <-> 2x displays refreshes its GPU texture resolution.
+pub(super) fn attach_sticker_bounds_observer(
+    window: &mut Window,
+    cx: &mut Context<'_, PinStickerView>,
+) -> gpui_kit::Subscription {
+    cx.observe_window_bounds(window, |this, window, cx| {
+        let next_scale = window.scale_factor();
+        let scale_changed = (next_scale - this.last_observed_scale).abs() > 0.05;
+        if scale_changed {
+            this.last_observed_scale = next_scale;
+        }
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.payload.item.summary.id.0 > 0 {
+                    this.schedule_pin_persist(cx);
+                }
+                if scale_changed {
+                    this.maybe_sync_gpu_resolution_for_scale(window, cx);
+                }
+            });
+        });
+    })
+}
+
 impl PinStickerView {
+    /// Applies persisted scale, opacity, orientation, and mode before triggering initial GPU
+    /// texture sizing so restored zoomed/rotated stickers render crisp on the first rebuild.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "restores all persisted sticker presentation fields atomically before GPU sync"
+    )]
+    pub(super) fn apply_restored_state(
+        &mut self,
+        restored_scale: Option<f32>,
+        restored_opacity: Option<f32>,
+        rotation_quarter_turns: u8,
+        flip_h: bool,
+        flip_v: bool,
+        frameless: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(s) = restored_scale {
+            self.scale = s;
+        }
+        if let Some(o) = restored_opacity {
+            self.opacity = o;
+            self.pre_ghost_opacity = o;
+        }
+        self.rotation_quarter_turns = rotation_quarter_turns % 4;
+        self.flip_h = flip_h;
+        self.flip_v = flip_v;
+        if self.payload.item.summary.kind == cbx_model::ClipKind::Image
+            && let Some(is_frameless) = frameless
+        {
+            self.payload.mode = if is_frameless {
+                crate::shell::pin_sticker::PinStickerMode::FramelessCapture
+            } else {
+                crate::shell::pin_sticker::PinStickerMode::Card
+            };
+        }
+        if self.rotation_quarter_turns != 0 || self.flip_h || self.flip_v {
+            self.rebuild_transformed_gpu_image_async(window, cx);
+        } else {
+            self.sync_initial_gpu_resolution(window, cx);
+        }
+    }
+
     /// Schedules a debounced persistence snapshot: rapid wheel zoom, opacity steps, arrow nudges,
     /// and drag-end updates collapse into a single shell-side write 400ms after the last gesture.
     pub(super) fn schedule_pin_persist(&mut self, cx: &mut Context<'_, Self>) {
@@ -302,6 +406,12 @@ impl ShellController {
             let base_h = v.payload.base_h;
             let scale = v.scale;
             let opacity = v.opacity;
+            let rotation_quarter_turns = v.rotation_quarter_turns % 4;
+            let flip_h = v.flip_h;
+            let flip_v = v.flip_v;
+            let frameless = (v.payload.item.summary.kind == cbx_model::ClipKind::Image).then_some(
+                v.payload.mode == crate::shell::pin_sticker::PinStickerMode::FramelessCapture,
+            );
             let origin = handle
                 .update(cx, |_, window, _| {
                     let b = window.bounds();
@@ -316,6 +426,10 @@ impl ShellController {
                 base_h: Some(base_h),
                 scale: Some(scale),
                 opacity: Some(opacity),
+                rotation_quarter_turns,
+                flip_h,
+                flip_v,
+                frameless,
             });
         }
         save_persisted_pin_stickers(self.runtime.data_dir(), &entries);
@@ -377,15 +491,47 @@ mod tests {
             base_h: Some(200.0),
             scale: Some(1.25),
             opacity: Some(0.9),
+            rotation_quarter_turns: 1,
+            flip_h: true,
+            flip_v: false,
+            frameless: Some(true),
         }];
         save_persisted_pin_stickers(&dir, &sample);
         assert_eq!(load_persisted_pin_stickers(&dir), sample);
+
+        let legacy_json = br#"[{"item_id":7,"origin_x":10.0,"origin_y":20.0}]"#;
+        let legacy: Vec<PersistedPinSticker> =
+            serde_json::from_slice(legacy_json).unwrap_or_default();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].rotation_quarter_turns, 0);
+        assert!(!legacy[0].flip_h && !legacy[0].flip_v);
+        assert_eq!(legacy[0].frameless, None);
 
         save_persisted_pin_stickers(&dir, &[]);
         assert!(load_persisted_pin_stickers(&dir).is_empty());
         assert!(!dir.join(PINNED_STICKERS_FILE).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frameless_pin_base_size_preserves_aspect_ratio_and_divides_retina_scale() {
+        // 2x Retina 600x400 capture opens at 300x200pt (not 600x400pt).
+        assert_eq!(
+            compute_frameless_pin_base_size(600, 400, 2.0),
+            (300.0, 200.0)
+        );
+        // Wide banner preserves aspect ratio instead of clamping width/height independently.
+        let (ww, wh) = compute_frameless_pin_base_size(2000, 400, 1.0);
+        assert_eq!(ww, 960.0);
+        assert!((wh - 192.0).abs() <= 1.0);
+        // Tall strip preserves aspect ratio.
+        let (tw, th) = compute_frameless_pin_base_size(400, 1800, 1.0);
+        assert_eq!(th, 760.0);
+        assert!((tw - 169.0).abs() <= 1.0);
+        // Tiny image scales up proportionally.
+        let (sw, sh) = compute_frameless_pin_base_size(12, 6, 1.0);
+        assert_eq!((sw, sh), (48.0, 24.0));
     }
 
     #[test]
