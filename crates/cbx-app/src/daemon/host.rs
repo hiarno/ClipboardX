@@ -192,6 +192,7 @@ fn dispatch_or_spawn_worker(
     let pending_on_spawn = matches!(
         msg,
         DaemonToWorkerMsg::StartScreenshot
+            | DaemonToWorkerMsg::StartDelayedScreenshot { .. }
             | DaemonToWorkerMsg::PinLatestClipboard
             | DaemonToWorkerMsg::ReleaseAllClickThrough
             | DaemonToWorkerMsg::ToggleAllStickersHidden
@@ -945,6 +946,22 @@ pub fn run_thin_daemon(
                         &mut next_worker_id,
                         &spawn_ctx,
                         &DaemonToWorkerMsg::StartScreenshot,
+                        None,
+                    );
+                }
+                TrayAction::StartDelayedScreenshot(delay_secs) => {
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
+                    dispatch_or_spawn_worker(
+                        &mut active_worker,
+                        &mut retiring_workers,
+                        &mut next_worker_id,
+                        &spawn_ctx,
+                        &DaemonToWorkerMsg::StartDelayedScreenshot { delay_secs },
                         None,
                     );
                 }

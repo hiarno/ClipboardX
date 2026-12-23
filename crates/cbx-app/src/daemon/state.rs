@@ -440,6 +440,8 @@ pub(crate) fn build_daemon_tray_labels(
     cbx_model::NativeTrayLabels {
         show_hide: crate::t!("tray.show_hide").into_owned(),
         screenshot: crate::t!("tray.screenshot").into_owned(),
+        delayed_screenshot_3s: crate::t!("tray.delayed_screenshot_3s").into_owned(),
+        delayed_screenshot_5s: crate::t!("tray.delayed_screenshot_5s").into_owned(),
         release_click_through: crate::t!("tray.release_click_through").into_owned(),
         toggle_stickers_hidden: crate::t!("tray.toggle_stickers_hidden").into_owned(),
         pause_toggle,

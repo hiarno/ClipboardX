@@ -8,7 +8,8 @@ use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, FontWeight, MouseButton, ScrollEvent, div, hsla, px, rgb,
+    AnyElement, Context, CursorStyle, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ScrollEvent, div, hsla, px, rgb,
 };
 
 use crate::shell::screenshot::actions::{
@@ -129,7 +130,9 @@ impl ScreenshotOverlayView {
         let font_px = (font_size / scale).clamp(10.0, 72.0);
         let line_px = (font_px * 1.35).max(font_px + 4.0);
         let raw_x = (sx + pos.x / scale - VIRTUAL_TEXT_BOX_PAD_X).max(sx);
-        let max_w = ((sx + sw) - raw_x - 4.0).max(VIRTUAL_TEXT_BOX_MIN_W);
+        // Keep max width tied to the selection width rather than remaining right-edge distance so
+        // dragging the box horizontally never triggers text reflow jitter.
+        let max_w = (sw - 8.0).max(VIRTUAL_TEXT_BOX_MIN_W);
 
         let (box_w, text_h, inner_box_h) = compute_virtual_text_box_metrics(
             &self.text_input.read(cx).value(),
@@ -168,26 +171,29 @@ impl ScreenshotOverlayView {
         };
 
         let view_weak = cx.entity().downgrade();
+        let mut box_el = div()
+            .id("screenshot-text-input-box")
+            .debug_selector(|| "screenshot-text-input-box".to_owned())
+            .occlude()
+            .absolute()
+            .left(px(box_x))
+            .top(px(box_y))
+            .w(px(box_w))
+            .min_h(px(total_h))
+            .rounded(px(5.0))
+            .overflow_hidden()
+            .bg(box_bg)
+            .border_1()
+            .border_color(palette.accent_blue)
+            .cursor(drag_cursor)
+            .flex()
+            .flex_col()
+            .items_stretch();
+        if !is_dragging {
+            box_el = box_el.shadow(palette.popover_shadows());
+        }
         Some(
-            div()
-                .id("screenshot-text-input-box")
-                .debug_selector(|| "screenshot-text-input-box".to_owned())
-                .occlude()
-                .absolute()
-                .left(px(box_x))
-                .top(px(box_y))
-                .w(px(box_w))
-                .min_h(px(total_h))
-                .rounded(px(5.0))
-                .overflow_hidden()
-                .bg(box_bg)
-                .border_1()
-                .border_color(palette.accent_blue)
-                .shadow(palette.popover_shadows())
-                .cursor(drag_cursor)
-                .flex()
-                .flex_col()
-                .items_stretch()
+            box_el
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_text_box_drag))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -201,13 +207,43 @@ impl ScreenshotOverlayView {
                     gpui_kit::canvas(
                         |_, _, _| {},
                         move |_, _, window, _| {
-                            let view = view_weak.clone();
+                            let view_scroll = view_weak.clone();
                             window.on_mouse_event(move |ev: &ScrollEvent, phase, win, cx| {
                                 if phase == gpui_kit::DispatchPhase::Capture
-                                    && view.upgrade().is_some_and(|e| {
+                                    && view_scroll.upgrade().is_some_and(|e| {
                                         e.update(cx, |this, cx| {
                                             this.consume_scroll_wheel(ev, win, cx)
                                         })
+                                    })
+                                {
+                                    cx.stop_propagation();
+                                }
+                            });
+                            // Capture pointer movement and release at window scope so `.occlude()`
+                            // on the virtual text box and inner textarea shield never blocks drag
+                            // updates while the cursor stays inside the box.
+                            let view_move = view_weak.clone();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                if phase == gpui_kit::DispatchPhase::Capture
+                                    && view_move.upgrade().is_some_and(|e| {
+                                        e.update(cx, |this, cx| {
+                                            this.update_text_box_drag(
+                                                f32::from(ev.position.x),
+                                                f32::from(ev.position.y),
+                                                cx,
+                                            )
+                                        })
+                                    })
+                                {
+                                    cx.stop_propagation();
+                                }
+                            });
+                            let view_up = view_weak.clone();
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, win, cx| {
+                                if phase == gpui_kit::DispatchPhase::Capture
+                                    && ev.button == MouseButton::Left
+                                    && view_up.upgrade().is_some_and(|e| {
+                                        e.update(cx, |this, cx| this.finish_text_box_drag(win, cx))
                                     })
                                 {
                                     cx.stop_propagation();

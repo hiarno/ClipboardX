@@ -14,6 +14,8 @@ use cbx_platform_shared::{
 
 const MENU_ID_SHOW_OR_HIDE: &str = "cbx.tray.show_or_hide";
 const MENU_ID_SCREENSHOT: &str = "cbx.tray.screenshot";
+const MENU_ID_SCREENSHOT_DELAY_3S: &str = "cbx.tray.screenshot_delay_3s";
+const MENU_ID_SCREENSHOT_DELAY_5S: &str = "cbx.tray.screenshot_delay_5s";
 const MENU_ID_RELEASE_CLICK_THROUGH: &str = "cbx.tray.release_click_through";
 const MENU_ID_TOGGLE_STICKERS_HIDDEN: &str = "cbx.tray.toggle_stickers_hidden";
 const MENU_ID_TOGGLE_PAUSE: &str = "cbx.tray.toggle_pause";
@@ -26,6 +28,8 @@ pub fn map_macos_tray_menu_id(id: &str) -> Option<TrayAction> {
     match id {
         MENU_ID_SHOW_OR_HIDE => Some(TrayAction::ShowOrHide),
         MENU_ID_SCREENSHOT => Some(TrayAction::StartScreenshot),
+        MENU_ID_SCREENSHOT_DELAY_3S => Some(TrayAction::StartDelayedScreenshot(3)),
+        MENU_ID_SCREENSHOT_DELAY_5S => Some(TrayAction::StartDelayedScreenshot(5)),
         MENU_ID_RELEASE_CLICK_THROUGH => Some(TrayAction::ReleaseAllClickThrough),
         MENU_ID_TOGGLE_STICKERS_HIDDEN => Some(TrayAction::ToggleAllStickersHidden),
         MENU_ID_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
@@ -88,6 +92,8 @@ struct MacosTrayController {
     _menu: tray_icon::menu::Menu,
     item_show: tray_icon::menu::MenuItem,
     item_screenshot: tray_icon::menu::MenuItem,
+    item_screenshot_delay_3s: tray_icon::menu::MenuItem,
+    item_screenshot_delay_5s: tray_icon::menu::MenuItem,
     item_release_click_through: tray_icon::menu::MenuItem,
     item_toggle_stickers_hidden: tray_icon::menu::MenuItem,
     item_pause: tray_icon::menu::MenuItem,
@@ -126,6 +132,10 @@ impl TrayController for MacosTrayController {
     fn sync_labels(&self, labels: &NativeTrayLabels) {
         self.item_show.set_text(&labels.show_hide);
         self.item_screenshot.set_text(&labels.screenshot);
+        self.item_screenshot_delay_3s
+            .set_text(&labels.delayed_screenshot_3s);
+        self.item_screenshot_delay_5s
+            .set_text(&labels.delayed_screenshot_5s);
         self.item_release_click_through
             .set_text(&labels.release_click_through);
         self.item_toggle_stickers_hidden
@@ -199,6 +209,18 @@ impl DesktopBackend for MacosDesktopBackend {
             MenuItem::with_id(MENU_ID_SHOW_OR_HIDE, &initial_labels.show_hide, true, None);
         let item_screenshot =
             MenuItem::with_id(MENU_ID_SCREENSHOT, &initial_labels.screenshot, true, None);
+        let item_screenshot_delay_3s = MenuItem::with_id(
+            MENU_ID_SCREENSHOT_DELAY_3S,
+            &initial_labels.delayed_screenshot_3s,
+            true,
+            None,
+        );
+        let item_screenshot_delay_5s = MenuItem::with_id(
+            MENU_ID_SCREENSHOT_DELAY_5S,
+            &initial_labels.delayed_screenshot_5s,
+            true,
+            None,
+        );
         let item_release_click_through = MenuItem::with_id(
             MENU_ID_RELEASE_CLICK_THROUGH,
             &initial_labels.release_click_through,
@@ -235,6 +257,8 @@ impl DesktopBackend for MacosDesktopBackend {
             &item_show,
             &sep1,
             &item_screenshot,
+            &item_screenshot_delay_3s,
+            &item_screenshot_delay_5s,
             &item_release_click_through,
             &item_toggle_stickers_hidden,
             &sep2,
@@ -264,6 +288,8 @@ impl DesktopBackend for MacosDesktopBackend {
             _menu: menu,
             item_show,
             item_screenshot,
+            item_screenshot_delay_3s,
+            item_screenshot_delay_5s,
             item_release_click_through,
             item_toggle_stickers_hidden,
             item_pause,
@@ -392,6 +418,14 @@ mod tests {
         assert_eq!(
             map_macos_tray_menu_id(MENU_ID_SCREENSHOT),
             Some(TrayAction::StartScreenshot)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_SCREENSHOT_DELAY_3S),
+            Some(TrayAction::StartDelayedScreenshot(3))
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_SCREENSHOT_DELAY_5S),
+            Some(TrayAction::StartDelayedScreenshot(5))
         );
         assert_eq!(
             map_macos_tray_menu_id(MENU_ID_RELEASE_CLICK_THROUGH),

@@ -749,6 +749,7 @@ impl ShellController {
             .find(|(sid, _, _, _)| *sid == sticker_id)
         {
             view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+            self.persist_pin_stickers(cx);
             return true;
         }
         false

@@ -108,6 +108,7 @@ struct AnnotationBaseCache {
     committed_items: Vec<AnnotationItem>,
     selected_id: Option<u64>,
     editing_text_id: Option<u64>,
+    moving_item_id: Option<u64>,
     width: u32,
     height: u32,
     base_bgra: Vec<u8>,
@@ -391,11 +392,30 @@ impl ScreenshotOverlayView {
             sel.height,
         );
 
+        let moving_id = self.annotations.active_moving_item_id();
+        let static_items_match = |cached: &[AnnotationItem]| {
+            let mut iter = self
+                .annotations
+                .items
+                .iter()
+                .filter(|it| Some(it.id) != moving_id);
+            for expected in cached {
+                let Some(actual) = iter.next() else {
+                    return false;
+                };
+                if actual != expected {
+                    return false;
+                }
+            }
+            iter.next().is_none()
+        };
+
         let cache_hit = self.annotation_base_cache.as_ref().is_some_and(|c| {
             c.local_rect == local_rect
                 && c.selected_id == self.annotations.selected_id
                 && c.editing_text_id == self.editing_text_id
-                && c.committed_items == self.annotations.items
+                && c.moving_item_id == moving_id
+                && static_items_match(&c.committed_items)
         });
         if !cache_hit {
             let Some((cw, ch, cropped)) = crop_bgra_from_slice(
@@ -406,23 +426,31 @@ impl ScreenshotOverlayView {
             ) else {
                 return;
             };
-            let base_bgra = if self.annotations.items.is_empty() {
+            let static_items: Vec<AnnotationItem> = self
+                .annotations
+                .items
+                .iter()
+                .filter(|it| Some(it.id) != moving_id)
+                .cloned()
+                .collect();
+            let base_bgra = if static_items.is_empty() {
                 cropped
             } else {
                 composite_annotations_for_preview_excluding(
                     cw,
                     ch,
                     &cropped,
-                    &self.annotations.items,
+                    &static_items,
                     self.annotations.selected_id,
                     self.editing_text_id,
                 )
             };
             self.annotation_base_cache = Some(AnnotationBaseCache {
                 local_rect,
-                committed_items: self.annotations.items.clone(),
+                committed_items: static_items,
                 selected_id: self.annotations.selected_id,
                 editing_text_id: self.editing_text_id,
+                moving_item_id: moving_id,
                 width: cw,
                 height: ch,
                 base_bgra,
@@ -432,7 +460,18 @@ impl ScreenshotOverlayView {
         let Some(ref cache) = self.annotation_base_cache else {
             return;
         };
-        let composited = if let Some(ref draft) = self.annotations.draft {
+        let moving_item =
+            moving_id.and_then(|id| self.annotations.items.iter().find(|it| it.id == id));
+        let composited = if let Some(active_item) = moving_item {
+            composite_annotations_for_preview_excluding(
+                cache.width,
+                cache.height,
+                &cache.base_bgra,
+                std::slice::from_ref(active_item),
+                self.annotations.selected_id,
+                self.editing_text_id,
+            )
+        } else if let Some(ref draft) = self.annotations.draft {
             composite_annotations_for_preview_excluding(
                 cache.width,
                 cache.height,
@@ -511,6 +550,7 @@ impl ScreenshotOverlayView {
             self.text_box_drag = None;
             return false;
         };
+        self.cursor_local = Some((lx, ly));
         let scale = self.safe_scale();
         let dx_phys = (lx - drag.pointer_start_local.0) * scale;
         let dy_phys = (ly - drag.pointer_start_local.1) * scale;
@@ -520,6 +560,13 @@ impl ScreenshotOverlayView {
             (drag.initial_pos_phys.x + dx_phys).clamp(0.0, max_x),
             (drag.initial_pos_phys.y + dy_phys).clamp(0.0, max_y),
         );
+        if self
+            .annotations
+            .text_item_by_id(drag.text_id)
+            .is_some_and(|(cur, _, _, _)| cur == next_pos)
+        {
+            return true;
+        }
         self.annotations.set_text_pos_by_id(drag.text_id, next_pos);
         cx.notify();
         true
@@ -1044,7 +1091,8 @@ impl Render for ScreenshotOverlayView {
             ScreenshotState::Idle => None,
         };
         let is_selected = matches!(state, ScreenshotState::Selected { drag: None, .. });
-        let hovering_inside_selection = self.screenshot_cursor_context().hovering_inside_selection;
+        let cursor_ctx = self.screenshot_cursor_context();
+        let hovering_inside_selection = cursor_ctx.hovering_inside_selection;
         let show_loupe = if is_selected {
             hovering_inside_selection
                 && !self.annotating_active
@@ -1053,7 +1101,7 @@ impl Render for ScreenshotOverlayView {
         } else {
             !matches!(state, ScreenshotState::Selected { .. })
         };
-        let canvas_cursor = resolve_screenshot_cursor(self.screenshot_cursor_context());
+        let canvas_cursor = resolve_screenshot_cursor(cursor_ctx);
 
         let mut root = div()
             .id("screenshot-overlay-root")

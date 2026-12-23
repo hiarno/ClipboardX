@@ -38,6 +38,7 @@ pub enum TrayAction {
     ShowOrHide,
     OpenMenu { x: i32, y: i32 },
     StartScreenshot,
+    StartDelayedScreenshot(u8),
     ReleaseAllClickThrough,
     ToggleAllStickersHidden,
     TogglePause,
@@ -51,6 +52,8 @@ pub enum TrayAction {
 pub struct NativeTrayLabels {
     pub show_hide: String,
     pub screenshot: String,
+    pub delayed_screenshot_3s: String,
+    pub delayed_screenshot_5s: String,
     pub release_click_through: String,
     pub toggle_stickers_hidden: String,
     pub pause_toggle: String,

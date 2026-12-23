@@ -44,6 +44,7 @@ pub enum WorkerPushEvent {
     IgnoreNextCopyChanged(bool),
     VaultLocked,
     StartScreenshot,
+    StartDelayedScreenshot(u8),
     PinLatestClipboard,
     ReleaseAllClickThrough,
     ToggleAllStickersHidden,
@@ -198,6 +199,9 @@ impl WorkerIpcClient {
                             }
                             DaemonToWorkerMsg::StartScreenshot => {
                                 on_push(WorkerPushEvent::StartScreenshot);
+                            }
+                            DaemonToWorkerMsg::StartDelayedScreenshot { delay_secs } => {
+                                on_push(WorkerPushEvent::StartDelayedScreenshot(delay_secs));
                             }
                             DaemonToWorkerMsg::PinLatestClipboard => {
                                 on_push(WorkerPushEvent::PinLatestClipboard);

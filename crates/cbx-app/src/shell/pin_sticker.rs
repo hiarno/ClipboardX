@@ -25,6 +25,7 @@ use crate::history::preview::PreparedPreview;
 use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image};
 use crate::platform_bridge::start_sticker_window_drag;
 use crate::runtime::AppRuntime;
+use crate::shell::pin_persistence::PinGestureState;
 pub(crate) use crate::shell::sticker_image::decode_png_to_bgra;
 pub use crate::shell::sticker_image::transform_bgra_pixels;
 use crate::shell::sticker_ocr::StickerOcrState;
@@ -339,33 +340,9 @@ fn rgba_u32(hex: u32, alpha: f32) -> Hsla {
     .into()
 }
 
-/// Steps the sticker zoom scale smoothly within `[PIN_SCALE_MIN, PIN_SCALE_MAX]`.
-pub fn step_pin_scale(current: f32, delta_steps: f32) -> f32 {
-    let raw = current + delta_steps * PIN_SCALE_STEP;
-    ((raw * 20.0).round() / 20.0).clamp(PIN_SCALE_MIN, PIN_SCALE_MAX)
-}
-
-/// Steps the sticker opacity smoothly within `[PIN_OPACITY_MIN, PIN_OPACITY_MAX]`.
-pub fn step_pin_opacity(current: f32, delta_steps: f32) -> f32 {
-    let raw = current + delta_steps * PIN_OPACITY_STEP;
-    ((raw * 20.0).round() / 20.0).clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX)
-}
-
-/// Cycles clickable opacity presets `100% -> 80% -> 60% -> 40% -> 100%`.
-pub fn cycle_pin_opacity(current: f32) -> f32 {
-    for preset in PIN_OPACITY_PRESETS {
-        if current > preset + 0.03 {
-            return preset;
-        }
-    }
-    PIN_OPACITY_PRESETS[0]
-}
-
-/// Computes a staggered `(dx, dy)` pixel offset so simultaneous stickers never stack identically.
-pub fn next_cascade_offset(seq: u64) -> (f32, f32) {
-    let slot = (seq % 6) as f32;
-    (slot * 28.0, slot * 28.0)
-}
+pub(super) use crate::shell::pin_persistence::{
+    cycle_pin_opacity, next_cascade_offset, step_pin_opacity, step_pin_scale,
+};
 
 /// Computes total window bounds `(total_w, total_h)` including the compact sticker shadow margin.
 pub fn pin_window_total_size(base_w: f32, base_h: f32) -> (Pixels, Pixels) {
@@ -485,6 +462,7 @@ pub struct PinStickerView {
     pub(super) toolbar_hovered: bool,
     pub(super) code_selecting: bool,
     pub(super) copied_feedback: Option<(String, Instant)>,
+    pub(super) gesture_state: PinGestureState,
 }
 
 fn sticker_needs_note_textarea(payload: &PinStickerPayload) -> bool {
@@ -571,6 +549,7 @@ impl PinStickerView {
             toolbar_hovered: false,
             code_selecting: false,
             copied_feedback: None,
+            gesture_state: PinGestureState::default(),
         };
         view.maybe_sync_gpu_resolution_for_scale(window, cx);
         view
@@ -677,6 +656,7 @@ impl PinStickerView {
             self.scale = next;
             self.apply_window_size(window);
             self.maybe_sync_gpu_resolution_for_scale(window, cx);
+            self.schedule_pin_persist(cx);
             cx.notify();
         }
     }
@@ -686,6 +666,7 @@ impl PinStickerView {
             self.scale = 1.0;
             self.apply_window_size(window);
             self.maybe_sync_gpu_resolution_for_scale(window, cx);
+            self.schedule_pin_persist(cx);
             cx.notify();
         }
     }
@@ -819,6 +800,7 @@ impl PinStickerView {
         }
         if changed {
             self.apply_window_size(window);
+            self.schedule_pin_persist(cx);
             cx.notify();
         }
     }
@@ -834,6 +816,7 @@ impl PinStickerView {
         let next = cycle_pin_opacity(self.opacity);
         if (next - self.opacity).abs() > 0.001 {
             self.opacity = next;
+            self.schedule_pin_persist(cx);
             cx.notify();
         }
     }
@@ -924,6 +907,10 @@ impl PinStickerView {
                 return;
             }
         }
+        if self.nudge_pin_by_key(key, ev.keystroke.modifiers.shift, cmd_or_ctrl, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let mut handled = true;
         if self.editing_annotations {
             let changed = match key {
@@ -999,7 +986,18 @@ impl PinStickerView {
             return;
         }
         let step_dir = if dy > 0.0 { 1.0 } else { -1.0 };
-        if self.editing_annotations {
+        let ctrl_or_cmd = ev.modifiers.control || ev.modifiers.platform;
+        // Snipaste habits: plain wheel zooms image/color stickers, Shift/Ctrl/Cmd+wheel adjusts
+        // opacity, and plain wheel over long text notes still scrolls the note body.
+        let is_zoomable_directly = self.payload.item.summary.kind == ClipKind::Image
+            || self.payload.item.summary.subtype == SmartSubtype::Color;
+        let action = crate::shell::pin_persistence::classify_pin_wheel(
+            self.editing_annotations,
+            ev.modifiers.shift,
+            ctrl_or_cmd,
+            is_zoomable_directly,
+        );
+        if action == crate::shell::pin_persistence::PinWheelAction::Annotation {
             if self.annotations.adjust_wheel_with_selection(step_dir) {
                 self.rebuild_transformed_gpu_image(window, cx);
             }
@@ -1007,22 +1005,17 @@ impl PinStickerView {
             cx.stop_propagation();
             return;
         }
-        let ctrl_or_cmd = ev.modifiers.control || ev.modifiers.platform;
-        if ctrl_or_cmd {
+        if action == crate::shell::pin_persistence::PinWheelAction::Opacity {
             let next = step_pin_opacity(self.opacity, step_dir);
             if (next - self.opacity).abs() > 0.001 {
                 self.opacity = next;
+                self.schedule_pin_persist(cx);
                 cx.notify();
             }
             cx.stop_propagation();
             return;
         }
-
-        // Plain wheel zooms image and color stickers directly; for text/code/file notes,
-        // Shift+wheel zooms so regular wheel scrolling moves smoothly through long note bodies.
-        let is_zoomable_directly = self.payload.item.summary.kind == ClipKind::Image
-            || self.payload.item.summary.subtype == SmartSubtype::Color;
-        if is_zoomable_directly || ev.modifiers.shift {
+        if action == crate::shell::pin_persistence::PinWheelAction::Zoom {
             self.adjust_scale(step_dir, window, cx);
             cx.stop_propagation();
         }
@@ -1096,6 +1089,8 @@ impl PinStickerView {
             self.annotations.pointer_up();
             self.rebuild_transformed_gpu_image(window, cx);
             cx.notify();
+        } else if !self.editing_annotations {
+            self.schedule_pin_persist(cx);
         }
     }
 

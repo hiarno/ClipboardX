@@ -10,6 +10,7 @@ mod effect_executor;
 mod focus_controller;
 pub mod hover_preview;
 mod layout_transition;
+mod pin_persistence;
 pub mod pin_sticker;
 mod popup_coordinator;
 pub mod screenshot;
@@ -366,6 +367,7 @@ impl ShellController {
         } else {
             controller.borrow_mut().show_panel(cx);
         }
+        controller.borrow_mut().restore_persisted_pin_stickers(cx);
 
         let pump_ctrl = Rc::clone(&controller);
         cx.spawn(async move |cx| {
@@ -1052,25 +1054,7 @@ impl ShellController {
     }
 
     fn drain_pending_actions(&mut self, cx: &mut App) {
-        while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
-            if closed_sid == u64::MAX {
-                self.close_all_pin_stickers(cx);
-                continue;
-            }
-            let platform = Arc::clone(&self.runtime.platform);
-            self.pin_stickers.retain(|(sid, _, native, _)| {
-                if *sid == closed_sid {
-                    if let Some(h) = *native {
-                        platform
-                            .window_frame
-                            .unbind_window_role(WindowRole::PinSticker, Some(h));
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        self.drain_pin_sticker_signals(cx);
 
         while let Ok(cmd) = self.tray_menu_rx.try_recv() {
             self.handle_tray_command(cmd, cx);

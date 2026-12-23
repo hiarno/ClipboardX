@@ -173,6 +173,15 @@ impl AnnotationFsm {
         self.items.iter().any(|it| it.id == sel && it.is_scalable())
     }
 
+    /// Returns the ID of the committed annotation currently being moved or resized.
+    pub fn active_moving_item_id(&self) -> Option<u64> {
+        match self.gesture {
+            Some(ActiveGesture::Moving { item_id, .. })
+            | Some(ActiveGesture::ResizingArrow { item_id, .. }) => Some(item_id),
+            _ => None,
+        }
+    }
+
     /// Returns the topmost arrow ID and endpoint handle under `pos`, preferring the active selection.
     pub fn hit_test_arrow_endpoint(&self, pos: AnnotationPoint) -> Option<(u64, ArrowEndpoint)> {
         if let Some(sel) = self.selected_id

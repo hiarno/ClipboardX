@@ -51,6 +51,14 @@ pub fn build_tray_menu_specs(labels: &NativeTrayLabels) -> Vec<TrayMenuEntrySpec
             action: TrayAction::StartScreenshot,
         },
         TrayMenuEntrySpec::Action {
+            label: labels.delayed_screenshot_3s.clone(),
+            action: TrayAction::StartDelayedScreenshot(3),
+        },
+        TrayMenuEntrySpec::Action {
+            label: labels.delayed_screenshot_5s.clone(),
+            action: TrayAction::StartDelayedScreenshot(5),
+        },
+        TrayMenuEntrySpec::Action {
             label: labels.release_click_through.clone(),
             action: TrayAction::ReleaseAllClickThrough,
         },
@@ -604,6 +612,8 @@ mod tests {
         NativeTrayLabels {
             show_hide: "Show / Hide".to_owned(),
             screenshot: "Area Screenshot".to_owned(),
+            delayed_screenshot_3s: "Delayed Screenshot (3s)".to_owned(),
+            delayed_screenshot_5s: "Delayed Screenshot (5s)".to_owned(),
             release_click_through: "Release All Click-through".to_owned(),
             toggle_stickers_hidden: "Hide / Show All Stickers".to_owned(),
             pause_toggle: "Pause Monitoring".to_owned(),
@@ -648,6 +658,14 @@ mod tests {
                     action: TrayAction::StartScreenshot,
                 },
                 TrayMenuEntrySpec::Action {
+                    label: "Delayed Screenshot (3s)".to_owned(),
+                    action: TrayAction::StartDelayedScreenshot(3),
+                },
+                TrayMenuEntrySpec::Action {
+                    label: "Delayed Screenshot (5s)".to_owned(),
+                    action: TrayAction::StartDelayedScreenshot(5),
+                },
+                TrayMenuEntrySpec::Action {
                     label: "Release All Click-through".to_owned(),
                     action: TrayAction::ReleaseAllClickThrough,
                 },
@@ -678,6 +696,8 @@ mod tests {
         labels = NativeTrayLabels {
             show_hide: "显示 / 隐藏 ClipboardX".to_owned(),
             screenshot: "区域截图".to_owned(),
+            delayed_screenshot_3s: "延时截图 (3 秒)".to_owned(),
+            delayed_screenshot_5s: "延时截图 (5 秒)".to_owned(),
             release_click_through: "解除全部贴图穿透".to_owned(),
             toggle_stickers_hidden: "隐藏 / 显示全部贴图".to_owned(),
             pause_toggle: "恢复剪贴板监听".to_owned(),
@@ -687,15 +707,15 @@ mod tests {
         };
         let updated_specs = build_tray_menu_specs(&labels);
         assert_eq!(
-            updated_specs[4],
+            updated_specs[6],
             TrayMenuEntrySpec::Action {
                 label: "恢复剪贴板监听".to_owned(),
                 action: TrayAction::TogglePause,
             }
         );
-        assert_eq!(updated_specs[7], TrayMenuEntrySpec::Separator);
+        assert_eq!(updated_specs[9], TrayMenuEntrySpec::Separator);
         assert_eq!(
-            updated_specs[8],
+            updated_specs[10],
             TrayMenuEntrySpec::Action {
                 label: "退出 ClipboardX".to_owned(),
                 action: TrayAction::Quit,

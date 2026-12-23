@@ -437,3 +437,98 @@ fn headless_screenshot_select_mode_double_click_reedits_committed_text_and_recol
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_virtual_text_box_tracks_small_in_bounds_drag_increments(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_text_smooth_drag");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(800, 500);
+    let snap_rect = SelectionRect::new(100, 60, 560, 300);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 24,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+
+    let win = cx.open_window(size(px(800.0), px(500.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            runtime,
+            frame,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let view = win.root(cx).expect("root view");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.run_until_parked();
+
+    vcx.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx.simulate_click(point(px(220.0), px(160.0)), Modifiers::none());
+    vcx.run_until_parked();
+
+    click_selector(&mut vcx, "ss-tool-text");
+    vcx.simulate_click(point(px(200.0), px(160.0)), Modifiers::none());
+    vcx.run_until_parked();
+
+    let initial_pos = vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .iter()
+            .find_map(|it| match it.kind {
+                AnnotationKind::Text { pos, .. } => Some(pos),
+                _ => None,
+            })
+            .expect("initial text item must exist")
+    });
+
+    let handle_bounds = vcx
+        .debug_bounds("screenshot-text-drag-handle")
+        .expect("virtual text box drag handle must render");
+    let start = handle_bounds.center();
+    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    // Small 6px/3px increments remain strictly inside the occluded text box bounds and must still
+    // deliver every single pointer update smoothly without hitching.
+    for step in 1..=5 {
+        let dx = step as f32 * 6.0;
+        let dy = step as f32 * 3.0;
+        let next_pt = point(start.x + px(dx), start.y + px(dy));
+        vcx.simulate_mouse_move(next_pt, Some(MouseButton::Left), Modifiers::none());
+        vcx.run_until_parked();
+        let cur_pos = vcx.read_entity(&view, |v, _| {
+            v.annotation_items()
+                .iter()
+                .find_map(|it| match it.kind {
+                    AnnotationKind::Text { pos, .. } => Some(pos),
+                    _ => None,
+                })
+                .expect("text item during drag must exist")
+        });
+        assert!(
+            (cur_pos.x - (initial_pos.x + dx)).abs() < 1.5
+                && (cur_pos.y - (initial_pos.y + dy)).abs() < 1.5,
+            "step {step}: occluded text box dropped small drag move (expected +({dx},{dy}), initial={initial_pos:?}, cur={cur_pos:?})"
+        );
+    }
+
+    let end = point(start.x + px(30.0), start.y + px(15.0));
+    vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

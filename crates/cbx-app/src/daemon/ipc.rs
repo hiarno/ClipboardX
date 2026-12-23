@@ -110,6 +110,9 @@ pub enum DaemonToWorkerMsg {
         armed: bool,
     },
     StartScreenshot,
+    StartDelayedScreenshot {
+        delay_secs: u8,
+    },
     PinLatestClipboard,
     ReleaseAllClickThrough,
     ToggleAllStickersHidden,
@@ -643,6 +646,8 @@ mod tests {
         assert_eq!(WORKER_IPC_PROTOCOL_VERSION, 4);
         for msg in [
             DaemonToWorkerMsg::StartScreenshot,
+            DaemonToWorkerMsg::StartDelayedScreenshot { delay_secs: 3 },
+            DaemonToWorkerMsg::StartDelayedScreenshot { delay_secs: 5 },
             DaemonToWorkerMsg::PinLatestClipboard,
             DaemonToWorkerMsg::ReleaseAllClickThrough,
             DaemonToWorkerMsg::ToggleAllStickersHidden,

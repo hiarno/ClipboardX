@@ -267,6 +267,8 @@ tray:
   show_hide: "Show / Hide ClipboardX"
   screenshot: "Area Screenshot"
   delayed_screenshot: "Delayed Screenshot"
+  delayed_screenshot_3s: "Delayed Screenshot (3s)"
+  delayed_screenshot_5s: "Delayed Screenshot (5s)"
   release_click_through: "Release All Click-through"
   toggle_stickers_hidden: "Hide / Show All Stickers"
   pause_manual: "Pause Capture"

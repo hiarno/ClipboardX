@@ -267,6 +267,8 @@ tray:
   show_hide: "显示 / 隐藏 ClipboardX"
   screenshot: "区域截图"
   delayed_screenshot: "延时截图"
+  delayed_screenshot_3s: "延时截图 (3 秒)"
+  delayed_screenshot_5s: "延时截图 (5 秒)"
   release_click_through: "解除全部贴图穿透"
   toggle_stickers_hidden: "隐藏 / 显示全部贴图"
   pause_manual: "暂停监听"

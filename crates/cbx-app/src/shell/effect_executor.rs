@@ -742,10 +742,11 @@ pub(super) fn handle_worker_ui_events(
                     });
                 }
             }
-            UiEvent::WorkerAdvancePasteQueue => {
-                shell.trigger_advance_paste_queue(cx);
-            }
+            UiEvent::WorkerAdvancePasteQueue => shell.trigger_advance_paste_queue(cx),
             UiEvent::WorkerStartScreenshot => shell.start_screenshot_session(cx),
+            UiEvent::WorkerStartDelayedScreenshot(secs) => {
+                shell.start_delayed_screenshot_session(secs, cx);
+            }
             UiEvent::WorkerPinLatestClipboard => shell.pin_latest_clipboard(cx),
             UiEvent::WorkerReleaseAllClickThrough => shell.release_all_stickers_click_through(cx),
             UiEvent::WorkerToggleAllStickersHidden => shell.toggle_all_stickers_hidden(cx),
@@ -755,9 +756,7 @@ pub(super) fn handle_worker_ui_events(
                     state_changed = true;
                 }
             }
-            UiEvent::WorkerHotkeyIssueUpdated => {
-                state_changed = true;
-            }
+            UiEvent::WorkerHotkeyIssueUpdated => state_changed = true,
             UiEvent::WorkerShowPanel => shell.show_panel(cx),
             _ => {}
         }
