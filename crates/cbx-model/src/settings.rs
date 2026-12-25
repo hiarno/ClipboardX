@@ -695,8 +695,6 @@ pub struct PortablePreferences {
     pub screenshot_hotkey: String,
     #[serde(default)]
     pub pin_clipboard_hotkey: String,
-    #[serde(default = "default_true")]
-    pub screenshot_auto_pin_frameless: bool,
     pub screenshot_save_dir: Option<String>,
     #[serde(default)]
     pub quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix,
@@ -805,7 +803,6 @@ impl PortablePreferences {
             queue_paste_hotkey,
             screenshot_hotkey: default_screenshot_hotkey(),
             pin_clipboard_hotkey: String::new(),
-            screenshot_auto_pin_frameless: true,
             screenshot_save_dir: None,
             quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix::Disabled,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,

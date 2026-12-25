@@ -4,18 +4,30 @@
 //! scale/opacity stepping) and the debounced persist scheduler that writes gesture results back
 //! through the shell controller.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::ClipItemId;
-use gpui_kit::{Context, Focusable, Window};
+use cbx_model::{ClipItemId, NativeWindowHandle, WindowRole};
+use cbx_ui_primitives::ensure_embedded_fonts_registered;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Context, Entity, Focusable, Window, WindowBounds, WindowKind,
+    WindowOptions,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::platform_bridge::{
+    apply_borderless_window_chrome, extract_native_window_handle, mount_borderless_window_root,
+    resolve_window_role_app_id,
+};
 use crate::shell::ShellController;
+use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
 use crate::shell::pin_sticker::{
     PIN_OPACITY_MAX, PIN_OPACITY_MIN, PIN_OPACITY_PRESETS, PIN_OPACITY_STEP, PIN_SCALE_MAX,
-    PIN_SCALE_MIN, PIN_SCALE_STEP, PinStickerView,
+    PIN_SCALE_MIN, PIN_SCALE_STEP, PinStickerPayload, PinStickerView,
 };
 
 const PINNED_STICKERS_FILE: &str = "pinned_stickers.json";
@@ -180,6 +192,84 @@ pub(super) fn cycle_pin_opacity(current: f32) -> f32 {
 pub(super) fn next_cascade_offset(seq: u64) -> (f32, f32) {
     let slot = (seq % 6) as f32;
     (slot * 28.0, slot * 28.0)
+}
+
+/// Tracks instant screenshot stickers whose window `open_window` task is still in flight so a
+/// faster background SQLite/CAS ingest can never drop its persisted [`ClipItemId`] or leak entries.
+#[derive(Debug, Default)]
+pub(crate) struct PendingStickerClipQueue {
+    entries: HashMap<u64, Option<ClipItemId>>,
+}
+
+impl PendingStickerClipQueue {
+    /// Marks `sticker_id` as currently opening before `cx.open_window` completes.
+    pub(super) fn register_opening(&mut self, sticker_id: u64) {
+        self.entries.insert(sticker_id, None);
+    }
+
+    /// Buffers `item_id` when `sticker_id` is still in flight; returns `false` if it was already
+    /// registered, failed to open, or closed.
+    pub(super) fn record_ingested_for_opening(
+        &mut self,
+        sticker_id: u64,
+        item_id: ClipItemId,
+    ) -> bool {
+        if let Some(slot) = self.entries.get_mut(&sticker_id) {
+            *slot = Some(item_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes `sticker_id` once registered and returns any buffered [`ClipItemId`].
+    pub(super) fn take_on_registered(&mut self, sticker_id: u64) -> Option<ClipItemId> {
+        self.entries.remove(&sticker_id).flatten()
+    }
+
+    /// Removes `sticker_id` on close or window-open failure to prevent stale entries.
+    pub(super) fn cancel(&mut self, sticker_id: u64) {
+        self.entries.remove(&sticker_id);
+    }
+
+    /// Drops all in-flight entries when closing every sticker at once.
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Optional post-registration native placement executed outside GPUI `AppCell` borrows.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NativeStickerPosition {
+    pub(super) origin_x: f32,
+    pub(super) origin_y: f32,
+    pub(super) fallback_phys_x: i32,
+    pub(super) fallback_phys_y: i32,
+}
+
+/// Optional view initializer invoked inside `cx.open_window` after `PinStickerView::new`.
+pub(super) type PinStickerInitFn =
+    Box<dyn FnOnce(&mut PinStickerView, &mut Window, &mut Context<'_, PinStickerView>)>;
+
+/// Optional shell callback invoked immediately after a sticker registers in `pin_stickers`.
+pub(super) type PinStickerRegisteredFn =
+    Box<dyn FnOnce(&mut ShellController, u64, &Entity<PinStickerView>, &mut App)>;
+
+/// Shared launch specification for both clipboard-history and instant-screenshot pin stickers.
+pub(super) struct PinStickerSpawnSpec {
+    pub(super) sticker_id: u64,
+    pub(super) payload: PinStickerPayload,
+    pub(super) bounds: WindowBounds,
+    pub(super) focus: bool,
+    pub(super) error_context: &'static str,
+    pub(super) init_view: Option<PinStickerInitFn>,
+    pub(super) post_native_move: Option<NativeStickerPosition>,
+    pub(super) on_registered: Option<PinStickerRegisteredFn>,
 }
 
 /// Transient gesture state for debounce scheduling and arrow-key nudging across async native moves.
@@ -389,6 +479,160 @@ impl PinStickerView {
 }
 
 impl ShellController {
+    /// Unified window launcher shared by clipboard-history and screenshot pin stickers.
+    ///
+    /// Handles window chrome, `WindowRole::PinSticker` binding/unbinding, close callbacks,
+    /// deterministic binding of any buffered [`PendingStickerClipQueue`] clip ID, and deferred
+    /// native positioning outside GPUI `AppCell` borrows.
+    pub(super) fn spawn_pin_sticker_window(&mut self, spec: PinStickerSpawnSpec, cx: &mut App) {
+        let PinStickerSpawnSpec {
+            sticker_id,
+            mut payload,
+            bounds,
+            focus,
+            error_context,
+            init_view,
+            post_native_move,
+            on_registered,
+        } = spec;
+
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
+                focus,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
+
+        let runtime = Rc::clone(&self.runtime);
+        let platform = Arc::clone(&self.runtime.platform);
+        let close_tx = self.pin_close_tx.clone();
+        let close_all_tx = self.pin_close_tx.clone();
+        let wake = Rc::clone(&self.wake_drain);
+        let wake_all = Rc::clone(&self.wake_drain);
+        let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
+
+        ensure_embedded_fonts_registered(cx);
+        let open_task = cx.open_window(options, move |window, cx| {
+            let native = extract_native_window_handle(window);
+            opened_native_writer.set(native);
+            payload.native_handle = native;
+            schedule_pin_sticker_window_bind(native, cx);
+            let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
+                let _ = close_tx.send(sid);
+                wake();
+            });
+            let on_close_all = Rc::new(move |_cx: &mut App| {
+                let _ = close_all_tx.send(u64::MAX);
+                wake_all();
+            });
+            let view = cx.new(|cx| {
+                let mut v =
+                    PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx);
+                if let Some(init) = init_view {
+                    init(&mut v, window, cx);
+                }
+                v
+            });
+            *built_view_capture.borrow_mut() = Some(view.clone());
+            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
+        });
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
+            let registered_native = cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::PinSticker, Some(h));
+                    }
+                    return None;
+                };
+                let mut shell = ctrl.borrow_mut();
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        shell.pin_stickers.push((
+                            sticker_id,
+                            handle.into(),
+                            opened_native,
+                            view.clone(),
+                        ));
+                        schedule_pin_sticker_window_bind(opened_native, cx);
+                        if let Some(cb) = on_registered {
+                            cb(&mut shell, sticker_id, &view, cx);
+                        }
+                        if let Some(item_id) =
+                            shell.pending_sticker_clips.take_on_registered(sticker_id)
+                            && let Ok(item) = shell.runtime.engine.load_cold_clip(item_id)
+                        {
+                            view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+                            shell.persist_pin_stickers(cx);
+                        }
+                        opened_native
+                    }
+                    (Err(err), _) => {
+                        shell.pending_sticker_clips.cancel(sticker_id);
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                        tracing::warn!(error = %err, "{error_context}");
+                        None
+                    }
+                    (Ok(_), None) => {
+                        shell.pending_sticker_clips.cancel(sticker_id);
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                        None
+                    }
+                }
+            });
+            // Run native positioning outside GPUI `AppCell` borrows to avoid Win32 synchronous
+            // `WM_MOVE`/`WM_SIZE` re-borrow panics (LESSONS.md #14).
+            if let (Some(h), Some(pos)) = (registered_native, post_native_move) {
+                let moved_logical = platform.window_frame.move_window_logical_origin_to(
+                    h,
+                    pos.origin_x,
+                    pos.origin_y,
+                );
+                if !moved_logical {
+                    let _ = platform.window_frame.move_window_visual_to(
+                        h,
+                        pos.fallback_phys_x,
+                        pos.fallback_phys_y,
+                    );
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Snapshots all currently open persisted pin stickers (including latest window origins,
     /// scale, and opacity) to `<data_dir>/pinned_stickers.json`.
     pub(super) fn persist_pin_stickers(&self, cx: &mut gpui_kit::App) {
@@ -455,6 +699,7 @@ impl ShellController {
                 self.persist_pin_stickers(cx);
                 continue;
             }
+            self.pending_sticker_clips.cancel(closed_sid);
             let platform = std::sync::Arc::clone(&self.runtime.platform);
             self.pin_stickers.retain(|(sid, _, native, _)| {
                 if *sid == closed_sid {
@@ -576,5 +821,35 @@ mod tests {
             classify_pin_wheel(false, false, false, false),
             PinWheelAction::Passthrough
         );
+    }
+
+    #[test]
+    fn pending_sticker_clip_queue_handles_all_race_interleavings_without_leaks() {
+        // 1. Ingest finishes before window open registers.
+        let mut q = PendingStickerClipQueue::default();
+        q.register_opening(1);
+        assert!(q.record_ingested_for_opening(1, ClipItemId(99)));
+        assert_eq!(q.take_on_registered(1), Some(ClipItemId(99)));
+        assert_eq!(q.len(), 0);
+
+        // 2. Window open registers before ingest finishes.
+        q.register_opening(2);
+        assert_eq!(q.take_on_registered(2), None);
+        assert_eq!(q.len(), 0);
+        assert!(!q.record_ingested_for_opening(2, ClipItemId(100)));
+        assert_eq!(q.len(), 0);
+
+        // 3. Window open fails or sticker closes before ingest finishes.
+        q.register_opening(3);
+        q.cancel(3);
+        assert!(!q.record_ingested_for_opening(3, ClipItemId(101)));
+        assert_eq!(q.len(), 0);
+
+        // 4. Close-all clears all in-flight entries.
+        q.register_opening(4);
+        q.register_opening(5);
+        assert_eq!(q.len(), 2);
+        q.clear();
+        assert_eq!(q.len(), 0);
     }
 }

@@ -840,20 +840,12 @@ pub(crate) fn execute_pin_action(
 
     cx.spawn(async move |cx| match ingest_task.await {
         Ok(item_id) => {
-            for _ in 0..25 {
-                let attached = cx.update(|cx| {
-                    weak_shell.upgrade().is_none_or(|ctrl| {
-                        ctrl.borrow_mut()
-                            .attach_ingested_clip_to_sticker(sticker_id, item_id, cx)
-                    })
-                });
-                if attached {
-                    return;
+            cx.update(|cx| {
+                if let Some(ctrl) = weak_shell.upgrade() {
+                    ctrl.borrow_mut()
+                        .attach_ingested_clip_to_sticker(sticker_id, item_id, cx);
                 }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(8))
-                    .await;
-            }
+            });
         }
         Err(err) => {
             tracing::warn!(error = %err, "screenshot pin history ingest failed");

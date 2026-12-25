@@ -539,8 +539,9 @@ mod win_impl {
         Ok(frames)
     }
 
-    pub(super) fn list_visible_windows() -> Vec<ScreenWindowRect> {
+    pub(super) fn list_visible_windows(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
         struct EnumCtx {
+            exclude_own_windows: bool,
             own_pid: u32,
             out: Vec<ScreenWindowRect>,
         }
@@ -558,7 +559,7 @@ mod win_impl {
             unsafe {
                 let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
-            if pid == ctx.own_pid {
+            if ctx.exclude_own_windows && pid == ctx.own_pid {
                 return BOOL(1);
             }
             let mut cloaked = 0u32;
@@ -601,6 +602,7 @@ mod win_impl {
         }
 
         let mut ctx = EnumCtx {
+            exclude_own_windows,
             own_pid: std::process::id(),
             out: Vec::new(),
         };
@@ -658,8 +660,7 @@ impl DisplayBackend for WinDisplayBackend {
     }
 
     fn visible_window_rects(&self, exclude_own_windows: bool) -> Vec<cbx_model::ScreenWindowRect> {
-        let _ = exclude_own_windows;
-        win_impl::list_visible_windows()
+        win_impl::list_visible_windows(exclude_own_windows)
     }
 }
 

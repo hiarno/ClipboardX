@@ -27,22 +27,22 @@ use crate::history::preview::PreparedPreview;
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
-    extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
-    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
+    hover_popup_canvas_size, hover_popup_shadow_margin, mount_borderless_window_root,
+    resolve_window_role_app_id, window_shadow_margin,
 };
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
     MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
     compute_logical_popup_bounds, schedule_hover_popup_hide, schedule_main_window_placement,
-    schedule_pin_sticker_window_bind, schedule_transient_tray_popup_config,
+    schedule_transient_tray_popup_config,
 };
 use crate::shell::hover_preview::{
     HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
     HoverPreviewSpec, compute_spec_geometry_for_scale, resolve_hover_zoom_steps_for_content,
 };
 use crate::shell::pin_sticker::{
-    PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
-    next_cascade_offset, pin_window_total_size, scale_pin_base_size_for_ui_scale,
+    PinStickerPayload, compute_pin_base_size, decode_sticker_data_uri_image, next_cascade_offset,
+    pin_window_total_size, scale_pin_base_size_for_ui_scale,
 };
 use crate::shell::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::shell::{
@@ -1284,23 +1284,7 @@ impl ShellController {
             }
         };
 
-        let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(cascaded_bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
-                focus: !is_restore,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: true,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            compositor,
-        );
-
-        let mut payload = PinStickerPayload {
+        let payload = PinStickerPayload {
             sticker_id,
             item: Rc::new(item),
             prepared: Rc::new(prepared),
@@ -1313,104 +1297,42 @@ impl ShellController {
             base_h,
         };
 
-        let runtime = Rc::clone(&self.runtime);
-        let platform = Arc::clone(&self.runtime.platform);
-        let close_tx = self.pin_close_tx.clone();
-        let close_all_tx = self.pin_close_tx.clone();
-        let wake = Rc::clone(&self.wake_drain);
-        let wake_all = Rc::clone(&self.wake_drain);
-        let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
-            Rc::new(RefCell::new(None));
-        let built_view_capture = Rc::clone(&built_view_slot);
-        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
-        let opened_native_writer = Rc::clone(&opened_native_slot);
-
-        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
-            let native = extract_native_window_handle(window);
-            opened_native_writer.set(native);
-            payload.native_handle = native;
-            schedule_pin_sticker_window_bind(native, cx);
-            let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
-                let _ = close_tx.send(sid);
-                wake();
-            });
-            let on_close_all = Rc::new(move |_cx: &mut App| {
-                let _ = close_all_tx.send(u64::MAX);
-                wake_all();
-            });
-            let view = cx.new(|cx| {
-                let mut v =
-                    PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx);
-                v.apply_restored_state(
-                    restored_scale,
-                    restored_opacity,
-                    restored_rot,
-                    restored_flip_h,
-                    restored_flip_v,
-                    restored_frameless,
-                    window,
-                    cx,
-                );
-                v
-            });
-            *built_view_capture.borrow_mut() = Some(view.clone());
-            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
-        });
-
-        let weak_ctrl = self.weak_self.clone();
-        cx.spawn(async move |cx| {
-            let opened = open_task.await;
-            let built_view = built_view_slot.borrow_mut().take();
-            let opened_native = opened_native_slot.get();
-            cx.update(|cx| {
-                let Some(ctrl) = weak_ctrl.upgrade() else {
-                    if let Ok(handle) = opened {
-                        let any: AnyWindowHandle = handle.into();
-                        let _ = any.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                    }
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_frame
-                            .unbind_window_role(WindowRole::PinSticker, Some(h));
-                    }
-                    return;
-                };
-                let mut shell = ctrl.borrow_mut();
-                match (opened, built_view) {
-                    (Ok(handle), Some(view)) => {
-                        shell
-                            .pin_stickers
-                            .push((sticker_id, handle.into(), opened_native, view));
-                        schedule_pin_sticker_window_bind(opened_native, cx);
-                        if !is_restore {
-                            shell.persist_pin_stickers(cx);
-                            if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
-                                shell.handle_after_paste(cx);
-                            }
+        self.spawn_pin_sticker_window(
+            crate::shell::pin_persistence::PinStickerSpawnSpec {
+                sticker_id,
+                payload,
+                bounds: cascaded_bounds,
+                focus: !is_restore,
+                error_context: "failed to open pinned desktop sticker window",
+                init_view: Some(Box::new(move |v, window, cx| {
+                    v.apply_restored_state(
+                        restored_scale,
+                        restored_opacity,
+                        restored_rot,
+                        restored_flip_h,
+                        restored_flip_v,
+                        restored_frameless,
+                        window,
+                        cx,
+                    );
+                })),
+                post_native_move: None,
+                on_registered: Some(Box::new(move |shell, _sid, _view, cx| {
+                    if !is_restore {
+                        shell.persist_pin_stickers(cx);
+                        if shell
+                            .runtime
+                            .snapshot_config()
+                            .portable
+                            .pin_hide_panel_after_pin
+                        {
+                            shell.handle_after_paste(cx);
                         }
                     }
-                    (Err(err), _) => {
-                        if let Some(h) = opened_native {
-                            platform
-                                .window_frame
-                                .unbind_window_role(WindowRole::PinSticker, Some(h));
-                        }
-                        tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
-                    }
-                    (Ok(_), None) => {
-                        if let Some(h) = opened_native {
-                            platform
-                                .window_frame
-                                .unbind_window_role(WindowRole::PinSticker, Some(h));
-                        }
-                    }
-                }
-            });
-        })
-        .detach();
+                })),
+            },
+            cx,
+        );
     }
 
     pub(super) fn sync_pin_stickers_theme(&mut self, cx: &mut App) {
@@ -1462,6 +1384,7 @@ impl ShellController {
     }
 
     pub(super) fn close_all_pin_stickers(&mut self, cx: &mut App) {
+        self.pending_sticker_clips.clear();
         for (_, handle, native, view) in self.pin_stickers.drain(..) {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));

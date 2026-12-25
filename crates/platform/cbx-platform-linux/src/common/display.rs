@@ -88,11 +88,13 @@ mod imp {
         crate::ffi::x11_capture::linux_impl::capture_all_x11_displays()
     }
 
-    pub(super) fn list_visible_windows() -> Vec<cbx_model::ScreenWindowRect> {
+    pub(super) fn list_visible_windows(
+        exclude_own_windows: bool,
+    ) -> Vec<cbx_model::ScreenWindowRect> {
         if cbx_platform_shared::should_use_linux_wayland_backends_from_process() {
             return Vec::new();
         }
-        crate::ffi::x11_capture::linux_impl::list_x11_visible_windows()
+        crate::ffi::x11_capture::linux_impl::list_x11_visible_windows(exclude_own_windows)
     }
 }
 
@@ -181,13 +183,14 @@ impl DisplayBackend for LinuxDisplayBackend {
         }
     }
 
-    fn visible_window_rects(&self, _exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+    fn visible_window_rects(&self, exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
         #[cfg(target_os = "linux")]
         {
-            imp::list_visible_windows()
+            imp::list_visible_windows(exclude_own_windows)
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = exclude_own_windows;
             Vec::new()
         }
     }

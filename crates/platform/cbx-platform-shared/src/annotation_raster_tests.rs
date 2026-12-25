@@ -455,3 +455,220 @@ fn multiline_text_annotation_renders_second_line_below_first_line() {
         "multi-line text must paint glyphs on the second line, diff={second_line_diff}"
     );
 }
+
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_point() -> impl Strategy<Value = AnnotationPoint> {
+        (-500.0f32..=500.0f32, -500.0f32..=500.0f32).prop_map(|(x, y)| AnnotationPoint::new(x, y))
+    }
+
+    fn arb_rect() -> impl Strategy<Value = AnnotationRect> {
+        (
+            -500.0f32..=500.0f32,
+            -500.0f32..=500.0f32,
+            -200.0f32..=500.0f32,
+            -200.0f32..=500.0f32,
+        )
+            .prop_map(|(x, y, width, height)| AnnotationRect {
+                x,
+                y,
+                width,
+                height,
+            })
+    }
+
+    fn arb_annotation_kind() -> impl Strategy<Value = AnnotationKind> {
+        prop_oneof![
+            (arb_rect(), 0.0f32..=24.0f32).prop_map(|(rect, stroke_width)| {
+                AnnotationKind::Rect {
+                    rect,
+                    color: AnnotationColor::RED,
+                    stroke_width,
+                    glow_color: None,
+                }
+            }),
+            (arb_rect(), 0.0f32..=24.0f32).prop_map(|(rect, stroke_width)| {
+                AnnotationKind::Ellipse {
+                    rect,
+                    color: AnnotationColor::BLUE,
+                    stroke_width,
+                    glow_color: None,
+                }
+            }),
+            (arb_point(), arb_point(), 0.0f32..=24.0f32, any::<bool>()).prop_map(
+                |(start, end, stroke_width, tapered)| AnnotationKind::Arrow {
+                    start,
+                    end,
+                    color: AnnotationColor::GREEN,
+                    stroke_width,
+                    tapered,
+                    glow_color: None,
+                }
+            ),
+            (
+                arb_point(),
+                arb_point(),
+                1u32..=99u32,
+                0.0f32..=24.0f32,
+                1.0f32..=32.0f32,
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(start, end, number, stroke_width, badge_radius, tapered)| {
+                        AnnotationKind::NumberedArrow {
+                            start,
+                            end,
+                            number,
+                            color: AnnotationColor::AMBER,
+                            stroke_width,
+                            badge_radius,
+                            tapered,
+                            glow_color: None,
+                        }
+                    }
+                ),
+            (
+                prop::collection::vec(arb_point(), 0..6),
+                0.0f32..=24.0f32,
+                any::<bool>(),
+            )
+                .prop_map(|(points, stroke_width, highlighter)| {
+                    AnnotationKind::Freehand {
+                        points,
+                        color: AnnotationColor::PURPLE,
+                        stroke_width,
+                        highlighter,
+                        glow_color: None,
+                    }
+                }),
+            (arb_rect(), 0u32..=32u32)
+                .prop_map(|(rect, block_size)| AnnotationKind::Mosaic { rect, block_size }),
+            (
+                prop::collection::vec(arb_point(), 0..6),
+                0.0f32..=32.0f32,
+                0u32..=32u32,
+            )
+                .prop_map(|(points, stroke_width, block_size)| {
+                    AnnotationKind::MosaicStroke {
+                        points,
+                        stroke_width,
+                        block_size,
+                    }
+                }),
+            (arb_rect(), 0u32..=24u32)
+                .prop_map(|(rect, radius)| AnnotationKind::Blur { rect, radius }),
+            (arb_point(), 0.0f32..=48.0f32).prop_map(|(pos, font_size)| AnnotationKind::Text {
+                pos,
+                text: "CbX\n12".to_owned(),
+                color: AnnotationColor::WHITE,
+                font_size,
+                max_width: Some(80.0),
+            }),
+            (arb_point(), 1u32..=99u32, 0.0f32..=32.0f32).prop_map(|(pos, number, radius)| {
+                AnnotationKind::CounterBubble {
+                    pos,
+                    number,
+                    color: AnnotationColor::RED,
+                    radius,
+                    glow_color: None,
+                }
+            }),
+            (arb_rect(), any::<u8>())
+                .prop_map(|(rect, dim_alpha)| AnnotationKind::Spotlight { rect, dim_alpha }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn proptest_empty_annotations_returns_identical_buffer(
+            w in 1u32..=64u32,
+            h in 1u32..=64u32,
+            fill in any::<u8>(),
+        ) {
+            let len = (w as usize) * (h as usize) * 4;
+            let mut src = vec![fill; len];
+            src[0] = fill.wrapping_add(17);
+            let out = composite_annotations_onto_bgra(w, h, &src, &[]);
+            prop_assert_eq!(out, src);
+        }
+
+        #[test]
+        fn proptest_out_of_bounds_annotations_never_panic_and_preserve_byte_len(
+            w in 1u32..=64u32,
+            h in 1u32..=64u32,
+            kinds in prop::collection::vec(arb_annotation_kind(), 1..8),
+        ) {
+            let src = make_checker_bgra(w, h);
+            let items: Vec<AnnotationItem> = kinds
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| AnnotationItem {
+                    id: (i as u64) + 1,
+                    kind,
+                })
+                .collect();
+            let out = composite_annotations_onto_bgra(w, h, &src, &items);
+            prop_assert_eq!(out.len(), src.len());
+        }
+
+        #[test]
+        fn proptest_mosaic_destroys_source_pattern_inside_bounds_and_preserves_outside(
+            x0 in 0u32..=20u32,
+            y0 in 0u32..=20u32,
+            block_size in 4u32..=12u32,
+            extra_w in 0u32..=12u32,
+            extra_h in 0u32..=12u32,
+        ) {
+            let canvas = 32u32;
+            let rw = block_size.saturating_add(extra_w).min(canvas - x0);
+            let rh = block_size.saturating_add(extra_h).min(canvas - y0);
+            let x1 = x0 + rw;
+            let y1 = y0 + rh;
+            let src = make_checker_bgra(canvas, canvas);
+            let item = AnnotationItem {
+                id: 1,
+                kind: AnnotationKind::Mosaic {
+                    rect: AnnotationRect {
+                        x: x0 as f32,
+                        y: y0 as f32,
+                        width: rw as f32,
+                        height: rh as f32,
+                    },
+                    block_size,
+                },
+            };
+            let out = composite_annotations_onto_bgra(canvas, canvas, &src, &[item]);
+            prop_assert_eq!(out.len(), src.len());
+
+            // Every pixel strictly outside the mosaic rect must remain bit-identical.
+            for y in 0..canvas {
+                for x in 0..canvas {
+                    if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                        let idx = ((y * canvas + x) * 4) as usize;
+                        prop_assert_eq!(&out[idx..idx + 4], &src[idx..idx + 4]);
+                    }
+                }
+            }
+
+            // The first full `block_size x block_size` block must be uniformly homogenized
+            // and irreversibly differ from the alternating checker source.
+            let first_idx = ((y0 * canvas + x0) * 4) as usize;
+            let first_px = &out[first_idx..first_idx + 4];
+            let mut changed_count = 0usize;
+            for y in y0..y0 + block_size {
+                for x in x0..x0 + block_size {
+                    let idx = ((y * canvas + x) * 4) as usize;
+                    prop_assert_eq!(&out[idx..idx + 4], first_px);
+                    if out[idx..idx + 4] != src[idx..idx + 4] {
+                        changed_count += 1;
+                    }
+                }
+            }
+            prop_assert_eq!(changed_count, (block_size * block_size) as usize);
+        }
+    }
+}

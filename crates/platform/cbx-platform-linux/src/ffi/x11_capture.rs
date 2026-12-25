@@ -335,15 +335,19 @@ pub(crate) mod linux_impl {
     }
 
     /// Enumerates visible X11 top-level windows from EWMH `_NET_CLIENT_LIST_STACKING`.
-    pub(crate) fn list_x11_visible_windows() -> Vec<ScreenWindowRect> {
+    pub(crate) fn list_x11_visible_windows(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
         let _ = CStr::from_bytes_with_nul(b"_NET_CLIENT_LIST_STACKING\0");
         with_x11(|conn| {
             let stacking = conn.query_net_client_list_stacking();
-            let own: Vec<u64> = cbx_platform_shared::global_window_roles()
-                .all_registered_raw_handles()
-                .into_iter()
-                .map(|raw| raw as u64)
-                .collect();
+            let own: Vec<u64> = if exclude_own_windows {
+                cbx_platform_shared::global_window_roles()
+                    .all_registered_raw_handles()
+                    .into_iter()
+                    .map(|raw| raw as u64)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut pairs = Vec::with_capacity(stacking.len());
             for win_id in stacking {
                 if let Some(rect) = conn.window_rect(win_id as c_ulong) {

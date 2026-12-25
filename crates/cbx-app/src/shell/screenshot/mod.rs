@@ -308,7 +308,7 @@ impl ShellController {
             let opened = open_task.await;
             let built_view = built_view_slot.borrow_mut().take();
             let opened_native = native_slot.get();
-            cx.update(|cx| {
+            let registered_native = cx.update(|cx| {
                 let remaining = pending_count.get().saturating_sub(1);
                 pending_count.set(remaining);
 
@@ -322,7 +322,7 @@ impl ShellController {
                             .window_frame
                             .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
                     }
-                    return;
+                    return None;
                 };
                 let mut shell = ctrl.borrow_mut();
                 if remaining == 0 {
@@ -343,21 +343,17 @@ impl ShellController {
                             .window_frame
                             .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
                     }
-                    return;
+                    return None;
                 }
 
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
-                        if let Some(h) = opened_native {
-                            platform
-                                .window_frame
-                                .configure_screenshot_overlay_window(h, frame_bounds);
-                        }
                         shell.screenshot_overlays.push(OpenScreenshotOverlay {
                             handle: handle.into(),
                             native: opened_native,
                             view,
                         });
+                        opened_native
                     }
                     (Err(err), _) => {
                         if let Some(h) = opened_native {
@@ -366,6 +362,7 @@ impl ShellController {
                                 .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
                         }
                         tracing::warn!(error = %err, "failed to open screenshot overlay window");
+                        None
                     }
                     (Ok(_), None) => {
                         if let Some(h) = opened_native {
@@ -373,9 +370,17 @@ impl ShellController {
                                 .window_frame
                                 .unbind_window_role(WindowRole::ScreenshotOverlay, Some(h));
                         }
+                        None
                     }
                 }
             });
+            // Configure native overlay geometry/level outside GPUI `AppCell` borrows to avoid
+            // Win32 synchronous `WM_MOVE`/`WM_SIZE` re-borrow panics (LESSONS.md #14).
+            if let Some(h) = registered_native {
+                platform
+                    .window_frame
+                    .configure_screenshot_overlay_window(h, frame_bounds);
+            }
         })
         .detach();
     }
@@ -645,10 +650,9 @@ impl ShellController {
             bgra_bytes,
         } = req;
         use crate::history::preview::PreparedPreview;
-        use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
+        use crate::shell::pin_persistence::{NativeStickerPosition, PinStickerSpawnSpec};
         use crate::shell::pin_sticker::{
-            PIN_WINDOW_MARGIN, PinStickerMode, PinStickerPayload, PinStickerView,
-            pin_window_total_size,
+            PIN_WINDOW_MARGIN, PinStickerMode, PinStickerPayload, pin_window_total_size,
         };
 
         self.close_hover_preview(cx);
@@ -702,23 +706,9 @@ impl ShellController {
 
         let sticker_id = self.pin_sticker_seq;
         self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
-        let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
-                focus: true,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: true,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            compositor,
-        );
+        self.pending_sticker_clips.register_opening(sticker_id);
 
-        let mut payload = PinStickerPayload {
+        let payload = PinStickerPayload {
             sticker_id,
             item: Rc::new(placeholder_item),
             prepared: Rc::new(prepared),
@@ -731,121 +721,52 @@ impl ShellController {
             base_h,
         };
 
-        let runtime = Rc::clone(&self.runtime);
-        let platform = Arc::clone(&self.runtime.platform);
-        let close_tx = self.pin_close_tx.clone();
-        let close_all_tx = self.pin_close_tx.clone();
-        let wake = Rc::clone(&self.wake_drain);
-        let wake_all = Rc::clone(&self.wake_drain);
-        let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
-            Rc::new(RefCell::new(None));
-        let built_view_capture = Rc::clone(&built_view_slot);
-        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
-        let opened_native_writer = Rc::clone(&opened_native_slot);
-
-        ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
-            let native = extract_native_window_handle(window);
-            opened_native_writer.set(native);
-            payload.native_handle = native;
-            schedule_pin_sticker_window_bind(native, cx);
-            let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
-                let _ = close_tx.send(sid);
-                wake();
-            });
-            let on_close_all = Rc::new(move |_cx: &mut App| {
-                let _ = close_all_tx.send(u64::MAX);
-                wake_all();
-            });
-            let view = cx.new(|cx| {
-                PinStickerView::new(runtime, payload, on_close, on_close_all, window, cx)
-            });
-            *built_view_capture.borrow_mut() = Some(view.clone());
-            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
-        });
-
-        let weak_ctrl = self.weak_self.clone();
-        cx.spawn(async move |cx| {
-            let opened = open_task.await;
-            let built_view = built_view_slot.borrow_mut().take();
-            let opened_native = opened_native_slot.get();
-            cx.update(|cx| {
-                let Some(ctrl) = weak_ctrl.upgrade() else {
-                    if let Ok(handle) = opened {
-                        let any: AnyWindowHandle = handle.into();
-                        let _ = any.update(cx, |_, window, _| window.remove_window());
-                    }
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_frame
-                            .unbind_window_role(WindowRole::PinSticker, Some(h));
-                    }
-                    return;
-                };
-                let mut shell = ctrl.borrow_mut();
-                match (opened, built_view) {
-                    (Ok(handle), Some(view)) => {
-                        if let Some(h) = opened_native {
-                            let moved_logical = platform
-                                .window_frame
-                                .move_window_logical_origin_to(h, origin_x, origin_y);
-                            if !moved_logical {
-                                let margin_phys = (PIN_WINDOW_MARGIN * scale).round() as i32;
-                                let _ = platform.window_frame.move_window_visual_to(
-                                    h,
-                                    selection.0.saturating_sub(margin_phys),
-                                    selection.1.saturating_sub(margin_phys),
-                                );
-                            }
-                        }
-                        shell
-                            .pin_stickers
-                            .push((sticker_id, handle.into(), opened_native, view));
-                        schedule_pin_sticker_window_bind(opened_native, cx);
-                    }
-                    (Err(err), _) => {
-                        if let Some(h) = opened_native {
-                            platform
-                                .window_frame
-                                .unbind_window_role(WindowRole::PinSticker, Some(h));
-                        }
-                        tracing::warn!(error = %err, "failed to open pinned screenshot sticker");
-                    }
-                    (Ok(_), None) => {
-                        if let Some(h) = opened_native {
-                            platform
-                                .window_frame
-                                .unbind_window_role(WindowRole::PinSticker, Some(h));
-                        }
-                    }
-                }
-            });
-        })
-        .detach();
+        let margin_phys = (PIN_WINDOW_MARGIN * scale).round() as i32;
+        self.spawn_pin_sticker_window(
+            PinStickerSpawnSpec {
+                sticker_id,
+                payload,
+                bounds,
+                focus: true,
+                error_context: "failed to open pinned screenshot sticker",
+                init_view: None,
+                post_native_move: Some(NativeStickerPosition {
+                    origin_x,
+                    origin_y,
+                    fallback_phys_x: selection.0.saturating_sub(margin_phys),
+                    fallback_phys_y: selection.1.saturating_sub(margin_phys),
+                }),
+                on_registered: None,
+            },
+            cx,
+        );
         sticker_id
     }
 
-    /// Binds a newly persisted [`cbx_model::ClipItemId`] to an already-open screenshot sticker.
-    /// Returns `true` when the target sticker was found (or the clip could not be loaded), and
-    /// `false` if the sticker window open task has not yet finished registering.
+    /// Binds a newly persisted [`cbx_model::ClipItemId`] to a screenshot sticker.
+    ///
+    /// If the sticker window is already registered, binds immediately and persists; if its
+    /// `cx.open_window` task is still in flight, buffers the ID in `pending_sticker_clips` so
+    /// [`ShellController::spawn_pin_sticker_window`] consumes it deterministically on arrival.
     pub(crate) fn attach_ingested_clip_to_sticker(
         &mut self,
         sticker_id: u64,
         item_id: cbx_model::ClipItemId,
         cx: &mut App,
-    ) -> bool {
-        let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
-            return true;
-        };
+    ) {
         if let Some((_, _, _, view)) = self
             .pin_stickers
             .iter()
             .find(|(sid, _, _, _)| *sid == sticker_id)
         {
-            view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
-            self.persist_pin_stickers(cx);
-            return true;
+            if let Ok(item) = self.runtime.engine.load_cold_clip(item_id) {
+                view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+                self.persist_pin_stickers(cx);
+            }
+            return;
         }
-        false
+        let _ = self
+            .pending_sticker_clips
+            .record_ingested_for_opening(sticker_id, item_id);
     }
 }

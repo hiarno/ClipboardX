@@ -2,9 +2,11 @@
 //! pin-sticker windows, rounded-corner hit-test pass-through, capture exclusion, and zero-tear
 //! atomic transitions.
 
+#[cfg(any(target_os = "windows", test))]
+use cbx_model::ScreenRect;
 use cbx_model::{AppConfig, BASE_DPI, NativeWindowHandle, WindowRole};
 #[cfg(target_os = "windows")]
-use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
+use cbx_model::{ScreenPoint, WindowResizeEdge};
 use cbx_platform_shared::WindowFrameBackend;
 
 /// Computes the outer Win32 `(min_track, max_track)` sizes for `WM_GETMINMAXINFO`, ensuring
@@ -29,6 +31,24 @@ pub fn compute_win32_main_track_bounds(
         .saturating_add(nc_delta.1.max(0))
         .max(min_outer.1);
     (min_outer, (max_outer_w, max_outer_h))
+}
+
+/// Converts a half-open physical [`ScreenRect`] `(l, t, r, b)` into Win32 `(x, y, width, height)`
+/// bounds for `SetWindowPos`, returning `None` for empty or inverted rectangles.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_win32_overlay_bounds(
+    phys_bounds: ScreenRect,
+) -> Option<(i32, i32, i32, i32)> {
+    let (l, t, r, b) = phys_bounds;
+    if r <= l || b <= t {
+        return None;
+    }
+    let w = r.saturating_sub(l);
+    let h = b.saturating_sub(t);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((l, t, w, h))
 }
 
 /// Windows native implementation of [`WindowFrameBackend`].
@@ -98,10 +118,10 @@ mod frame {
         HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
         LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE,
         SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-        WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
-        WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT,
     };
     use windows::core::PCWSTR;
@@ -275,6 +295,38 @@ mod frame {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn configure_screenshot_overlay_window(
+        handle: NativeWindowHandle,
+        phys_bounds: ScreenRect,
+    ) {
+        let NativeWindowHandle::Win32Hwnd(nz) = handle else {
+            return;
+        };
+        let Some((x, y, w, h)) = super::compute_win32_overlay_bounds(phys_bounds) else {
+            return;
+        };
+        let raw = nz.get() as usize;
+        if !is_hwnd_live(raw) {
+            return;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)` and `(x, y, w, h)` are strictly positive dimensions.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_ex = ex | (WS_EX_TOPMOST.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
         }
     }
 
@@ -1137,6 +1189,14 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         crate::ffi::layered_curtain::finish_atomic_window_transition(wait_vsync);
     }
 
+    fn configure_screenshot_overlay_window(
+        &self,
+        handle: NativeWindowHandle,
+        phys_bounds: ScreenRect,
+    ) {
+        frame::configure_screenshot_overlay_window(handle, phys_bounds);
+    }
+
     fn set_window_click_through(&self, handle: NativeWindowHandle, enabled: bool) -> bool {
         frame::set_window_click_through(handle, enabled)
     }
@@ -1323,5 +1383,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compute_win32_overlay_bounds_handles_primary_negative_and_degenerate_rects() {
+        assert_eq!(
+            compute_win32_overlay_bounds((0, 0, 1920, 1080)),
+            Some((0, 0, 1920, 1080))
+        );
+        assert_eq!(
+            compute_win32_overlay_bounds((-1920, -240, 0, 840)),
+            Some((-1920, -240, 1920, 1080))
+        );
+        assert_eq!(compute_win32_overlay_bounds((100, 100, 100, 500)), None);
+        assert_eq!(compute_win32_overlay_bounds((100, 500, 400, 100)), None);
+        assert_eq!(compute_win32_overlay_bounds((500, 100, 200, 400)), None);
     }
 }

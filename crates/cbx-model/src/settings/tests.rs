@@ -24,7 +24,6 @@ fn default_config_is_valid_and_capability_aware() {
     );
     assert_eq!(cfg.portable.screenshot_hotkey, "F13");
     assert!(cfg.portable.pin_clipboard_hotkey.is_empty());
-    assert!(cfg.portable.screenshot_auto_pin_frameless);
     assert!(cfg.local.launch_at_startup);
     assert!(!cfg.local.background_auto_update);
     assert_eq!(cfg.portable.retention.max_days, 30);
@@ -51,6 +50,19 @@ fn default_config_is_valid_and_capability_aware() {
     assert_eq!(cfg.effective_left_column_width(), 280.0);
     assert_eq!(SettingsTab::ALL.len(), 9);
     assert_eq!(SettingsTab::GROUPS.len(), 3);
+}
+
+#[test]
+fn legacy_toml_with_removed_screenshot_auto_pin_frameless_still_deserializes() {
+    let raw = r#"
+[portable]
+screenshot_auto_pin_frameless = true
+screenshot_hotkey = "F13"
+"#;
+    let parsed: AppConfig = toml::from_str(raw).unwrap_or_else(|err| {
+        panic!("legacy TOML with removed field must deserialize cleanly: {err}")
+    });
+    assert_eq!(parsed.portable.screenshot_hotkey, "F13");
 }
 
 #[test]
