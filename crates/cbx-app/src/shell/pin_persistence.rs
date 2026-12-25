@@ -901,3 +901,7 @@ mod tests {
         assert_eq!(q.len(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "interrupt_matrix_tests.rs"]
+mod interrupt_matrix_tests;
