@@ -7,7 +7,7 @@
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
-    clamp_badge_center_to_canvas, numbered_arrow_badge_center,
+    clamp_badge_center_to_canvas, numbered_arrow_badge_center, step_badge_font_size,
 };
 use cbx_ui_primitives::ui_font_family;
 use gpui_kit::prelude::*;
@@ -459,7 +459,7 @@ fn paint_vector_item(window: &mut Window, xf: CanvasXform, item: &AnnotationItem
             glow_color,
             ..
         } => {
-            let rad = badge_radius.max(10.0);
+            let rad = badge_radius.max(8.0);
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             if (dx * dx + dy * dy).sqrt() >= 1.0 {
@@ -600,10 +600,10 @@ fn paint_arrow(window: &mut Window, xf: CanvasXform, spec: ArrowSpec) {
     if tapered {
         let px_v = -uy;
         let py_v = ux;
-        let head_len = (sw * 4.6).clamp(10.0, 72.0).min(len * 0.48);
-        let neck_half = (sw * 1.05).clamp(1.6, 14.0).min(len * 0.16);
-        let start_half = (sw * 0.28).clamp(0.5, 3.2).min(neck_half * 0.5);
-        let head_half = (head_len * 0.58).max(neck_half + 1.5).min(len * 0.42);
+        let head_len = (sw * 5.2).clamp(14.0, 80.0).min(len * 0.48);
+        let neck_half = (sw * 1.35).clamp(2.2, 16.0).min(len * 0.16);
+        let start_half = (sw * 0.42).clamp(0.8, 4.0).min(neck_half * 0.5);
+        let head_half = (head_len * 0.60).max(neck_half + 2.0).min(len * 0.42);
         let neck_x = end.x - ux * head_len;
         let neck_y = end.y - uy * head_len;
         let build_poly = |pb: &mut PathBuilder| {
@@ -742,6 +742,10 @@ fn paint_selection_handles(window: &mut Window, xf: CanvasXform, item: &Annotati
             height: bounds.height + 6.0 * xf.scale_y,
         };
         paint_dashed_rect(window, xf, padded, rgba(0x0A84_FFDC), 1.5, &[5.0, 3.0]);
+        paint_box_handles(window, xf, bounds, true);
+    } else if let Some(bounds) = item.freehand_bounding_rect() {
+        paint_dashed_rect(window, xf, bounds, dash_blue, 1.25, &[5.0, 3.0]);
+        paint_box_handles(window, xf, bounds, false);
     } else if let Some(bounds) = item.rect_bounds() {
         let b = AnnotationRect {
             x: bounds.x,
@@ -764,24 +768,61 @@ fn paint_selection_handles(window: &mut Window, xf: CanvasXform, item: &Annotati
             (b.x, by),
             (b.x, my),
         ] {
-            let (cx, cy) = map_point_local(
-                xf.ox,
-                xf.oy,
-                xf.scale_x,
-                xf.scale_y,
-                AnnotationPoint::new(hx, hy),
-            );
-            let mut fill_pb = PathBuilder::fill();
-            push_circle_path(&mut fill_pb, cx, cy, 4.5);
-            if let Ok(path) = fill_pb.build() {
-                window.paint_path(path, white);
-            }
-            let mut stroke_pb = stroke_builder(1.75, LineCap::Butt, LineJoin::Round);
-            push_circle_path(&mut stroke_pb, cx, cy, 4.5);
-            if let Ok(path) = stroke_pb.build() {
-                window.paint_path(path, blue);
-            }
+            paint_handle_dot(window, xf, hx, hy, 4.5, white, blue);
         }
+    }
+}
+
+fn paint_box_handles(
+    window: &mut Window,
+    xf: CanvasXform,
+    bounds: AnnotationRect,
+    include_sides: bool,
+) {
+    let white = rgba(0xFFFF_FFFF);
+    let blue = rgba(0x0A84_FFFF);
+    let rx = bounds.x + bounds.width;
+    let by = bounds.y + bounds.height;
+    let my = bounds.y + bounds.height * 0.5;
+    for (hx, hy) in [
+        (bounds.x, bounds.y),
+        (rx, bounds.y),
+        (rx, by),
+        (bounds.x, by),
+    ] {
+        paint_handle_dot(window, xf, hx, hy, 4.5, white, blue);
+    }
+    if include_sides {
+        paint_handle_dot(window, xf, bounds.x, my, 4.0, white, blue);
+        paint_handle_dot(window, xf, rx, my, 4.0, white, blue);
+    }
+}
+
+fn paint_handle_dot(
+    window: &mut Window,
+    xf: CanvasXform,
+    hx: f32,
+    hy: f32,
+    radius: f32,
+    white: Rgba,
+    blue: Rgba,
+) {
+    let (cx, cy) = map_point_local(
+        xf.ox,
+        xf.oy,
+        xf.scale_x,
+        xf.scale_y,
+        AnnotationPoint::new(hx, hy),
+    );
+    let mut fill_pb = PathBuilder::fill();
+    push_circle_path(&mut fill_pb, cx, cy, radius);
+    if let Ok(path) = fill_pb.build() {
+        window.paint_path(path, white);
+    }
+    let mut stroke_pb = stroke_builder(1.75, LineCap::Butt, LineJoin::Round);
+    push_circle_path(&mut stroke_pb, cx, cy, radius);
+    if let Ok(path) = stroke_pb.build() {
+        window.paint_path(path, blue);
     }
 }
 
@@ -804,7 +845,7 @@ fn collect_badge_labels(
                 badge_radius,
                 ..
             } => {
-                let rad = badge_radius.max(10.0);
+                let rad = badge_radius.max(8.0);
                 let raw = numbered_arrow_badge_center(start, end, rad);
                 (
                     clamp_badge_center_to_canvas(raw, rad, canvas_w_phys, canvas_h_phys),
@@ -826,7 +867,7 @@ fn collect_badge_labels(
         let cx = center.x / scale_x;
         let cy = center.y / scale_y;
         let label = number.to_string();
-        let font_px = rad * if label.len() > 1 { 0.98 } else { 1.25 };
+        let font_px = step_badge_font_size(rad, label.len());
         let ink = if color == AnnotationColor::WHITE {
             rgba(0x0000_00FF)
         } else {

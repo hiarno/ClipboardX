@@ -11,7 +11,7 @@ pub const ANNOTATION_FONT_MIN: f32 = 10.0;
 pub const ANNOTATION_FONT_MAX: f32 = 144.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum ActiveGesture {
+pub(super) enum ActiveGesture {
     Drawing {
         anchor: AnnotationPoint,
     },
@@ -26,6 +26,16 @@ enum ActiveGesture {
         pushed_undo: bool,
     },
     ResizingRect {
+        item_id: u64,
+        handle: ResizeHandle,
+        pushed_undo: bool,
+    },
+    ResizingText {
+        item_id: u64,
+        handle: ResizeHandle,
+        pushed_undo: bool,
+    },
+    ResizingFreehand {
         item_id: u64,
         handle: ResizeHandle,
         pushed_undo: bool,
@@ -56,7 +66,8 @@ pub struct AnnotationFsm {
     undo_stack: Vec<Vec<AnnotationItem>>,
     redo_stack: Vec<Vec<AnnotationItem>>,
     next_id: u64,
-    gesture: Option<ActiveGesture>,
+    pub(super) gesture: Option<ActiveGesture>,
+    pub(super) resize_snapshot: Option<AnnotationItem>,
 }
 
 impl Default for AnnotationFsm {
@@ -90,6 +101,7 @@ impl AnnotationFsm {
             redo_stack: Vec::new(),
             next_id: 1,
             gesture: None,
+            resize_snapshot: None,
         }
     }
 
@@ -204,6 +216,7 @@ impl AnnotationFsm {
         let had = self.draft.is_some() || self.gesture.is_some();
         self.draft = None;
         self.gesture = None;
+        self.resize_snapshot = None;
         had
     }
 
@@ -216,6 +229,7 @@ impl AnnotationFsm {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.gesture = None;
+        self.resize_snapshot = None;
         self.canvas_size = None;
     }
 
@@ -288,27 +302,11 @@ impl AnnotationFsm {
         match self.gesture {
             Some(ActiveGesture::Moving { item_id, .. })
             | Some(ActiveGesture::ResizingArrow { item_id, .. })
-            | Some(ActiveGesture::ResizingRect { item_id, .. }) => Some(item_id),
+            | Some(ActiveGesture::ResizingRect { item_id, .. })
+            | Some(ActiveGesture::ResizingText { item_id, .. })
+            | Some(ActiveGesture::ResizingFreehand { item_id, .. }) => Some(item_id),
             _ => None,
         }
-    }
-
-    /// Returns the topmost rect-based annotation ID and resize handle under `pos`.
-    pub fn hit_test_rect_handle(&self, pos: AnnotationPoint) -> Option<(u64, ResizeHandle)> {
-        let s = self.display_scale;
-        if let Some(sel) = self.selected_id
-            && let Some(item) = self.items.iter().find(|it| it.id == sel)
-            && let Some(handle) = item.hit_test_rect_handle_with_scale(pos, 10.0, s)
-        {
-            return Some((sel, handle));
-        }
-        if self.tool == AnnotationTool::Select {
-            return self.items.iter().rev().find_map(|it| {
-                it.hit_test_rect_handle_with_scale(pos, 10.0, s)
-                    .map(|h| (it.id, h))
-            });
-        }
-        None
     }
 
     /// Returns `true` when `pos` lies inside the currently selected annotation.
@@ -367,21 +365,6 @@ impl AnnotationFsm {
             self.set_stroke_width(self.stroke_width + delta_steps);
         }
         false
-    }
-
-    /// Returns the topmost arrow ID and endpoint handle under `pos`, preferring the active selection.
-    pub fn hit_test_arrow_endpoint(&self, pos: AnnotationPoint) -> Option<(u64, ArrowEndpoint)> {
-        let s = self.display_scale;
-        if let Some(sel) = self.selected_id
-            && let Some(item) = self.items.iter().find(|it| it.id == sel)
-            && let Some(ep) = item.hit_test_arrow_endpoint_with_scale(pos, s)
-        {
-            return Some((sel, ep));
-        }
-        self.items.iter().rev().find_map(|it| {
-            it.hit_test_arrow_endpoint_with_scale(pos, s)
-                .map(|ep| (it.id, ep))
-        })
     }
 
     /// Uniformly scales the currently selected annotation about its geometric center.
@@ -506,13 +489,8 @@ impl AnnotationFsm {
                 });
                 return;
             }
-            if let Some((item_id, handle)) = self.hit_test_rect_handle(pos) {
-                self.selected_id = Some(item_id);
-                self.gesture = Some(ActiveGesture::ResizingRect {
-                    item_id,
-                    handle,
-                    pushed_undo: false,
-                });
+            if let Some((item_id, handle)) = self.hit_test_transform_handle(pos) {
+                self.begin_transform_handle(item_id, handle);
                 return;
             }
             let hit = self.hit_test_item(pos);
@@ -560,14 +538,8 @@ impl AnnotationFsm {
                 });
                 return;
             }
-            if let Some(handle) =
-                item.hit_test_rect_handle_with_scale(pos, 10.0, self.display_scale)
-            {
-                self.gesture = Some(ActiveGesture::ResizingRect {
-                    item_id: sel,
-                    handle,
-                    pushed_undo: false,
-                });
+            if let Some((_, handle)) = self.hit_test_transform_handle(pos) {
+                self.begin_transform_handle(sel, handle);
                 return;
             }
             if item.hit_test_with_scale_in_canvas(pos, self.display_scale, self.canvas_size) {
@@ -582,13 +554,12 @@ impl AnnotationFsm {
 
         let id = self.alloc_id();
         let glow_color = self.effective_glow_color();
-        let badge_s = self.display_scale.clamp(1.0, 4.0);
         match self.tool {
             AnnotationTool::CounterBubble => {
                 self.push_undo_snapshot();
                 let number = self.next_step_number();
-                let radius = ((10.0 + self.stroke_width * 1.2) * badge_s)
-                    .clamp(12.0 * badge_s, 28.0 * badge_s);
+                let radius =
+                    cbx_model::counter_bubble_radius(self.stroke_width, self.display_scale);
                 self.items.push(AnnotationItem {
                     id,
                     kind: AnnotationKind::CounterBubble {
@@ -655,8 +626,8 @@ impl AnnotationFsm {
             }
             AnnotationTool::NumberedArrow => {
                 let number = self.next_step_number();
-                let badge_radius = ((11.0 + self.stroke_width * 1.4) * badge_s)
-                    .clamp(13.0 * badge_s, 30.0 * badge_s);
+                let badge_radius =
+                    cbx_model::numbered_arrow_badge_radius(self.stroke_width, self.display_scale);
                 self.draft = Some(AnnotationItem {
                     id,
                     kind: AnnotationKind::NumberedArrow {
@@ -737,132 +708,6 @@ impl AnnotationFsm {
 
     pub fn pointer_move(&mut self, pos: AnnotationPoint) {
         self.pointer_move_with_modifiers(pos, false);
-    }
-
-    pub fn pointer_move_with_modifiers(&mut self, pos: AnnotationPoint, shift_held: bool) {
-        let Some(gesture) = self.gesture else {
-            return;
-        };
-        match gesture {
-            ActiveGesture::Drawing { anchor } => {
-                if let Some(ref mut draft) = self.draft {
-                    match &mut draft.kind {
-                        AnnotationKind::Rect { rect, .. }
-                        | AnnotationKind::Ellipse { rect, .. } => {
-                            *rect = if shift_held {
-                                cbx_model::snap_rect_square_from_anchor(anchor, pos)
-                            } else {
-                                AnnotationRect::from_points(anchor, pos)
-                            };
-                        }
-                        AnnotationKind::Mosaic { rect, .. }
-                        | AnnotationKind::Blur { rect, .. }
-                        | AnnotationKind::Spotlight { rect, .. } => {
-                            *rect = AnnotationRect::from_points(anchor, pos);
-                        }
-                        AnnotationKind::Arrow { end, .. }
-                        | AnnotationKind::NumberedArrow { end, .. } => {
-                            *end = if shift_held {
-                                cbx_model::snap_arrow_endpoint_45_deg(anchor, pos)
-                            } else {
-                                pos
-                            };
-                        }
-                        AnnotationKind::Freehand { points, .. }
-                        | AnnotationKind::MosaicStroke { points, .. }
-                        | AnnotationKind::EraserStroke { points, .. } => {
-                            let should_push = points.last().is_none_or(|last| {
-                                let dx = pos.x - last.x;
-                                let dy = pos.y - last.y;
-                                dx * dx + dy * dy >= 2.25
-                            });
-                            if should_push {
-                                points.push(pos);
-                            }
-                        }
-                        AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => {}
-                    }
-                }
-            }
-            ActiveGesture::Moving {
-                item_id,
-                last_pos,
-                pushed_undo,
-            } => {
-                let dx = pos.x - last_pos.x;
-                let dy = pos.y - last_pos.y;
-                if dx.abs() < 0.01 && dy.abs() < 0.01 {
-                    return;
-                }
-                if !pushed_undo {
-                    self.push_undo_snapshot();
-                }
-                if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-                    item.translate(dx, dy);
-                }
-                self.gesture = Some(ActiveGesture::Moving {
-                    item_id,
-                    last_pos: pos,
-                    pushed_undo: true,
-                });
-            }
-            ActiveGesture::ResizingArrow {
-                item_id,
-                endpoint,
-                pushed_undo,
-            } => {
-                if !pushed_undo {
-                    self.push_undo_snapshot();
-                }
-                if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-                    let target = if shift_held && let Some((start, end)) = item.arrow_endpoints() {
-                        let anchor = match endpoint {
-                            ArrowEndpoint::Start => end,
-                            ArrowEndpoint::End => start,
-                        };
-                        cbx_model::snap_arrow_endpoint_45_deg(anchor, pos)
-                    } else {
-                        pos
-                    };
-                    let _ = item.set_arrow_endpoint(endpoint, target);
-                }
-                self.gesture = Some(ActiveGesture::ResizingArrow {
-                    item_id,
-                    endpoint,
-                    pushed_undo: true,
-                });
-            }
-            ActiveGesture::ResizingRect {
-                item_id,
-                handle,
-                pushed_undo,
-            } => {
-                if !pushed_undo {
-                    self.push_undo_snapshot();
-                }
-                if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-                    let _ = item.resize_rect_handle(handle, pos);
-                }
-                self.gesture = Some(ActiveGesture::ResizingRect {
-                    item_id,
-                    handle,
-                    pushed_undo: true,
-                });
-            }
-        }
-    }
-
-    pub fn pointer_up(&mut self) {
-        if let Some(draft) = self.draft.take()
-            && draft.is_meaningful_draft()
-        {
-            self.push_undo_snapshot();
-            let id = draft.id;
-            let selectable = draft.is_scalable();
-            self.items.push(draft);
-            self.selected_id = selectable.then_some(id);
-        }
-        self.gesture = None;
     }
 
     /// Returns the topmost annotation ID under `pos` (borders before hollow interiors).
@@ -1257,19 +1102,19 @@ impl AnnotationFsm {
                 stroke_width,
                 glow_color,
                 ..
-            } if numbered => {
-                let bs = self.display_scale.clamp(1.0, 4.0);
-                AnnotationKind::NumberedArrow {
-                    start: *start,
-                    end: *end,
-                    number: next_num,
-                    color: *color,
-                    stroke_width: *stroke_width,
-                    badge_radius: ((11.0 + *stroke_width * 1.4) * bs).clamp(13.0 * bs, 30.0 * bs),
-                    tapered,
-                    glow_color: *glow_color,
-                }
-            }
+            } if numbered => AnnotationKind::NumberedArrow {
+                start: *start,
+                end: *end,
+                number: next_num,
+                color: *color,
+                stroke_width: *stroke_width,
+                badge_radius: cbx_model::numbered_arrow_badge_radius(
+                    *stroke_width,
+                    self.display_scale,
+                ),
+                tapered,
+                glow_color: *glow_color,
+            },
             AnnotationKind::Arrow {
                 start,
                 end,
@@ -1482,7 +1327,7 @@ impl AnnotationFsm {
             .saturating_add(1)
     }
 
-    fn push_undo_snapshot(&mut self) {
+    pub(super) fn push_undo_snapshot(&mut self) {
         self.undo_stack.push(self.items.clone());
         self.redo_stack.clear();
     }
@@ -1492,6 +1337,9 @@ impl AnnotationFsm {
         self.push_undo_snapshot();
     }
 }
+
+#[path = "annotation_resize.rs"]
+mod annotation_resize;
 
 #[cfg(test)]
 #[path = "annotation_fsm_tests.rs"]

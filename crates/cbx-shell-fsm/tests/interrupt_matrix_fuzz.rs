@@ -308,8 +308,8 @@ fn expected_roundtrip_width(tool: AnnotationTool, requested: f32, display_scale:
             } else {
                 1.0
             };
-            let radius = ((10.0 + w * 1.2) * s).clamp(12.0 * s, 28.0 * s);
-            ((radius / s - 10.0) / 1.2).clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX)
+            let radius = cbx_model::counter_bubble_radius(w, display_scale);
+            ((radius / s - 7.5) / 0.85).clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX)
         }
         _ => w,
     }

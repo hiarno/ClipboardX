@@ -13,7 +13,7 @@ use cbx_model::{
 use cbx_platform::SystemBackend;
 use cbx_ui_primitives::{
     AppIcon, KitIcon, ThemePalette, app_icon, brand_app_icon, inter_font_family, kit_icon,
-    reset_blind_drag_click_guard, was_blind_drag_consumed,
+    reset_blind_drag_click_guard, settings_close_button, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, MouseButton, div, px};
@@ -1058,15 +1058,30 @@ impl SettingsView {
                                     ),
                             ),
                     )
-                    .child(external_pill_btn(
-                        "credits-license-external-btn",
-                        &crate::t!("settings.about.view_license_btn"),
-                        NOTICES_URL,
-                        false,
-                        system,
-                        s,
-                        palette,
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(s, 8.0)))
+                            .child(external_pill_btn(
+                                "credits-license-external-btn",
+                                &crate::t!("settings.about.view_license_btn"),
+                                NOTICES_URL,
+                                false,
+                                system,
+                                s,
+                                palette,
+                            ))
+                            .child(settings_close_button(
+                                "settings-credits-close-btn",
+                                s,
+                                true,
+                                palette,
+                                cx.listener(|this, _, window, cx| {
+                                    this.hide_settings_window(window, cx);
+                                }),
+                            )),
+                    ),
             )
             .child(
                 div()

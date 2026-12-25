@@ -65,7 +65,7 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
-        if self.update_text_box_drag(lx, ly, cx) {
+        if self.update_text_box_resize(lx, ly, cx) || self.update_text_box_drag(lx, ly, cx) {
             return;
         }
         if self.annotating_active
@@ -280,6 +280,7 @@ impl ScreenshotOverlayView {
                 || (!self.annotations.items.is_empty()
                     && (self.annotations.hit_test_arrow_endpoint(pt).is_some()
                         || self.annotations.hit_test_rect_handle(pt).is_some()
+                        || self.annotations.hit_test_transform_handle(pt).is_some()
                         || self.annotations.hit_test_item(pt).is_some()));
             if wants_annotation {
                 self.annotating_active = true;
@@ -321,7 +322,7 @@ impl ScreenshotOverlayView {
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
-        if self.finish_text_box_drag(window, cx) {
+        if self.finish_text_box_resize(window, cx) || self.finish_text_box_drag(window, cx) {
             return;
         }
         if self.annotating_active {
@@ -578,6 +579,29 @@ impl ScreenshotOverlayView {
                 if self.cycle_hover_snap_candidate(1, window, cx) {
                     cx.stop_propagation();
                 }
+            }
+            "up" | "down" | "left" | "right"
+                if !primary_mod
+                    && !ev.keystroke.modifiers.alt
+                    && self.annotations.selected_id.is_some() =>
+            {
+                let scale = self.safe_scale();
+                let step = if ev.keystroke.modifiers.shift {
+                    10.0 * scale
+                } else {
+                    1.0 * scale
+                };
+                let (dx, dy) = match key {
+                    "up" => (0.0, -step),
+                    "down" => (0.0, step),
+                    "left" => (-step, 0.0),
+                    _ => (step, 0.0),
+                };
+                if self.annotations.nudge_selected(dx, dy) {
+                    self.refresh_annotated_preview(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
             }
             "up" | "down" | "left" | "right" => {
                 let direction = match key {

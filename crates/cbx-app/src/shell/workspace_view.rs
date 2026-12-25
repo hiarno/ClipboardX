@@ -451,6 +451,15 @@ impl AppWorkspaceView {
                 cx,
             )
         });
+        let weak_hide = cx.weak_entity();
+        created.update(cx, |s, _| {
+            s.set_on_hide_window(Rc::new(move |win, app| {
+                let _ = weak_hide.update(app, |ws, cx| {
+                    ws.exit_settings(win, cx);
+                    ws.history.update(cx, |h, cx| h.request_hide_window(cx));
+                });
+            }));
+        });
         self.settings = Some(created.clone());
         created
     }

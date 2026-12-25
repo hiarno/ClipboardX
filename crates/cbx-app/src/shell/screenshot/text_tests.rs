@@ -534,3 +534,157 @@ fn headless_screenshot_virtual_text_box_tracks_small_in_bounds_drag_increments(
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_text_box_resize_handles_change_width_and_font_size(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_text_resize");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(800, 500);
+    let snap_rect = SelectionRect::new(100, 60, 560, 300);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 23,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+
+    let win = cx.open_window(size(px(800.0), px(500.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            runtime,
+            frame,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    click_selector(&mut vcx, "ss-tool-text");
+    vcx.simulate_mouse_down(
+        point(px(180.0), px(140.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(180.0), px(140.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("R e s i z e");
+    vcx.run_until_parked();
+
+    let initial = vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .iter()
+            .find_map(|it| match it.kind {
+                AnnotationKind::Text {
+                    font_size,
+                    max_width,
+                    ..
+                } => Some((font_size, max_width)),
+                _ => None,
+            })
+            .expect("active text item must exist")
+    });
+
+    let right = vcx
+        .debug_bounds("screenshot-text-resize-right")
+        .expect("right resize handle must render");
+    let right_center = right.center();
+    vcx.simulate_mouse_down(right_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(right_center.x + px(48.0), right_center.y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(right_center.x + px(48.0), right_center.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    let after_width = vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .iter()
+            .find_map(|it| match it.kind {
+                AnnotationKind::Text { max_width, .. } => max_width,
+                _ => None,
+            })
+            .expect("text max_width after right-edge drag")
+    });
+    assert!(
+        initial.1.is_none_or(|w| after_width > w + 8.0) || after_width > 40.0,
+        "dragging screenshot-text-resize-right must widen max_width"
+    );
+
+    let se = vcx
+        .debug_bounds("screenshot-text-resize-se")
+        .expect("SE resize handle must render");
+    let se_center = se.center();
+    vcx.simulate_mouse_down(se_center, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(
+        point(se_center.x + px(36.0), se_center.y + px(36.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(se_center.x + px(36.0), se_center.y + px(36.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let committed = vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .iter()
+            .find_map(|it| match &it.kind {
+                AnnotationKind::Text {
+                    text,
+                    font_size,
+                    max_width,
+                    ..
+                } => Some((text.clone(), *font_size, *max_width)),
+                _ => None,
+            })
+            .expect("committed text item must exist")
+    });
+    assert_eq!(committed.0, "Resize");
+    assert!(
+        committed.1 > initial.0 + 0.5,
+        "dragging screenshot-text-resize-se must increase font_size"
+    );
+    assert!(committed.2.is_some_and(|w| w > 0.0));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

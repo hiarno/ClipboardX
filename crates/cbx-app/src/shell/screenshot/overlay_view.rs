@@ -134,6 +134,8 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) text_input: Entity<TextareaState>,
     pub(super) editing_text_id: Option<u64>,
     pub(super) text_box_drag: Option<TextBoxDragState>,
+    pub(super) text_box_resize: Option<super::text_box::TextBoxResizeState>,
+    pub(super) text_box_manual_width: bool,
     pub(super) wheel_pixel_accum: f32,
     _text_input_sub: Subscription,
     pub(super) ocr_panel: OcrPanelState,
@@ -315,6 +317,8 @@ impl ScreenshotOverlayView {
             text_input,
             editing_text_id: None,
             text_box_drag: None,
+            text_box_resize: None,
+            text_box_manual_width: false,
             wheel_pixel_accum: 0.0,
             _text_input_sub,
             ocr_panel,
@@ -441,7 +445,7 @@ impl ScreenshotOverlayView {
                 prewarm_cjk_fallback_font();
             })
             .detach();
-        self.text_box_drag = None;
+        self.reset_text_box_chrome();
         self.editing_text_id = Some(id);
         let val = initial_text.to_owned();
         if let Some(sel) = self.fsm.active_selection()
@@ -498,7 +502,7 @@ impl ScreenshotOverlayView {
             return false;
         };
         let Some(sel) = self.fsm.active_selection() else {
-            self.text_box_drag = None;
+            self.reset_text_box_chrome();
             return false;
         };
         self.cursor_local = Some((lx, ly));
@@ -539,7 +543,7 @@ impl ScreenshotOverlayView {
     }
 
     pub(super) fn finish_text_editing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.text_box_drag = None;
+        self.reset_text_box_chrome();
         let Some(id) = self.editing_text_id.take() else {
             return;
         };
@@ -560,7 +564,7 @@ impl ScreenshotOverlayView {
     }
 
     pub(super) fn flush_pending_edits(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.text_box_drag = None;
+        self.reset_text_box_chrome();
         if self.annotating_active {
             self.annotating_active = false;
             self.annotations.pointer_up();
@@ -1166,7 +1170,7 @@ impl ScreenshotOverlayView {
     ) {
         self.annotating_active = false;
         self.editing_text_id = None;
-        self.text_box_drag = None;
+        self.reset_text_box_chrome();
         self.annotations.reset_for_new_selection();
         self.annotation_compositor.invalidate();
         self.cached_crop = None;

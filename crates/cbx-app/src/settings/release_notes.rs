@@ -177,7 +177,7 @@ impl SettingsView {
                         true,
                         palette,
                         cx.listener(|this, _, window, cx| {
-                            this.close_settings(window, cx);
+                            this.hide_settings_window(window, cx);
                         }),
                     )),
             )

@@ -9,7 +9,7 @@
 use ab_glyph::FontRef;
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
-    clamp_badge_center_to_canvas, numbered_arrow_badge_center_scaled,
+    clamp_badge_center_to_canvas, numbered_arrow_badge_center_scaled, step_badge_font_size,
 };
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
@@ -945,7 +945,7 @@ fn draw_vector_item(
             tapered,
             glow_color,
         } => {
-            let rad = badge_radius.max(10.0 * safe_coord_scale);
+            let rad = badge_radius.max(8.0 * safe_coord_scale);
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             let len = (dx * dx + dy * dy).sqrt();
@@ -1100,7 +1100,7 @@ fn draw_step_badge(
     }
     if let Some(f) = font {
         let label = number.to_string();
-        let font_px = rad * if label.len() > 1 { 0.98 } else { 1.25 };
+        let font_px = step_badge_font_size(rad, label.len());
         draw_centered_label_ab_glyph(pixmap, f, &label, pos.x, pos.y, font_px, contrast);
     }
 }
@@ -1199,10 +1199,10 @@ fn draw_tapered_arrow(
     let px = -uy;
     let py = ux;
     let sw = stroke_width.max(1.5);
-    let head_len = (sw * 4.6).clamp(10.0, 72.0).min(len * 0.48);
-    let neck_half = (sw * 1.05).clamp(1.6, 14.0).min(len * 0.16);
-    let start_half = (sw * 0.28).clamp(0.5, 3.2).min(neck_half * 0.5);
-    let head_half = (head_len * 0.58).max(neck_half + 1.5).min(len * 0.42);
+    let head_len = (sw * 5.2).clamp(14.0, 80.0).min(len * 0.48);
+    let neck_half = (sw * 1.35).clamp(2.2, 16.0).min(len * 0.16);
+    let start_half = (sw * 0.42).clamp(0.8, 4.0).min(neck_half * 0.5);
+    let head_half = (head_len * 0.60).max(neck_half + 2.0).min(len * 0.42);
     let neck_x = end.x - ux * head_len;
     let neck_y = end.y - uy * head_len;
 

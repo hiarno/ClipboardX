@@ -39,6 +39,12 @@ pub(crate) const fn screenshot_overlay_style_mask(current_style_mask: usize) -> 
     current_style_mask & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
 }
 
+/// Strips `Titled`, `Closable`, `Miniaturizable`, and `Resizable` bits from a borderless
+/// floating `NSPanel` style mask while retaining `NonactivatingPanel`.
+pub(crate) const fn borderless_panel_style_mask(current_style_mask: usize) -> usize {
+    current_style_mask & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+}
+
 /// Converts a physical display rectangle `(left, top, right, bottom)` into the exact AppKit Cocoa
 /// bottom-left frame `(x, y, width, height)` in logical points.
 pub(crate) fn compute_overlay_cocoa_frame(
@@ -180,6 +186,10 @@ mod native {
     struct SetWindowVisibleTask {
         handle: NativeWindowHandle,
         visible: bool,
+    }
+
+    struct StripChromeTask {
+        handle: NativeWindowHandle,
     }
 
     fn point_in_rect(pt: (i32, i32), rect: ScreenRect) -> bool {
@@ -500,6 +510,44 @@ mod native {
         );
         true
     }
+
+    unsafe extern "C" fn apply_strip_borderless_panel_chrome_trampoline(ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` was allocated via `Box::into_raw` in `dispatch_strip_borderless_panel_chrome`.
+        let task = unsafe { Box::from_raw(ctx.cast::<StripChromeTask>()) };
+        // SAFETY: Runs on the main GCD queue outside GPUI borrows; re-resolves a live NSWindow.
+        unsafe {
+            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
+                return;
+            };
+            let cur_style = msg_usize0(win, sel(c"styleMask"));
+            let next_style = super::borderless_panel_style_mask(cur_style);
+            if next_style != cur_style {
+                msg_void1_usize(win, sel(c"setStyleMask:"), next_style);
+                apply_transparent_custom_shadow_chrome(win);
+                restore_window_first_responder_from_handle(win, task.handle);
+            }
+        }
+    }
+
+    pub(super) fn dispatch_strip_borderless_panel_chrome(
+        _win: *mut c_void,
+        handle: NativeWindowHandle,
+    ) {
+        let boxed = Box::new(StripChromeTask { handle });
+        dispatch_main_async(
+            Box::into_raw(boxed).cast::<c_void>(),
+            apply_strip_borderless_panel_chrome_trampoline,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn dispatch_strip_borderless_panel_chrome(
+    win: *mut std::ffi::c_void,
+    handle: cbx_model::NativeWindowHandle,
+) {
+    native::dispatch_strip_borderless_panel_chrome(win, handle);
 }
 
 #[cfg(target_os = "macos")]
@@ -590,6 +638,14 @@ mod tests {
         // Nonactivating panel bit is preserved while titled/resizable bits are stripped
         assert_eq!(
             screenshot_overlay_style_mask(1 | 8 | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL),
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        );
+        assert_eq!(
+            borderless_panel_style_mask(0x8081),
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        );
+        assert_eq!(
+            borderless_panel_style_mask(0x8089),
             NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
         );
 

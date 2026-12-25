@@ -124,6 +124,15 @@ fn load_system_cjk_font_cached() -> Option<&'static CachedFallbackFont> {
     .as_ref()
 }
 
+/// Converts an EM pixel size into the font-specific `ab_glyph` `PxScale`.
+pub(crate) fn em_px_to_ab_glyph_scale(font: &FontRef<'_>, em_px: f32) -> PxScale {
+    let ratio = font
+        .units_per_em()
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .map_or(1.0, |u| font.height_unscaled() / u);
+    PxScale::from(em_px * ratio)
+}
+
 /// Styling and optional wrapping parameters for rasterizing a text annotation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TextDrawSpec {
@@ -139,15 +148,17 @@ struct GlyphEntry {
     use_fallback: bool,
     glyph_id: ab_glyph::GlyphId,
     advance: f32,
+    scale: PxScale,
 }
 
 fn resolve_glyph(
     ch: char,
     font: &FontRef<'_>,
-    scale: PxScale,
+    em_px: f32,
+    primary_scale: PxScale,
     fallback_slot: &mut Option<Option<FontRef<'static>>>,
 ) -> GlyphEntry {
-    let scaled_primary = font.as_scaled(scale);
+    let scaled_primary = font.as_scaled(primary_scale);
     let primary_id = scaled_primary.glyph_id(ch);
     if primary_id.0 != 0 {
         return GlyphEntry {
@@ -155,11 +166,13 @@ fn resolve_glyph(
             use_fallback: false,
             glyph_id: primary_id,
             advance: scaled_primary.h_advance(primary_id),
+            scale: primary_scale,
         };
     }
     let fb = fallback_slot.get_or_insert_with(fallback_cjk_font);
     if let Some(fb_font) = fb.as_ref() {
-        let scaled_fb = fb_font.as_scaled(scale);
+        let fallback_scale = em_px_to_ab_glyph_scale(fb_font, em_px);
+        let scaled_fb = fb_font.as_scaled(fallback_scale);
         let fb_id = scaled_fb.glyph_id(ch);
         if fb_id.0 != 0 {
             return GlyphEntry {
@@ -167,6 +180,7 @@ fn resolve_glyph(
                 use_fallback: true,
                 glyph_id: fb_id,
                 advance: scaled_fb.h_advance(fb_id),
+                scale: fallback_scale,
             };
         }
     }
@@ -175,6 +189,7 @@ fn resolve_glyph(
         use_fallback: false,
         glyph_id: primary_id,
         advance: scaled_primary.h_advance(primary_id),
+        scale: primary_scale,
     }
 }
 
@@ -229,13 +244,15 @@ pub(crate) fn draw_text_ab_glyph(
     spec: TextDrawSpec,
 ) {
     let clamped_size = spec.font_size.clamp(8.0, 200.0);
-    let scale = PxScale::from(clamped_size);
+    let scale = em_px_to_ab_glyph_scale(font, clamped_size);
     let scaled_primary = font.as_scaled(scale);
     let line_height = (clamped_size * 1.35).max(clamped_size + 4.0);
+    let primary_h = scaled_primary.ascent() - scaled_primary.descent();
+    let half_leading = ((line_height - primary_h) * 0.5).max(0.0);
     let wrap_w = spec
         .max_width
         .filter(|w| w.is_finite() && *w > clamped_size);
-    let mut baseline = spec.origin_y + scaled_primary.ascent();
+    let mut baseline = spec.origin_y + half_leading + scaled_primary.ascent();
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
@@ -245,7 +262,7 @@ pub(crate) fn draw_text_ab_glyph(
         let entries: Vec<GlyphEntry> = raw_para
             .chars()
             .filter(|&c| c != '\r')
-            .map(|ch| resolve_glyph(ch, font, scale, &mut fallback_slot))
+            .map(|ch| resolve_glyph(ch, font, clamped_size, scale, &mut fallback_slot))
             .collect();
         let visual_lines = match wrap_w {
             Some(mw) => wrap_paragraph_lines(entries, mw),
@@ -264,7 +281,7 @@ pub(crate) fn draw_text_ab_glyph(
                 };
                 let glyph = entry
                     .glyph_id
-                    .with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline));
+                    .with_scale_and_position(entry.scale, ab_glyph::point(cursor_x, baseline));
                 if let Some(outlined) = use_font.outline_glyph(glyph) {
                     let bounds = outlined.px_bounds();
                     outlined.draw(|gx, gy, cov| {
@@ -314,7 +331,7 @@ pub(crate) fn draw_centered_label_ab_glyph(
         return;
     }
     let clamped_size = font_size.clamp(4.0, 200.0);
-    let scale = PxScale::from(clamped_size);
+    let scale = em_px_to_ab_glyph_scale(font, clamped_size);
     let scaled_font = font.as_scaled(scale);
     let mut cursor_x = 0.0_f32;
     let mut min_x = f32::INFINITY;

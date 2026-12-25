@@ -759,3 +759,78 @@ fn downsampled_preview_scales_numbered_arrow_badge_offset_proportionally() {
         "scaled numbered arrow badge must render at proportional half coordinate"
     );
 }
+
+fn painted_ink_y_bounds(buf: &[u8], src: &[u8], w: u32, h: u32) -> Option<(u32, u32)> {
+    let mut min_y = h;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            if buf[idx..idx + 3] != src[idx..idx + 3] {
+                found = true;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    found.then_some((min_y, max_y))
+}
+
+fn assert_text_ink_matches_em(
+    text: &str,
+    font_size: f32,
+    origin_y: f32,
+    min_ratio: f32,
+    max_ratio: f32,
+) {
+    let w = 220u32;
+    let h = 140u32;
+    let src = vec![240u8; (w * h * 4) as usize];
+    let item = AnnotationItem {
+        id: 1,
+        kind: AnnotationKind::Text {
+            pos: AnnotationPoint::new(16.0, origin_y),
+            text: text.to_owned(),
+            color: AnnotationColor::RED,
+            font_size,
+            max_width: None,
+        },
+    };
+    let out = composite_annotations_onto_bgra(w, h, &src, &[item]);
+    let Some((min_y, max_y)) = painted_ink_y_bounds(&out, &src, w, h) else {
+        panic!("{text} must paint ink");
+    };
+    let line_height = (font_size * 1.35).max(font_size + 4.0);
+    let ink_top = min_y as f32;
+    let ink_bottom = max_y as f32;
+    assert!(
+        ink_top > origin_y && ink_bottom < origin_y + line_height,
+        "{text} ink y=({ink_top}, {ink_bottom}) must lie inside ({origin_y}, {})",
+        origin_y + line_height
+    );
+    let ink_h = ink_bottom - ink_top + 1.0;
+    assert!(
+        ink_h > font_size * min_ratio && ink_h < font_size * max_ratio,
+        "{text} ink height {ink_h} must match em_px {font_size} ratio ({min_ratio}..{max_ratio})"
+    );
+}
+
+#[test]
+fn em_px_scale_and_exported_text_ink_match_line_box() {
+    let Some(primary_font) = crate::annotation_text::primary_embedded_font() else {
+        panic!("embedded Inter font must load");
+    };
+    let scale = crate::annotation_text::em_px_to_ab_glyph_scale(&primary_font, 40.0);
+    assert!(
+        scale.y > 46.0,
+        "Inter 40px EM must convert to PxScale.y > 46.0, got {}",
+        scale.y
+    );
+
+    assert_text_ink_matches_em("Hg", 40.0, 20.0, 0.45, 1.15);
+
+    if crate::annotation_text::fallback_cjk_font().is_some() {
+        assert_text_ink_matches_em("中", 40.0, 20.0, 0.70, 1.20);
+    }
+}

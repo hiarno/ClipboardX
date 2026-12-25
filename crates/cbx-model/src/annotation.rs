@@ -283,7 +283,28 @@ pub enum ArrowEndpoint {
 
 /// Pixel gap between a `NumberedArrow` start endpoint and the nearest edge of its step badge
 /// so neither the arrow tail nor the selected start-endpoint drag handle obscures the numeral.
-pub const NUMBERED_ARROW_BADGE_GAP: f32 = 8.0;
+pub const NUMBERED_ARROW_BADGE_GAP: f32 = 4.5;
+
+/// Step-badge radius derived from toolbar stroke width and display scale.
+pub fn numbered_arrow_badge_radius(stroke_width: f32, display_scale: f32) -> f32 {
+    let s = safe_hit_scale(display_scale);
+    let w = if stroke_width.is_finite() {
+        stroke_width.clamp(1.0, 24.0)
+    } else {
+        3.0
+    };
+    ((7.5 + w * 0.85) * s).clamp(9.0 * s, 18.0 * s)
+}
+
+/// Counter-bubble radius shares the numbered-arrow step-badge sizing curve.
+pub fn counter_bubble_radius(stroke_width: f32, display_scale: f32) -> f32 {
+    numbered_arrow_badge_radius(stroke_width, display_scale)
+}
+
+/// Numeral size inside a step badge; two-digit labels use a tighter ratio.
+pub fn step_badge_font_size(rad: f32, label_len: usize) -> f32 {
+    rad * if label_len > 1 { 0.86 } else { 1.08 }
+}
 
 /// Computes the step-badge center offset cleanly behind `start` along the inverse arrow axis,
 /// scaling both minimum radius and gap by `coord_scale` so downsampled previews match full export.
@@ -298,7 +319,7 @@ pub fn numbered_arrow_badge_center_scaled(
     } else {
         1.0
     };
-    let rad = badge_radius.max(10.0 * s);
+    let rad = badge_radius.max(8.0 * s);
     let offset = rad + NUMBERED_ARROW_BADGE_GAP * s;
     let dx = end.x - start.x;
     let dy = end.y - start.y;
@@ -625,6 +646,260 @@ impl AnnotationItem {
         true
     }
 
+    /// Bounding box of a freehand or mosaic stroke, expanded by half the stroke width.
+    pub fn freehand_bounding_rect(&self) -> Option<AnnotationRect> {
+        let (points, stroke_width) = match &self.kind {
+            AnnotationKind::Freehand {
+                points,
+                stroke_width,
+                ..
+            }
+            | AnnotationKind::MosaicStroke {
+                points,
+                stroke_width,
+                ..
+            } => (points, *stroke_width),
+            _ => return None,
+        };
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in points.iter().filter(|p| p.x.is_finite() && p.y.is_finite()) {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        if !min_x.is_finite() {
+            return None;
+        }
+        let pad = if stroke_width.is_finite() {
+            stroke_width.max(0.0) * 0.5
+        } else {
+            0.0
+        };
+        Some(AnnotationRect {
+            x: min_x - pad,
+            y: min_y - pad,
+            width: (max_x - min_x + pad * 2.0).max(8.0),
+            height: (max_y - min_y + pad * 2.0).max(8.0),
+        })
+    }
+
+    /// Hit-tests text resize handles: corners first, then left/right mid-edge handles.
+    pub fn hit_test_text_handle_with_scale(
+        &self,
+        p: AnnotationPoint,
+        hit_radius_logical: f32,
+        scale: f32,
+    ) -> Option<ResizeHandle> {
+        hit_test_box_handles(
+            p,
+            self.text_bounding_rect()?,
+            hit_radius_logical,
+            scale,
+            false,
+        )
+    }
+
+    /// Resizes a text mark from `handle` using the gesture-start snapshot in `initial`.
+    pub fn resize_text_handle(
+        &mut self,
+        handle: ResizeHandle,
+        pos: AnnotationPoint,
+        initial: &AnnotationItem,
+        display_scale: f32,
+    ) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return false;
+        }
+        let AnnotationKind::Text {
+            pos: init_pos,
+            font_size: init_fs,
+            max_width: init_mw,
+            ..
+        } = &initial.kind
+        else {
+            return false;
+        };
+        let (init_pos, init_fs, init_mw) = (*init_pos, *init_fs, *init_mw);
+        let Some(init_rect) = initial.text_bounding_rect() else {
+            return false;
+        };
+        let min_w = (init_fs * 2.5).max(48.0 * safe_hit_scale(display_scale));
+        match handle {
+            ResizeHandle::Right | ResizeHandle::Left => {
+                let AnnotationKind::Text {
+                    pos: cur,
+                    max_width,
+                    ..
+                } = &mut self.kind
+                else {
+                    return false;
+                };
+                if handle == ResizeHandle::Right {
+                    cur.x = init_pos.x;
+                    *max_width = Some((pos.x - init_pos.x).max(min_w));
+                } else {
+                    let right_edge = init_rect.x + init_rect.width;
+                    let new_mw = (right_edge - pos.x).max(min_w);
+                    *max_width = Some(new_mw);
+                    cur.x = right_edge - new_mw;
+                }
+                true
+            }
+            ResizeHandle::TopLeft
+            | ResizeHandle::TopRight
+            | ResizeHandle::BottomRight
+            | ResizeHandle::BottomLeft => {
+                let right = init_rect.x + init_rect.width;
+                let bottom = init_rect.y + init_rect.height;
+                let (ax, ay, new_h) = match handle {
+                    ResizeHandle::BottomRight => {
+                        (init_rect.x, init_rect.y, (pos.y - init_rect.y).max(1.0))
+                    }
+                    ResizeHandle::BottomLeft => {
+                        (right, init_rect.y, (pos.y - init_rect.y).max(1.0))
+                    }
+                    ResizeHandle::TopRight => (init_rect.x, bottom, (bottom - pos.y).max(1.0)),
+                    _ => (right, bottom, (bottom - pos.y).max(1.0)),
+                };
+                let new_fs = (init_fs * (new_h / init_rect.height.max(1.0)).clamp(0.05, 20.0))
+                    .clamp(10.0, 144.0);
+                let applied = new_fs / init_fs.max(0.01);
+                let AnnotationKind::Text {
+                    font_size,
+                    max_width,
+                    ..
+                } = &mut self.kind
+                else {
+                    return false;
+                };
+                *font_size = new_fs;
+                if let Some(mw) = init_mw.filter(|w| w.is_finite() && *w > 0.0) {
+                    *max_width = Some((mw * applied).max(min_w));
+                }
+                let Some(nr) = self.text_bounding_rect() else {
+                    return false;
+                };
+                let AnnotationKind::Text { pos: cur, .. } = &mut self.kind else {
+                    return false;
+                };
+                cur.x = if matches!(handle, ResizeHandle::BottomLeft | ResizeHandle::TopLeft) {
+                    ax - nr.width
+                } else {
+                    ax
+                };
+                cur.y = if matches!(handle, ResizeHandle::TopLeft | ResizeHandle::TopRight) {
+                    ay - nr.height
+                } else {
+                    ay
+                };
+                true
+            }
+            ResizeHandle::Top | ResizeHandle::Bottom => false,
+        }
+    }
+
+    /// Hit-tests the four corner handles of a freehand or mosaic stroke bounding box.
+    pub fn hit_test_freehand_handle_with_scale(
+        &self,
+        p: AnnotationPoint,
+        hit_radius_logical: f32,
+        scale: f32,
+    ) -> Option<ResizeHandle> {
+        hit_test_box_handles(
+            p,
+            self.freehand_bounding_rect()?,
+            hit_radius_logical,
+            scale,
+            true,
+        )
+    }
+
+    /// Scales freehand/mosaic-stroke points into the rectangle implied by `handle` and `pos`.
+    pub fn resize_freehand_handle(
+        &mut self,
+        handle: ResizeHandle,
+        pos: AnnotationPoint,
+        initial: &AnnotationItem,
+    ) -> bool {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return false;
+        }
+        let Some(init_rect) = initial.freehand_bounding_rect() else {
+            return false;
+        };
+        let (init_points, init_stroke_width) = match &initial.kind {
+            AnnotationKind::Freehand {
+                points,
+                stroke_width,
+                ..
+            }
+            | AnnotationKind::MosaicStroke {
+                points,
+                stroke_width,
+                ..
+            } => (points.as_slice(), *stroke_width),
+            _ => return false,
+        };
+        let (mut l, mut t) = (init_rect.x, init_rect.y);
+        let (mut r, mut b) = (
+            init_rect.x + init_rect.width,
+            init_rect.y + init_rect.height,
+        );
+        match handle {
+            ResizeHandle::TopLeft => {
+                l = pos.x.min(r - 8.0);
+                t = pos.y.min(b - 8.0);
+            }
+            ResizeHandle::TopRight => {
+                r = pos.x.max(l + 8.0);
+                t = pos.y.min(b - 8.0);
+            }
+            ResizeHandle::BottomRight => {
+                r = pos.x.max(l + 8.0);
+                b = pos.y.max(t + 8.0);
+            }
+            ResizeHandle::BottomLeft => {
+                l = pos.x.min(r - 8.0);
+                b = pos.y.max(t + 8.0);
+            }
+            _ => return false,
+        }
+        let (nw, nh) = ((r - l).max(8.0), (b - t).max(8.0));
+        let stroke_scale =
+            ((nw / init_rect.width.max(1.0)) * (nh / init_rect.height.max(1.0))).sqrt();
+        match &mut self.kind {
+            AnnotationKind::Freehand {
+                points,
+                stroke_width,
+                highlighter,
+                ..
+            } => {
+                map_points_into_rect(points, init_points, init_rect, l, t, nw, nh);
+                let (min_w, max_w) = if *highlighter {
+                    (6.0, 72.0)
+                } else {
+                    (1.0, 36.0)
+                };
+                *stroke_width = (init_stroke_width * stroke_scale).clamp(min_w, max_w);
+                true
+            }
+            AnnotationKind::MosaicStroke {
+                points,
+                stroke_width,
+                ..
+            } => {
+                map_points_into_rect(points, init_points, init_rect, l, t, nw, nh);
+                *stroke_width = (init_stroke_width * stroke_scale).clamp(8.0, 96.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the normalized toolbar stroke-width value (`1.0..=24.0`) for this annotation.
     pub fn stroke_width(&self) -> Option<f32> {
         self.stroke_width_with_scale(1.0)
@@ -657,7 +932,7 @@ impl AnnotationItem {
             AnnotationKind::Blur { radius, .. } => Some((radius as f32 / 2.0).clamp(1.0, 24.0)),
             AnnotationKind::CounterBubble { radius, .. } => {
                 let s = safe_hit_scale(display_scale);
-                Some(((radius / s - 10.0) / 1.2).clamp(1.0, 24.0))
+                Some(((radius / s - 7.5) / 0.85).clamp(1.0, 24.0))
             }
             AnnotationKind::Text { .. }
             | AnnotationKind::Spotlight { .. }
@@ -696,7 +971,7 @@ impl AnnotationItem {
                 ..
             } => {
                 *stroke_width = w;
-                *badge_radius = ((11.0 + w * 1.4) * s).clamp(13.0 * s, 30.0 * s);
+                *badge_radius = numbered_arrow_badge_radius(w, s);
                 true
             }
             AnnotationKind::Freehand {
@@ -725,7 +1000,7 @@ impl AnnotationItem {
                 true
             }
             AnnotationKind::CounterBubble { radius, .. } => {
-                *radius = ((10.0 + w * 1.2) * s).clamp(12.0 * s, 28.0 * s);
+                *radius = counter_bubble_radius(w, s);
                 true
             }
             AnnotationKind::Text { .. }
@@ -1019,13 +1294,13 @@ impl AnnotationItem {
                 let raw = numbered_arrow_badge_center(*start, *end, *badge_radius);
                 let badge = match canvas_size {
                     Some((cw, ch)) => {
-                        clamp_badge_center_to_canvas(raw, badge_radius.max(10.0), cw, ch)
+                        clamp_badge_center_to_canvas(raw, badge_radius.max(8.0), cw, ch)
                     }
                     None => raw,
                 };
                 let dx = p.x - badge.x;
                 let dy = p.y - badge.y;
-                let on_badge = dx * dx + dy * dy <= (badge_radius.max(10.0) + pad).powi(2);
+                let on_badge = dx * dx + dy * dy <= (badge_radius.max(8.0) + pad).powi(2);
                 on_arrow || on_badge
             }
             AnnotationKind::Freehand {
@@ -1192,6 +1467,8 @@ fn scale_segment_about_midpoint(
     end.x = mx + dx * 0.5 * ratio;
     end.y = my + dy * 0.5 * ratio;
 }
+
+include!("annotation_xform.rs");
 
 fn point_to_segment_dist_sq(p: AnnotationPoint, a: AnnotationPoint, b: AnnotationPoint) -> f32 {
     let abx = b.x - a.x;

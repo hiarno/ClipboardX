@@ -58,6 +58,7 @@ use self::sync_card::build_sync_input_entities;
 pub struct SettingsView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) on_close: CloseCallback,
+    pub(super) on_hide_window: Option<CloseCallback>,
     focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
     pub(super) release_notes_expanded: bool,
@@ -251,6 +252,7 @@ impl SettingsView {
         Self {
             runtime,
             on_close,
+            on_hide_window: None,
             focus_handle,
             active_tab: SettingsTab::GeneralPaste,
             release_notes_expanded: false,
@@ -409,6 +411,24 @@ impl SettingsView {
         self.vault.clear_secrets(window, cx);
         self.pending_secret_sync = false;
         (self.on_close)(window, cx);
+    }
+
+    /// Registers the callback used by the settings close button and `Cmd+W`.
+    pub fn set_on_hide_window(&mut self, cb: CloseCallback) {
+        self.on_hide_window = Some(cb);
+    }
+
+    /// Hides the host window when a hide callback is registered; otherwise returns to history.
+    pub(super) fn hide_settings_window(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(cb) = self.on_hide_window.clone() {
+            self.sync.clear_secrets(window, cx);
+            self.storage.clear_secrets(window, cx);
+            self.vault.clear_secrets(window, cx);
+            self.pending_secret_sync = false;
+            cb(window, cx);
+        } else {
+            self.close_settings(window, cx);
+        }
     }
 
     /// Switches directly into the full-island Markdown release notes reader on the About page.
@@ -713,6 +733,16 @@ impl SettingsView {
                     cx.stop_propagation();
                 }
             }
+            return;
+        }
+
+        let key = ev.keystroke.key.as_str();
+        if crate::platform_bridge::primary_modifier_is_command()
+            && ev.keystroke.modifiers.platform
+            && key.eq_ignore_ascii_case("w")
+        {
+            self.hide_settings_window(window, cx);
+            cx.stop_propagation();
             return;
         }
 
@@ -1084,7 +1114,7 @@ impl Render for SettingsView {
                             true,
                             &palette,
                             cx.listener(|this, _, window, cx| {
-                                this.close_settings(window, cx);
+                                this.hide_settings_window(window, cx);
                             }),
                         )),
                 )

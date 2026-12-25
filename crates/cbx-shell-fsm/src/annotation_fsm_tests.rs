@@ -272,7 +272,7 @@ fn numbered_arrow_increments_cancels_tiny_drag_and_restores_on_undo() {
     let badge = cbx_model::numbered_arrow_badge_center(
         AnnotationPoint::new(20.0, 20.0),
         AnnotationPoint::new(120.0, 60.0),
-        (11.0 + fsm.stroke_width * 1.4).clamp(13.0, 30.0),
+        cbx_model::numbered_arrow_badge_radius(fsm.stroke_width, fsm.display_scale),
     );
     assert!(fsm.hit_test_item(badge).is_some());
     assert!(
@@ -639,7 +639,7 @@ fn retina_2x_scales_badge_radii_without_mutating_stroke_width_and_clamps_scaled_
             ..
         } => {
             assert!((stroke_width - 3.0).abs() < 0.01);
-            assert!((badge_radius - 30.4).abs() < 0.1);
+            assert!((badge_radius - 20.1).abs() < 0.1);
         }
         ref other => panic!("expected NumberedArrow, got {other:?}"),
     }
@@ -705,8 +705,7 @@ fn numbered_arrow_hit_test_uses_clamped_badge_center_when_canvas_size_is_set() {
         panic!("expected NumberedArrow");
     };
     let raw = cbx_model::numbered_arrow_badge_center(start, end, badge_radius);
-    let clamped =
-        cbx_model::clamp_badge_center_to_canvas(raw, badge_radius.max(10.0), 400.0, 300.0);
+    let clamped = cbx_model::clamp_badge_center_to_canvas(raw, badge_radius.max(8.0), 400.0, 300.0);
     fsm.canvas_size = Some((400.0, 300.0));
     assert!(
         fsm.hit_test_item(clamped).is_some(),
@@ -768,4 +767,135 @@ fn snapshot_undo_restores_reedited_text_font_and_position() {
             && (pos.x - 30.0).abs() < 0.01
             && (pos.y - 40.0).abs() < 0.01
     ));
+}
+
+#[test]
+fn step_badge_font_size_uses_tighter_ratio_for_two_digit_labels() {
+    let rad = 12.0;
+    assert!((cbx_model::step_badge_font_size(rad, 1) - rad * 1.08).abs() < 0.001);
+    assert!((cbx_model::step_badge_font_size(rad, 2) - rad * 0.86).abs() < 0.001);
+}
+
+#[test]
+fn numbered_arrow_badge_radius_clamps_stroke_and_scale_bounds() {
+    assert!((cbx_model::numbered_arrow_badge_radius(3.0, 1.0) - 10.05).abs() < 0.001);
+    assert!((cbx_model::numbered_arrow_badge_radius(3.0, 2.0) - 20.1).abs() < 0.001);
+    assert!((cbx_model::numbered_arrow_badge_radius(1.0, 1.0) - 9.0).abs() < 0.001);
+    assert!((cbx_model::numbered_arrow_badge_radius(24.0, 1.0) - 18.0).abs() < 0.001);
+    assert!((cbx_model::numbered_arrow_badge_radius(f32::NAN, 1.0) - 10.05).abs() < 0.001);
+    assert!((cbx_model::counter_bubble_radius(3.0, 2.0) - 20.1).abs() < 0.001);
+}
+
+fn commit_text(fsm: &mut AnnotationFsm, text: &str, font_size: f32, max_width: Option<f32>) -> u64 {
+    fsm.set_tool(AnnotationTool::Text);
+    fsm.pointer_down(AnnotationPoint::new(40.0, 50.0));
+    let id = fsm.selected_id.expect("text id");
+    assert!(fsm.update_text_by_id(id, text.to_owned()));
+    assert!(fsm.update_text_style_by_id(id, cbx_model::AnnotationColor::RED, font_size));
+    assert!(fsm.set_text_layout_by_id(id, AnnotationPoint::new(40.0, 50.0), max_width));
+    fsm.set_tool(AnnotationTool::Select);
+    fsm.selected_id = Some(id);
+    id
+}
+
+#[test]
+fn text_right_handle_changes_max_width_without_moving_origin() {
+    let mut fsm = AnnotationFsm::new();
+    let id = commit_text(&mut fsm, "Hello wrap", 20.0, Some(80.0));
+    let item = fsm.items.iter().find(|it| it.id == id).expect("text item");
+    let rect = item.text_bounding_rect().expect("text bounds");
+    let handle = AnnotationPoint::new(rect.x + rect.width, rect.y + rect.height * 0.5);
+    fsm.pointer_down(handle);
+    fsm.pointer_move(AnnotationPoint::new(handle.x + 36.0, handle.y));
+    fsm.pointer_up();
+    match fsm.items.iter().find(|it| it.id == id).map(|it| &it.kind) {
+        Some(AnnotationKind::Text { pos, max_width, .. }) => {
+            assert!((pos.x - 40.0).abs() < 0.01);
+            assert!(max_width.is_some_and(|w| w > 80.0));
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+}
+
+#[test]
+fn text_bottom_right_handle_scales_font_size_and_max_width() {
+    let mut fsm = AnnotationFsm::new();
+    let id = commit_text(&mut fsm, "Scale", 20.0, Some(90.0));
+    let item = fsm.items.iter().find(|it| it.id == id).expect("text item");
+    let rect = item.text_bounding_rect().expect("text bounds");
+    let handle = AnnotationPoint::new(rect.x + rect.width, rect.y + rect.height);
+    fsm.pointer_down(handle);
+    fsm.pointer_move(AnnotationPoint::new(handle.x, rect.y + rect.height * 2.0));
+    fsm.pointer_up();
+    match fsm.items.iter().find(|it| it.id == id).map(|it| &it.kind) {
+        Some(AnnotationKind::Text {
+            font_size,
+            max_width,
+            ..
+        }) => {
+            assert!(*font_size > 20.0);
+            assert!(max_width.is_some_and(|w| w > 90.0));
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+}
+
+#[test]
+fn freehand_bottom_right_handle_scales_stroke_points() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Pen);
+    fsm.pointer_down(AnnotationPoint::new(20.0, 20.0));
+    fsm.pointer_move(AnnotationPoint::new(60.0, 40.0));
+    fsm.pointer_up();
+    fsm.set_tool(AnnotationTool::Select);
+    let id = fsm.items[0].id;
+    fsm.selected_id = Some(id);
+    let rect = fsm.items[0]
+        .freehand_bounding_rect()
+        .expect("freehand bounds");
+    let before = match &fsm.items[0].kind {
+        AnnotationKind::Freehand { points, .. } => points.clone(),
+        other => panic!("expected Freehand, got {other:?}"),
+    };
+    fsm.pointer_down(AnnotationPoint::new(
+        rect.x + rect.width,
+        rect.y + rect.height,
+    ));
+    fsm.pointer_move(AnnotationPoint::new(
+        rect.x + rect.width + 30.0,
+        rect.y + rect.height + 20.0,
+    ));
+    fsm.pointer_up();
+    match &fsm.items[0].kind {
+        AnnotationKind::Freehand { points, .. } => {
+            assert_eq!(points.len(), before.len());
+            assert!(
+                points
+                    .iter()
+                    .zip(before.iter())
+                    .any(|(a, b)| { (a.x - b.x).abs() > 0.5 || (a.y - b.y).abs() > 0.5 })
+            );
+        }
+        other => panic!("expected Freehand, got {other:?}"),
+    }
+}
+
+#[test]
+fn nudge_selected_translates_and_undo_restores_origin() {
+    let mut fsm = AnnotationFsm::new();
+    let id = commit_text(&mut fsm, "Nudge", 20.0, None);
+    assert!(fsm.nudge_selected(5.0, -3.0));
+    match fsm.items.iter().find(|it| it.id == id).map(|it| &it.kind) {
+        Some(AnnotationKind::Text { pos, .. }) => {
+            assert!((pos.x - 45.0).abs() < 0.01 && (pos.y - 47.0).abs() < 0.01);
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+    assert!(fsm.undo());
+    match fsm.items.iter().find(|it| it.id == id).map(|it| &it.kind) {
+        Some(AnnotationKind::Text { pos, .. }) => {
+            assert!((pos.x - 40.0).abs() < 0.01 && (pos.y - 50.0).abs() < 0.01);
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
 }

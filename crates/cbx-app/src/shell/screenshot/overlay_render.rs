@@ -14,8 +14,8 @@ use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font
 use gpui_kit::component::input::Textarea;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ScrollEvent, Window, div, hsla, px, rgb,
+    AnyElement, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ScrollEvent, Window, div, hsla, px, rgb,
 };
 
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
@@ -255,7 +255,14 @@ impl ScreenshotOverlayView {
                 (box_y + VIRTUAL_TEXT_DRAG_HANDLE_H + VIRTUAL_TEXT_BOX_PAD_Y - sy) * scale,
             )
         };
-        let wrap_w_phys = self.compute_text_wrap_width_phys_impl(sel, font_px);
+        let wrap_w_phys = if self.text_box_manual_width {
+            self.annotations
+                .text_layout_by_id(id)
+                .and_then(|t| t.4)
+                .unwrap_or_else(|| self.compute_text_wrap_width_phys_impl(sel, font_px))
+        } else {
+            self.compute_text_wrap_width_phys_impl(sel, font_px)
+        };
         let _ = self
             .annotations
             .set_text_layout_by_id(id, clamped_pos, Some(wrap_w_phys));
@@ -366,14 +373,30 @@ impl ScreenshotOverlayView {
         // dragging the box horizontally never triggers text reflow jitter.
         let max_w = (sw - 8.0).max(VIRTUAL_TEXT_BOX_MIN_W);
 
-        let (box_w, text_h, inner_box_h) = compute_virtual_text_box_metrics(
-            &self.text_input.read(cx).value(),
-            font_px,
-            line_px,
-            VIRTUAL_TEXT_BOX_MIN_W,
-            max_w,
-            VIRTUAL_TEXT_BOX_PAD_Y,
-        );
+        let live_text = self.text_input.read(cx).value();
+        let (box_w, text_h, inner_box_h) = if self.text_box_manual_width
+            && let Some((_, _, _, _, Some(mw))) = self.annotations.text_layout_by_id(id)
+        {
+            let locked_w = (mw / scale + VIRTUAL_TEXT_BOX_PAD_X * 2.0 + 8.0)
+                .clamp(VIRTUAL_TEXT_BOX_MIN_W, max_w);
+            compute_virtual_text_box_metrics(
+                &live_text,
+                font_px,
+                line_px,
+                locked_w,
+                locked_w,
+                VIRTUAL_TEXT_BOX_PAD_Y,
+            )
+        } else {
+            compute_virtual_text_box_metrics(
+                &live_text,
+                font_px,
+                line_px,
+                VIRTUAL_TEXT_BOX_MIN_W,
+                max_w,
+                VIRTUAL_TEXT_BOX_PAD_Y,
+            )
+        };
         let total_h = inner_box_h + VIRTUAL_TEXT_DRAG_HANDLE_H;
         let box_x = raw_x.clamp(sx, (sx + sw - box_w).max(sx));
         let handle_below = should_place_text_drag_handle_below(pos.y / scale);
@@ -418,7 +441,6 @@ impl ScreenshotOverlayView {
             .w(px(box_w))
             .min_h(px(total_h))
             .rounded(px(5.0))
-            .overflow_hidden()
             .bg(box_bg)
             .border_1()
             .border_color(palette.accent_blue)
@@ -524,7 +546,11 @@ impl ScreenshotOverlayView {
                             if phase == gpui_kit::DispatchPhase::Capture
                                 && view_move.upgrade().is_some_and(|e| {
                                     e.update(cx, |this, cx| {
-                                        this.update_text_box_drag(
+                                        this.update_text_box_resize(
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        ) || this.update_text_box_drag(
                                             f32::from(ev.position.x),
                                             f32::from(ev.position.y),
                                             cx,
@@ -540,7 +566,10 @@ impl ScreenshotOverlayView {
                             if phase == gpui_kit::DispatchPhase::Capture
                                 && ev.button == MouseButton::Left
                                 && view_up.upgrade().is_some_and(|e| {
-                                    e.update(cx, |this, cx| this.finish_text_box_drag(win, cx))
+                                    e.update(cx, |this, cx| {
+                                        this.finish_text_box_resize(win, cx)
+                                            || this.finish_text_box_drag(win, cx)
+                                    })
                                 })
                             {
                                 cx.stop_propagation();
@@ -556,6 +585,60 @@ impl ScreenshotOverlayView {
         } else {
             final_box = final_box.child(handle_el).child(editor_el);
         }
+        let resize_handle = |id: &'static str,
+                             kind: crate::shell::screenshot::text_box::TextBoxResizeKind,
+                             cursor: CursorStyle| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .absolute()
+                .cursor(cursor)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.begin_text_box_resize(kind, ev, window, cx);
+                    }),
+                )
+        };
+        final_box = final_box
+            .child(
+                resize_handle(
+                    "screenshot-text-resize-left",
+                    crate::shell::screenshot::text_box::TextBoxResizeKind::LeftEdge,
+                    CursorStyle::ResizeLeftRight,
+                )
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(8.0))
+                .h_full(),
+            )
+            .child(
+                resize_handle(
+                    "screenshot-text-resize-right",
+                    crate::shell::screenshot::text_box::TextBoxResizeKind::RightEdge,
+                    CursorStyle::ResizeLeftRight,
+                )
+                .right(px(0.0))
+                .top(px(0.0))
+                .w(px(8.0))
+                .h_full(),
+            )
+            .child(
+                resize_handle(
+                    "screenshot-text-resize-se",
+                    crate::shell::screenshot::text_box::TextBoxResizeKind::BottomRightCorner,
+                    CursorStyle::ResizeUpLeftDownRight,
+                )
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .w(px(12.0))
+                .h(px(12.0))
+                .rounded_tl(px(3.0))
+                .bg(hsla(0.59, 0.85, 0.52, 0.72))
+                .border_t_1()
+                .border_l_1()
+                .border_color(hsla(0.0, 0.0, 1.0, 0.85)),
+            );
         Some(final_box.into_any_element())
     }
 

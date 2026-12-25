@@ -587,6 +587,9 @@ mod macos_impl {
                     apply_transparent_custom_shadow_chrome(win);
                     preserve_capture_protection_if_enabled(win);
                 }
+                if let Some(win) = live_win {
+                    crate::ffi::overlay_window::dispatch_strip_borderless_panel_chrome(win, handle);
+                }
             }
         }
 

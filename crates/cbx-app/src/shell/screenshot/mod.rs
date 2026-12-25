@@ -10,6 +10,7 @@ mod overlay_render;
 pub mod overlay_view;
 #[cfg(test)]
 mod tests;
+mod text_box;
 #[cfg(test)]
 mod text_tests;
 mod toolbar;
