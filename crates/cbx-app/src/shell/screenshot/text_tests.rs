@@ -688,3 +688,168 @@ fn headless_screenshot_text_box_resize_handles_change_width_and_font_size(cx: &m
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_editing_font_matches_committed_gpu_text_and_export(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_text_font_parity");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(800, 500);
+    let snap_rect = SelectionRect::new(100, 60, 560, 300);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 24,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let outcomes_sink = Rc::clone(&outcomes);
+
+    let win = cx.open_window(size(px(800.0), px(500.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            runtime,
+            frame,
+            window_rects,
+            Rc::new(move |out| outcomes_sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+
+    vcx.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx.simulate_mouse_down(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(220.0), px(160.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    click_selector(&mut vcx, "ss-tool-text");
+    vcx.simulate_mouse_down(
+        point(px(180.0), px(140.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(180.0), px(140.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("H i");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let default_pt = vcx.read_entity(&view, |v, _| v.font_size_pt());
+    assert!(
+        (default_pt - 20.0).abs() < 0.01,
+        "default screenshot text size must be 20pt, got {default_pt}"
+    );
+    let default_line_px = (default_pt * 1.35).max(default_pt + 4.0);
+    let default_input_line = vcx.read_entity(&view, |v, cx| v.text_input.read(cx).line_height());
+    let default_got = default_input_line.map(f32::from).unwrap_or(0.0);
+    assert!(
+        (default_got - default_line_px).abs() < 1.0,
+        "editing textarea line height must match logical screenshot font metrics, not Size::Medium 14px (got {default_got}, expected {default_line_px})"
+    );
+
+    let box_bounds = vcx
+        .debug_bounds("screenshot-text-input-box")
+        .expect("missing active text input box");
+    let box_center = point(
+        box_bounds.origin.x + box_bounds.size.width * 0.5,
+        box_bounds.origin.y + box_bounds.size.height * 0.5,
+    );
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position: box_center,
+        delta: gpui_kit::ScrollDelta::Lines(point(0.0, 2.0)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let larger_pt = vcx.read_entity(&view, |v, _| v.font_size_pt());
+    assert!(
+        larger_pt > default_pt + 0.5,
+        "wheel-up must increase editing font size ({default_pt} -> {larger_pt})"
+    );
+    let larger_line_px = (larger_pt * 1.35).max(larger_pt + 4.0);
+    let larger_input_line = vcx.read_entity(&view, |v, cx| v.text_input.read(cx).line_height());
+    let larger_got = larger_input_line.map(f32::from).unwrap_or(0.0);
+    assert!(
+        (larger_got - larger_line_px).abs() < 1.0,
+        "editing textarea line height must track the enlarged logical font size (got {larger_got}, expected {larger_line_px})"
+    );
+    assert!(
+        larger_got > default_got + 0.5,
+        "editing textarea must not stay locked at Size::Medium 14px"
+    );
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let committed_id = vcx.read_entity(&view, |v, _| {
+        v.annotation_items()
+            .iter()
+            .find(|it| matches!(it.kind, AnnotationKind::Text { .. }))
+            .map(|it| it.id)
+            .expect("committed text item must exist")
+    });
+    let selector: &'static str =
+        Box::leak(format!("screenshot-committed-text-{committed_id}").into_boxed_str());
+    assert!(
+        vcx.debug_bounds(selector).is_some(),
+        "committed text must render GPU element `{selector}`"
+    );
+
+    click_selector(&mut vcx, "ss-btn-copy");
+    let recorded = outcomes.borrow();
+    assert_eq!(recorded.len(), 1, "copy must emit one Commit outcome");
+    let ScreenshotOutcome::Commit {
+        selection,
+        frame,
+        annotations,
+        ..
+    } = &recorded[0]
+    else {
+        panic!("expected ScreenshotOutcome::Commit");
+    };
+    let plain =
+        crop_and_encode_selection(frame, *selection, &[]).expect("unannotated export must succeed");
+    let annotated = crop_and_encode_selection(frame, *selection, annotations)
+        .expect("annotated export must succeed");
+    assert_ne!(
+        plain.png_bytes, annotated.png_bytes,
+        "exported PNG bytes must include rasterized text pixels"
+    );
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

@@ -1,9 +1,9 @@
 //! Pure GPU vector annotation overlay rendered via GPUI `PathBuilder` + `window.paint_path`.
 //!
 //! Splits the annotation stack into a minimal CPU raster prefix (only needed when pixel-destructive
-//! or text marks are present) and a GPU-drawn vector tail so drawing/dragging rectangles, ellipses,
-//! arrows, freehand strokes, highlighters, counter bubbles, selection handles, and dashed drag
-//! guides updates at native display refresh rate (120Hz) with zero CPU rasterization or texture upload.
+//! marks sit above later items) and a GPU-drawn vector tail so drawing/dragging rectangles, ellipses,
+//! arrows, freehand strokes, highlighters, counter bubbles, committed text, selection handles, and
+//! dashed drag guides update at native display refresh rate with zero extra texture upload.
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
@@ -13,7 +13,7 @@ use cbx_ui_primitives::ui_font_family;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, FontWeight, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, Rgba,
-    StrokeOptions, Window, div, point, px, rgba,
+    StrokeOptions, Window, div, point, px, rgb, rgba,
 };
 
 const ELLIPSE_KAPPA: f32 = 0.552_284_8;
@@ -60,6 +60,7 @@ pub(crate) const fn annotation_supports_gpu_vector(item: &AnnotationItem) -> boo
             | AnnotationKind::NumberedArrow { .. }
             | AnnotationKind::Freehand { .. }
             | AnnotationKind::CounterBubble { .. }
+            | AnnotationKind::Text { .. }
     )
 }
 
@@ -79,8 +80,8 @@ pub(crate) struct AnnotationLayerSplit {
 
 /// Splits committed `items` and an optional active `draft` into CPU-raster and GPU-vector layers.
 ///
-/// Any visible non-vector item (`Mosaic`, `MosaicStroke`, `Blur`, `Spotlight`, `EraserStroke`,
-/// `Text`) forces everything up to and including it into the raster prefix so strict Z-order
+/// Any visible non-vector item (`Mosaic`, `MosaicStroke`, `Blur`, `Spotlight`, `EraserStroke`)
+/// forces everything up to and including it into the raster prefix so strict Z-order
 /// compositing (especially partial erasing and spotlight dimming) matches final export identically.
 pub(crate) fn split_raster_and_vector_layers(
     items: &[AnnotationItem],
@@ -215,6 +216,7 @@ pub(crate) fn render_vector_annotation_layer_xy(
         canvas_w_phys,
         canvas_h_phys,
     );
+    let text_elements = collect_text_elements(&vector_items, sx_scale, sy_scale, stroke_scale);
     let paint_items = vector_items;
     let canvas_el = gpui_kit::canvas(
         |_, _, _| {},
@@ -253,6 +255,9 @@ pub(crate) fn render_vector_annotation_layer_xy(
         .child(canvas_el);
     for label in badge_labels {
         layer = layer.child(label);
+    }
+    for text_el in text_elements {
+        layer = layer.child(text_el);
     }
     Some(layer.into_any_element())
 }
@@ -894,6 +899,60 @@ fn collect_badge_labels(
     out
 }
 
+fn collect_text_elements(
+    items: &[AnnotationItem],
+    scale_x: f32,
+    scale_y: f32,
+    stroke_scale: f32,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    for item in items {
+        let AnnotationKind::Text {
+            pos,
+            text,
+            color,
+            font_size,
+            max_width,
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let tx = pos.x / scale_x;
+        let ty = pos.y / scale_y;
+        let font_px = (font_size / stroke_scale).clamp(10.0, 144.0);
+        let line_px = (font_px * 1.35).max(font_px + 4.0);
+        let wrap_w = max_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w / scale_x);
+        let mut col = div()
+            .id(("screenshot-committed-text", item.id))
+            .debug_selector({
+                let id = item.id;
+                move || format!("screenshot-committed-text-{id}")
+            })
+            .absolute()
+            .left(px(tx))
+            .top(px(ty))
+            .when_some(wrap_w, |d, w| d.w(px(w)))
+            .flex()
+            .flex_col()
+            .font_family(ui_font_family())
+            .text_size(px(font_px))
+            .line_height(px(line_px))
+            .text_color(rgb(color.to_hex_u32()));
+        for para in text.split('\n') {
+            let line = if para.is_empty() { "\u{00A0}" } else { para };
+            col = col.child(div().w_full().min_h(px(line_px)).child(line.to_owned()));
+        }
+        out.push(col.into_any_element());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,6 +1018,25 @@ mod tests {
         assert_eq!(s4.raster_prefix_len, 3);
         assert!(s4.raster_includes_draft);
         assert!(!s4.has_vector_marks);
+
+        let text = AnnotationItem {
+            id: 4,
+            kind: AnnotationKind::Text {
+                pos: AnnotationPoint::new(12.0, 16.0),
+                text: "Hi".to_owned(),
+                color: AnnotationColor::RED,
+                font_size: 20.0,
+                max_width: None,
+            },
+        };
+        let text_only = vec![text.clone()];
+        let s5 = split_raster_and_vector_layers(&text_only, None, None, None);
+        assert_eq!(s5.raster_prefix_len, 0);
+        assert!(s5.has_vector_marks);
+        let text_under_mosaic = vec![text, mk_mosaic(5)];
+        let s6 = split_raster_and_vector_layers(&text_under_mosaic, None, None, None);
+        assert_eq!(s6.raster_prefix_len, 2);
+        assert!(!s6.has_vector_marks);
     }
 
     #[test]

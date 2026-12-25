@@ -11,7 +11,7 @@ use cbx_platform_shared::{
     scale_annotation_item,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
-use gpui_kit::component::input::Textarea;
+use gpui_kit::base::input::Textarea as BaseTextarea;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -499,19 +499,15 @@ impl ScreenshotOverlayView {
                 div()
                     .w_full()
                     .min_w_0()
+                    .h(px(text_h))
+                    .font_family(ui_font_family())
+                    .text_size(px(font_px))
+                    .line_height(px(line_px))
+                    .text_color(text_ink)
                     .cursor_text()
                     .child(textarea_shield(
                         "screenshot-text-input-shield",
-                        Textarea::new(&self.text_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(px(text_h))
-                            .p_0()
-                            .font_family(ui_font_family())
-                            .text_size(px(font_px))
-                            .line_height(px(line_px))
-                            .text_color(text_ink)
-                            .into_any_element(),
+                        BaseTextarea::new(&self.text_input).into_any_element(),
                     )),
             );
         let mut final_box = box_el

@@ -131,7 +131,7 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) arrow_mode: ArrowSubTool,
     pub(super) mosaic_mode: MosaicSubTool,
     pub(super) annotating_active: bool,
-    pub(super) text_input: Entity<TextareaState>,
+    pub(crate) text_input: Entity<TextareaState>,
     pub(super) editing_text_id: Option<u64>,
     pub(super) text_box_drag: Option<TextBoxDragState>,
     pub(super) text_box_resize: Option<super::text_box::TextBoxResizeState>,

@@ -192,6 +192,7 @@ impl ShellController {
                     let _ = handle.update(cx, |_, window, cx| {
                         view.update(cx, |ws, cx| {
                             ws.dismiss_transient_popovers(cx);
+                            ws.reset_settings_to_history_immediate(window, cx);
                         });
                         if let Some(extra) =
                             view.update(cx, |ws, cx| ws.release_full_preview_image(cx))

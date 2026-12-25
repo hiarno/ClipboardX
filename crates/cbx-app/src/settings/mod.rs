@@ -61,8 +61,8 @@ pub struct SettingsView {
     pub(super) on_hide_window: Option<CloseCallback>,
     focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
-    pub(super) release_notes_expanded: bool,
-    pub(super) credits_expanded: bool,
+    pub(crate) release_notes_expanded: bool,
+    pub(crate) credits_expanded: bool,
     palette: ThemePalette,
     pending_secret_sync: bool,
     privacy: PrivacyPageState,
@@ -418,13 +418,24 @@ impl SettingsView {
         self.on_hide_window = Some(cb);
     }
 
+    /// Clears resident secret inputs and collapses expanded About readers.
+    pub(crate) fn clear_transient_secrets(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sync.clear_secrets(window, cx);
+        self.storage.clear_secrets(window, cx);
+        self.vault.clear_secrets(window, cx);
+        self.pending_secret_sync = false;
+        self.release_notes_expanded = false;
+        self.credits_expanded = false;
+    }
+
     /// Hides the host window when a hide callback is registered; otherwise returns to history.
     pub(super) fn hide_settings_window(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(cb) = self.on_hide_window.clone() {
-            self.sync.clear_secrets(window, cx);
-            self.storage.clear_secrets(window, cx);
-            self.vault.clear_secrets(window, cx);
-            self.pending_secret_sync = false;
+            self.clear_transient_secrets(window, cx);
             cb(window, cx);
         } else {
             self.close_settings(window, cx);

@@ -1441,3 +1441,56 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn headless_reset_settings_to_history_immediate_clears_settings_page_and_expanded_readers(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("reset_settings_immediate");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::AboutUpdates), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| workspace.read(cx).is_on_settings()));
+    let Some(settings) = vcx.read(|cx| workspace.read(cx).test_settings()) else {
+        panic!("settings view must exist after opening Settings");
+    };
+    vcx.update(|_, cx| {
+        settings.update(cx, |s, cx| {
+            s.open_release_notes_expanded(cx);
+            s.credits_expanded = true;
+        });
+    });
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.reset_settings_to_history_immediate(window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| workspace.read(cx).is_on_settings()));
+    assert!(!vcx.read(|cx| settings.read(cx).release_notes_expanded));
+    assert!(!vcx.read(|cx| settings.read(cx).credits_expanded));
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

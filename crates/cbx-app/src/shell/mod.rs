@@ -472,9 +472,7 @@ impl ShellController {
                 let b = d.bounds();
                 (f32::from(b.size.width), f32::from(b.size.height))
             });
-            let currently_on_settings = view.read(cx).is_on_settings();
-            let focus_mode =
-                initial_panel_focus_mode(open_settings_immediately || currently_on_settings);
+            let focus_mode = initial_panel_focus_mode(open_settings_immediately);
             let use_passive_key_hook = focus_mode == PanelFocusMode::PassiveOverlay
                 && caps.supports_passive_overlay_key_hook();
             self.panel_focus_mode = focus_mode;
@@ -487,10 +485,7 @@ impl ShellController {
                 .window_frame
                 .set_main_window_no_activate_click(use_passive_key_hook);
             let passive_epoch = sync_passive_overlay_for_summon(&platform, use_passive_key_hook);
-            let desired_visual_w = if open_settings_immediately
-                || currently_on_settings
-                || !cfg.window.is_compact_mode
-            {
+            let desired_visual_w = if open_settings_immediately || !cfg.window.is_compact_mode {
                 cfg.effective_dual_width()
             } else {
                 cfg.effective_slim_width()
@@ -519,6 +514,9 @@ impl ShellController {
                         if let Some(target) = settings_target {
                             ws.open_settings_target(target, window, cx);
                         } else {
+                            if ws.is_on_settings() {
+                                ws.reset_settings_to_history_immediate(window, cx);
+                            }
                             if (was_hidden || started_in_capsule) && !was_capsule_standby {
                                 ws.reset_history_for_panel_summon(cx);
                             } else if ws.history_snapshot_dirty && !was_capsule_standby {
@@ -556,7 +554,7 @@ impl ShellController {
             });
             if res.is_ok() {
                 self.main_native_handle = refreshed_native;
-                let target_on_settings = open_settings_immediately || currently_on_settings;
+                let target_on_settings = open_settings_immediately;
                 let keep_topmost = resolve_visible_panel_topmost(
                     target_on_settings,
                     self.runtime.has_active_modal_dialog(),
@@ -595,9 +593,7 @@ impl ShellController {
                         primary_logical,
                         cx,
                     );
-                    let target_is_dual = open_settings_immediately
-                        || currently_on_settings
-                        || !cfg.window.is_compact_mode;
+                    let target_is_dual = open_settings_immediately || !cfg.window.is_compact_mode;
                     let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
                         false,
                         target_is_dual,
@@ -1008,6 +1004,7 @@ impl ShellController {
                         ws.commit_user_resize_if_armed(window, cx);
                         let _ = ws.cancel_pending_geometry();
                         ws.dismiss_transient_popovers(cx);
+                        ws.reset_settings_to_history_immediate(window, cx);
                         ws.history
                             .update(cx, |h, cx| h.focus_panel_host(window, cx));
                     });

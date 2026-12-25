@@ -1183,6 +1183,30 @@ impl AppWorkspaceView {
         self.open_settings_target(SettingsOpenTarget::ReleaseNotesExpanded, window, cx);
     }
 
+    /// Synchronously resets the workspace from Settings back to History without launching
+    /// drawer-collapse animations (used when hiding, entering capsule standby, or re-summoning
+    /// clipboard history via global hotkey).
+    pub fn reset_settings_to_history_immediate(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.page != ActivePage::Settings {
+            return;
+        }
+        let _ = self.cancel_pending_geometry();
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |s, cx| s.clear_transient_secrets(window, cx));
+        }
+        self.page = ActivePage::History;
+        self.was_slim_before_settings = false;
+        if self.history_snapshot_dirty {
+            self.history_snapshot_dirty = false;
+            self.history.update(cx, |h, cx| h.refresh_items(cx));
+        }
+        cx.notify();
+    }
+
     /// Exits the inline Settings center back to the history panel, restoring slim geometry
     /// smoothly when Settings was entered from slim single-column mode.
     pub fn exit_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

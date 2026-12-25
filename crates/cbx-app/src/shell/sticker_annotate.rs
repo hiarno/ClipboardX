@@ -7,7 +7,8 @@ use cbx_model::{AnnotationColor, AnnotationPoint, AnnotationTool, ClipKind};
 use cbx_platform_shared::prewarm_cjk_fallback_font;
 use cbx_shell_fsm::AnnotationFsm;
 use cbx_ui_primitives::{ThemePalette, mono_font_family, textarea_shield, ui_font_family};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::base::input::Textarea as BaseTextarea;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, DispatchPhase, Entity, Focusable, FontWeight, MouseButton,
@@ -535,21 +536,17 @@ impl PinStickerView {
         let editor_el = div()
             .w_full()
             .min_w_0()
+            .h(px(text_h))
             .px(px(STICKER_TEXT_BOX_PAD_X))
             .py(px(STICKER_TEXT_BOX_PAD_Y))
             .cursor_text()
+            .font_family(ui_font_family())
+            .text_size(px(font_px))
+            .line_height(px(line_px))
+            .text_color(text_ink)
             .child(textarea_shield(
                 "pin-sticker-text-input-shield",
-                Textarea::new(input)
-                    .appearance(false)
-                    .bordered(false)
-                    .h(px(text_h))
-                    .p_0()
-                    .font_family(ui_font_family())
-                    .text_size(px(font_px))
-                    .line_height(px(line_px))
-                    .text_color(text_ink)
-                    .into_any_element(),
+                BaseTextarea::new(input).into_any_element(),
             ));
 
         let mut box_el = div()

@@ -455,7 +455,7 @@ impl AppWorkspaceView {
         created.update(cx, |s, _| {
             s.set_on_hide_window(Rc::new(move |win, app| {
                 let _ = weak_hide.update(app, |ws, cx| {
-                    ws.exit_settings(win, cx);
+                    ws.reset_settings_to_history_immediate(win, cx);
                     ws.history.update(cx, |h, cx| h.request_hide_window(cx));
                 });
             }));

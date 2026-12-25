@@ -31,19 +31,32 @@ struct CachedFallbackFont {
     face_index: u32,
 }
 
+fn cjk_face_is_outlineable(bytes: &[u8], face_index: u32, probe_scale: PxScale) -> Option<bool> {
+    let Ok(font) = FontRef::try_from_slice_and_index(bytes, face_index) else {
+        return None;
+    };
+    let glyph_id = font.glyph_id('中');
+    if glyph_id.0 == 0 {
+        return Some(false);
+    }
+    let glyph = glyph_id.with_scale_and_position(probe_scale, ab_glyph::point(0.0, 24.0));
+    Some(font.outline_glyph(glyph).is_some())
+}
+
 fn find_outlineable_cjk_face_index(bytes: &[u8]) -> Option<u32> {
     let probe_scale = PxScale::from(24.0);
+    // PingFang.ttc face 3 is PingFangSC-Regular; face 0 is PingFangHK-Regular.
+    if cjk_face_is_outlineable(bytes, 3, probe_scale) == Some(true) {
+        return Some(3);
+    }
     for face_index in 0..8u32 {
-        let Ok(font) = FontRef::try_from_slice_and_index(bytes, face_index) else {
-            break;
-        };
-        let glyph_id = font.glyph_id('中');
-        if glyph_id.0 == 0 {
+        if face_index == 3 {
             continue;
         }
-        let glyph = glyph_id.with_scale_and_position(probe_scale, ab_glyph::point(0.0, 24.0));
-        if font.outline_glyph(glyph).is_some() {
-            return Some(face_index);
+        match cjk_face_is_outlineable(bytes, face_index, probe_scale) {
+            None => break,
+            Some(true) => return Some(face_index),
+            Some(false) => {}
         }
     }
     None
