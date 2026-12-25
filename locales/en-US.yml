@@ -187,6 +187,8 @@ editor:
   restored_original_toast: "Restored original multi-format content"
 pin:
   copied: "Copied"
+  annotations_saved: "Annotations applied"
+  esc_discard_hint: "Press Esc again to discard"
   copy: "Copy"
   copy_selected: "Copy Selected"
   opacity_short: "Alpha"

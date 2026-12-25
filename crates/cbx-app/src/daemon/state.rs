@@ -34,6 +34,16 @@ pub(crate) const fn should_retry_without_gpu_affinity(
     !worker_ready && used_gpu_affinity_overrides && !gpu_affinity_disabled
 }
 
+/// Returns `true` when an unready UI worker already launched with `--start-screenshot` should
+/// ignore a duplicate `StartScreenshot` instead of queueing it in `pending_initial_msg`.
+pub(crate) const fn should_suppress_duplicate_start_screenshot(
+    started_for_screenshot: bool,
+    worker_ready: bool,
+    is_start_screenshot: bool,
+) -> bool {
+    started_for_screenshot && !worker_ready && is_start_screenshot
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetentionPruneReason {
     StartupSweep,
@@ -1125,5 +1135,24 @@ mod tests {
             decide_worker_dispatch(stalled, false),
             WorkerDispatchPlan::RetireStalledAndSpawnNew
         );
+    }
+
+    #[test]
+    fn counterexample_unready_start_screenshot_worker_suppresses_duplicate_start_screenshot() {
+        assert!(should_suppress_duplicate_start_screenshot(
+            true, false, true
+        ));
+        assert!(!should_suppress_duplicate_start_screenshot(
+            true, true, true
+        ));
+        assert!(!should_suppress_duplicate_start_screenshot(
+            false, false, true
+        ));
+        assert!(!should_suppress_duplicate_start_screenshot(
+            true, false, false
+        ));
+        assert!(!should_suppress_duplicate_start_screenshot(
+            false, true, true
+        ));
     }
 }

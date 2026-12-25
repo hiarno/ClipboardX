@@ -71,7 +71,8 @@ impl ScreenshotOverlayView {
         if self.annotating_active
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
-            self.annotations.pointer_move(pt);
+            self.annotations
+                .pointer_move_with_modifiers(pt, ev.modifiers.shift);
             let split = split_raster_and_vector_layers(
                 &self.annotations.items,
                 self.annotations.draft.as_ref(),
@@ -219,6 +220,9 @@ impl ScreenshotOverlayView {
             )
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
+            if let Some(sel) = self.fsm.active_selection() {
+                self.annotations.canvas_size = Some((sel.width as f32, sel.height as f32));
+            }
             // Text tool opens an empty virtual text input box (or re-edits an existing text mark).
             // `window.prevent_default()` + `cx.stop_propagation()` stop the outer root element's
             // `.track_focus(&self.focus_handle)` mouse handler from stealing focus back from Input.
@@ -228,6 +232,9 @@ impl ScreenshotOverlayView {
                         self.annotations.text_item_by_id(existing_id)
                 {
                     let copied = existing_text.to_owned();
+                    if !copied.trim().is_empty() {
+                        self.annotations.snapshot_undo();
+                    }
                     self.annotations.selected_id = Some(existing_id);
                     self.annotations.color = existing_color;
                     self.annotations.font_size = existing_fs;
@@ -257,6 +264,9 @@ impl ScreenshotOverlayView {
                     self.annotations.text_item_by_id(existing_id)
             {
                 let copied = existing_text.to_owned();
+                if !copied.trim().is_empty() {
+                    self.annotations.snapshot_undo();
+                }
                 self.annotations.selected_id = Some(existing_id);
                 self.annotations.color = existing_color;
                 self.annotations.font_size = existing_fs;
@@ -413,10 +423,11 @@ impl ScreenshotOverlayView {
         // - Cmd/Ctrl+Enter commits the text and immediately copies the annotated screenshot;
         // - `TextareaState::submit_on_enter(true)` routes plain Enter to commit and Shift+Enter to newline.
         if self.editing_text_id.is_some() {
-            if key == "escape" {
+            let composing = self.text_input.read(cx).is_composing();
+            if key == "escape" && !composing {
                 self.finish_text_editing(window, cx);
                 cx.stop_propagation();
-            } else if key == "enter" && primary_mod && !self.text_input.read(cx).is_composing() {
+            } else if key == "enter" && primary_mod && !composing {
                 self.trigger_commit(ScreenshotAction::Copy, window, cx);
                 cx.stop_propagation();
             }
@@ -451,6 +462,11 @@ impl ScreenshotOverlayView {
 
         match key {
             "escape" => {
+                if self.emitted && self.fsm.state() == ScreenshotState::Idle {
+                    (self.on_outcome)(ScreenshotOutcome::Cancelled);
+                    cx.stop_propagation();
+                    return;
+                }
                 self.apply_fsm_input(ScreenshotInput::EscapePressed, window, cx);
                 cx.stop_propagation();
             }
@@ -470,6 +486,10 @@ impl ScreenshotOverlayView {
                 self.trigger_commit(ScreenshotAction::Save, window, cx);
                 cx.stop_propagation();
             }
+            "c" | "C" if primary_mod => {
+                self.trigger_commit(ScreenshotAction::Copy, window, cx);
+                cx.stop_propagation();
+            }
             "c" | "C" if !primary_mod => {
                 if let Some((lx, ly)) = self.cursor_local
                     && let Some((_, center)) =
@@ -487,6 +507,27 @@ impl ScreenshotOverlayView {
             {
                 let delay_secs = if key == "5" { 5 } else { 3 };
                 self.emit_outcome(ScreenshotOutcome::DelayRecapture { delay_secs });
+                cx.stop_propagation();
+            }
+            "1" | "2" | "3" | "4" | "5" | "6" | "7"
+                if !primary_mod
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && matches!(
+                        self.fsm.state(),
+                        ScreenshotState::Selected { drag: None, .. }
+                    ) =>
+            {
+                match key {
+                    "1" => self.toggle_shape_tool(window, cx),
+                    "2" => self.toggle_arrow_tool(window, cx),
+                    "3" => self.toggle_tool(AnnotationTool::Pen, window, cx),
+                    "4" => self.toggle_tool(AnnotationTool::Highlighter, window, cx),
+                    "5" => self.toggle_mosaic_tool(window, cx),
+                    "6" => self.toggle_tool(AnnotationTool::Text, window, cx),
+                    "7" => self.toggle_tool(AnnotationTool::Eraser, window, cx),
+                    _ => {}
+                }
                 cx.stop_propagation();
             }
             "=" | "+"

@@ -228,7 +228,7 @@ pub(crate) fn draw_text_ab_glyph(
     text: &str,
     spec: TextDrawSpec,
 ) {
-    let clamped_size = spec.font_size.clamp(8.0, 160.0);
+    let clamped_size = spec.font_size.clamp(8.0, 200.0);
     let scale = PxScale::from(clamped_size);
     let scaled_primary = font.as_scaled(scale);
     let line_height = (clamped_size * 1.35).max(clamped_size + 4.0);
@@ -296,5 +296,77 @@ pub(crate) fn draw_text_ab_glyph(
             }
             baseline += line_height;
         }
+    }
+}
+
+/// Rasterizes a short badge label (`"1"`, `"12"`, etc.) centered exactly by the union of its
+/// outlined glyph bounding boxes around `(center_x, center_y)`.
+pub(crate) fn draw_centered_label_ab_glyph(
+    pixmap: &mut Pixmap,
+    font: &FontRef<'_>,
+    text: &str,
+    center_x: f32,
+    center_y: f32,
+    font_size: f32,
+    color: AnnotationColor,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let clamped_size = font_size.clamp(4.0, 200.0);
+    let scale = PxScale::from(clamped_size);
+    let scaled_font = font.as_scaled(scale);
+    let mut cursor_x = 0.0_f32;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut outlined_glyphs = Vec::with_capacity(text.len());
+
+    for ch in text.chars() {
+        let gid = scaled_font.glyph_id(ch);
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, 0.0));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let b = outlined.px_bounds();
+            min_x = min_x.min(b.min.x);
+            min_y = min_y.min(b.min.y);
+            max_x = max_x.max(b.max.x);
+            max_y = max_y.max(b.max.y);
+            outlined_glyphs.push(outlined);
+        }
+        cursor_x += scaled_font.h_advance(gid);
+    }
+    if outlined_glyphs.is_empty() || !min_x.is_finite() {
+        return;
+    }
+    let shift_x = center_x - (min_x + max_x) * 0.5;
+    let shift_y = center_y - (min_y + max_y) * 0.5;
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+
+    for outlined in outlined_glyphs {
+        let bounds = outlined.px_bounds();
+        outlined.draw(|gx, gy, cov| {
+            let px = (bounds.min.x + shift_x).round() as i32 + gx as i32;
+            let py = (bounds.min.y + shift_y).round() as i32 + gy as i32;
+            if px < 0 || py < 0 || px >= pw || py >= ph {
+                return;
+            }
+            let src_a = (cov * f32::from(color.a) / 255.0).clamp(0.0, 1.0);
+            if src_a <= 0.001 {
+                return;
+            }
+            let inv_a = 1.0 - src_a;
+            let idx = (py as usize * pw as usize + px as usize) * 4;
+            let sr = f32::from(color.r) * src_a;
+            let sg = f32::from(color.g) * src_a;
+            let sb = f32::from(color.b) * src_a;
+            let sa = 255.0 * src_a;
+            data[idx] = (sr + f32::from(data[idx]) * inv_a).clamp(0.0, 255.0) as u8;
+            data[idx + 1] = (sg + f32::from(data[idx + 1]) * inv_a).clamp(0.0, 255.0) as u8;
+            data[idx + 2] = (sb + f32::from(data[idx + 2]) * inv_a).clamp(0.0, 255.0) as u8;
+            data[idx + 3] = (sa + f32::from(data[idx + 3]) * inv_a).clamp(0.0, 255.0) as u8;
+        });
     }
 }

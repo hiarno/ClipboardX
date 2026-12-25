@@ -594,3 +594,178 @@ fn two_pass_hit_test_selects_arrow_nested_inside_hollow_rect_and_respects_hidpi_
     let undone_arrow = fsm.items[0].arrow_endpoints().expect("arrow endpoints");
     assert!((undone_arrow.0.x - 70.0).abs() < 0.01 && (undone_arrow.0.y - 60.0).abs() < 0.01);
 }
+
+#[test]
+fn shift_snaps_arrows_45_deg_and_rects_to_squares() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Arrow);
+    fsm.pointer_down(AnnotationPoint::new(100.0, 100.0));
+    // Slight angle above horizontal should snap to 0° preserving length.
+    fsm.pointer_move_with_modifiers(AnnotationPoint::new(200.0, 112.0), true);
+    fsm.pointer_up();
+    let (s, e) = fsm.items[0].arrow_endpoints().expect("arrow endpoints");
+    assert!((s.x - 100.0).abs() < 0.01 && (s.y - 100.0).abs() < 0.01);
+    assert!((e.y - 100.0).abs() < 0.5 && e.x > 199.0);
+
+    // Near 45° diagonal snaps to exact 45°.
+    fsm.set_tool(AnnotationTool::Arrow);
+    fsm.pointer_down(AnnotationPoint::new(50.0, 50.0));
+    fsm.pointer_move_with_modifiers(AnnotationPoint::new(140.0, 150.0), true);
+    fsm.pointer_up();
+    let (s2, e2) = fsm.items[1].arrow_endpoints().expect("diagonal arrow");
+    assert!(((e2.x - s2.x) - (e2.y - s2.y)).abs() < 0.5);
+
+    // Rect snaps to square while keeping anchor corner fixed.
+    fsm.set_tool(AnnotationTool::Rect);
+    fsm.pointer_down(AnnotationPoint::new(20.0, 30.0));
+    fsm.pointer_move_with_modifiers(AnnotationPoint::new(120.0, 80.0), true);
+    fsm.pointer_up();
+    let r = fsm.items[2].rect_bounds().expect("rect bounds");
+    assert!((r.width - 100.0).abs() < 0.01 && (r.height - 100.0).abs() < 0.01);
+}
+
+#[test]
+fn retina_2x_scales_badge_radii_without_mutating_stroke_width_and_clamps_scaled_centers() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.display_scale = 2.0;
+    fsm.set_numbered_arrow_style(true);
+    fsm.pointer_down(AnnotationPoint::new(200.0, 200.0));
+    fsm.pointer_move(AnnotationPoint::new(360.0, 200.0));
+    fsm.pointer_up();
+    match fsm.items[0].kind {
+        AnnotationKind::NumberedArrow {
+            stroke_width,
+            badge_radius,
+            ..
+        } => {
+            assert!((stroke_width - 3.0).abs() < 0.01);
+            assert!((badge_radius - 30.4).abs() < 0.1);
+        }
+        ref other => panic!("expected NumberedArrow, got {other:?}"),
+    }
+
+    let full = cbx_model::numbered_arrow_badge_center_scaled(
+        AnnotationPoint::new(100.0, 100.0),
+        AnnotationPoint::new(200.0, 100.0),
+        16.0,
+        1.0,
+    );
+    let half = cbx_model::numbered_arrow_badge_center_scaled(
+        AnnotationPoint::new(50.0, 50.0),
+        AnnotationPoint::new(100.0, 50.0),
+        8.0,
+        0.5,
+    );
+    assert!((half.x - full.x * 0.5).abs() < 0.01);
+    assert!((half.y - full.y * 0.5).abs() < 0.01);
+
+    let clamped = cbx_model::clamp_badge_center_to_canvas(
+        AnnotationPoint::new(-10.0, -5.0),
+        15.0,
+        200.0,
+        200.0,
+    );
+    assert!((clamped.x - 17.0).abs() < 0.01 && (clamped.y - 17.0).abs() < 0.01);
+}
+
+#[test]
+fn retina_counter_bubble_stroke_width_roundtrips_and_steps_by_one() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.display_scale = 2.0;
+    fsm.set_tool(AnnotationTool::CounterBubble);
+    fsm.set_stroke_width(3.0);
+    fsm.pointer_down(AnnotationPoint::new(40.0, 40.0));
+    assert!(
+        fsm.selected_item_stroke_width()
+            .is_some_and(|reported| (reported - 3.0).abs() < 0.05),
+        "Retina CounterBubble toolbar width must stay near 3.0"
+    );
+    assert!(fsm.adjust_size_with_selection(1.0, 2.0));
+    assert!(
+        fsm.selected_item_stroke_width()
+            .is_some_and(|stepped| (stepped - 4.0).abs() < 0.05),
+        "adjust_size_with_selection(+1) must yield ~4.0"
+    );
+}
+
+#[test]
+fn numbered_arrow_hit_test_uses_clamped_badge_center_when_canvas_size_is_set() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::NumberedArrow);
+    fsm.pointer_down(AnnotationPoint::new(5.0, 50.0));
+    fsm.pointer_move(AnnotationPoint::new(80.0, 50.0));
+    fsm.pointer_up();
+    let AnnotationKind::NumberedArrow {
+        start,
+        end,
+        badge_radius,
+        ..
+    } = fsm.items[0].kind
+    else {
+        panic!("expected NumberedArrow");
+    };
+    let raw = cbx_model::numbered_arrow_badge_center(start, end, badge_radius);
+    let clamped =
+        cbx_model::clamp_badge_center_to_canvas(raw, badge_radius.max(10.0), 400.0, 300.0);
+    fsm.canvas_size = Some((400.0, 300.0));
+    assert!(
+        fsm.hit_test_item(clamped).is_some(),
+        "clamped badge center must hit the numbered arrow"
+    );
+    assert!(
+        fsm.hit_test_item(raw).is_none(),
+        "unclamped off-canvas badge center must miss once canvas_size is set"
+    );
+}
+
+#[test]
+fn highlighter_creation_allows_stroke_width_sixty_and_reads_back_twenty() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Highlighter);
+    fsm.set_stroke_width(20.0);
+    fsm.pointer_down(AnnotationPoint::new(10.0, 10.0));
+    fsm.pointer_move(AnnotationPoint::new(80.0, 10.0));
+    fsm.pointer_up();
+    assert!(matches!(
+        fsm.items[0].kind,
+        AnnotationKind::Freehand {
+            stroke_width,
+            highlighter: true,
+            ..
+        } if (stroke_width - 60.0).abs() < 0.01
+    ));
+    assert!(
+        fsm.selected_item_stroke_width()
+            .is_some_and(|reported| (reported - 20.0).abs() < 0.01)
+    );
+}
+
+#[test]
+fn snapshot_undo_restores_reedited_text_font_and_position() {
+    let mut fsm = AnnotationFsm::new();
+    fsm.set_tool(AnnotationTool::Text);
+    fsm.pointer_down(AnnotationPoint::new(30.0, 40.0));
+    let Some(id) = fsm.selected_id else {
+        panic!("text id");
+    };
+    assert!(fsm.update_text_by_id(id, "Hello".to_string()));
+    assert!(fsm.update_text_style_by_id(id, AnnotationColor::RED, 20.0));
+    assert!(fsm.set_text_pos_by_id(id, AnnotationPoint::new(30.0, 40.0)));
+    fsm.snapshot_undo();
+    assert!(fsm.update_text_by_id(id, "World".to_string()));
+    assert!(fsm.update_text_style_by_id(id, AnnotationColor::BLUE, 36.0));
+    assert!(fsm.set_text_pos_by_id(id, AnnotationPoint::new(90.0, 110.0)));
+    assert!(fsm.undo());
+    assert!(matches!(
+        &fsm.items[0].kind,
+        AnnotationKind::Text {
+            pos,
+            text,
+            font_size,
+            ..
+        } if text == "Hello"
+            && (*font_size - 20.0).abs() < 0.01
+            && (pos.x - 30.0).abs() < 0.01
+            && (pos.y - 40.0).abs() < 0.01
+    ));
+}

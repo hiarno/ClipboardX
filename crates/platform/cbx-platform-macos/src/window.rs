@@ -339,32 +339,31 @@ mod macos_impl {
     use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{
-        CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowDragStrategy,
-        MacosWindowFrameBackend, RESIZE_TRACKING_POLL_INTERVAL_SECS, cocoa_frames_differ,
-        compute_cocoa_drag_frame, compute_cocoa_resize_frame, content_max_size_points,
-        content_min_size_points, decode_resize_edge, encode_resize_edge,
+        CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend,
+        RESIZE_TRACKING_POLL_INTERVAL_SECS, cocoa_frames_differ, compute_cocoa_resize_frame,
+        content_max_size_points, content_min_size_points, decode_resize_edge, encode_resize_edge,
         is_primary_mouse_button_held, main_window_collection_behavior,
-        select_macos_window_drag_strategy, sharing_type_for_capture_protection,
+        sharing_type_for_capture_protection,
     };
     use crate::ffi::appkit::{
         NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_capture_protection_to_all_windows,
         apply_cocoa_frame_in_ca_transaction, apply_transparent_custom_shadow_chrome,
         apply_window_min_content_size_pts, bind_role_handle, configure_all_live_pin_stickers,
-        cursor_screen_pos_phys, dispatch_main_async, ensure_accessory_activation_policy,
-        flush_ca_transaction, is_nswindow_live, main_window_visual_rect_phys,
-        monitor_work_area_at_phys, nswindow_dpi, order_panel_front_and_make_key,
-        preserve_capture_protection_if_enabled, resolve_role_window,
-        set_main_window_visual_bounds_phys, set_own_panel_holds_key,
-        set_window_becomes_key_only_if_needed, shared_application, unbind_role_handle,
+        cursor_screen_pos_phys, dispatch_main_async, dispatch_safe_nswindow_drag,
+        ensure_accessory_activation_policy, flush_ca_transaction, is_nswindow_live,
+        main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
+        order_panel_front_and_make_key, preserve_capture_protection_if_enabled,
+        resolve_live_nswindow_from_handle, resolve_role_window, set_main_window_visual_bounds_phys,
+        set_own_panel_holds_key, set_window_becomes_key_only_if_needed, shared_application,
+        unbind_role_handle,
     };
     use crate::ffi::ax_cg::{
         K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, cg_event_source_button_state,
     };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
-        msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_rect0,
-        msg_u16_0, msg_usize0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
-        msg_void1_usize, sel,
+        msg_next_event_matching_mask, msg_point0, msg_ptr1_f64, msg_rect0, msg_u16_0, msg_usize0,
+        msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr, msg_void1_usize, sel,
     };
 
     const NS_EVENT_TYPE_LEFT_MOUSE_UP: usize = 2;
@@ -553,13 +552,6 @@ mod macos_impl {
                     max_outer,
                 )
             });
-        }
-    }
-
-    unsafe extern "C" fn run_interactive_drag_session(_context: *mut c_void) {
-        // SAFETY: Runs on `_dispatch_main_q` outside active GPUI borrows.
-        unsafe {
-            run_interactive_frame_tracking_session(false, compute_cocoa_drag_frame);
         }
     }
 
@@ -788,43 +780,32 @@ mod macos_impl {
 
         fn begin_native_window_drag(&self) {
             let _pool = AutoreleasePool::new();
-            // SAFETY: Verifies live main window visibility, primary mouse button state,
-            // `NSEventTypeLeftMouseDown`, and matching `windowNumber` before invoking
-            // `performWindowDragWithEvent:`, falling back to manual tracking otherwise.
+            // SAFETY: Resolves the live main `NSWindow*` then schedules the shared AppKit drag
+            // helper on the main queue, outside GPUI's non-reentrant mutex.
             unsafe {
-                let Some(win) = resolve_role_window(WindowRole::Main)
-                    .filter(|&w| is_nswindow_live(w) && msg_bool0(w, sel(c"isVisible")))
-                else {
+                let Some(win) = resolve_role_window(WindowRole::Main) else {
                     return;
                 };
-                let ns_event_cls = cls(c"NSEvent");
-                let primary_held =
-                    primary_mouse_button_is_held(ns_event_cls, sel(c"pressedMouseButtons"));
-                let app = shared_application();
-                let event = if app.is_null() {
-                    null_mut()
-                } else {
-                    msg_ptr0(app, sel(c"currentEvent"))
-                };
-                let event_type = (!event.is_null()).then(|| msg_usize0(event, sel(c"type")));
-                let win_num_sel = sel(c"windowNumber");
-                let target_win_num = msg_isize0(win, win_num_sel);
-                let event_matches_target = !event.is_null()
-                    && target_win_num > 0
-                    && msg_isize0(event, win_num_sel) == target_win_num;
-                match select_macos_window_drag_strategy(
-                    primary_held,
-                    event_type,
-                    event_matches_target,
-                ) {
-                    MacosWindowDragStrategy::Abort => {}
-                    MacosWindowDragStrategy::NativePerformDrag => {
-                        msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
-                    }
-                    MacosWindowDragStrategy::ManualTrackingFallback => {
-                        dispatch_main_async(null_mut(), run_interactive_drag_session);
-                    }
+                if !is_nswindow_live(win) {
+                    return;
                 }
+                dispatch_safe_nswindow_drag(win);
+            }
+        }
+
+        fn begin_native_window_drag_for(&self, handle: NativeWindowHandle) -> bool {
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Resolves a live `NSWindow*` from the AppKit view handle by scanning
+            // `[NSApp windows]`, then schedules the shared drag helper on the main queue.
+            unsafe {
+                let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+                    return false;
+                };
+                if !is_nswindow_live(win) {
+                    return false;
+                }
+                dispatch_safe_nswindow_drag(win);
+                true
             }
         }
 

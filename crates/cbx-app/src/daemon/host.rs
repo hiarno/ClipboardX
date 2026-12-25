@@ -41,7 +41,8 @@ use super::state::{
     build_daemon_tray_labels, classify_worker_slot_state, compute_daemon_idle_wait,
     compute_main_thread_daemon_pump_timeout, decide_worker_dispatch, reap_retiring_workers,
     resolve_worker_env_overrides, run_daemon_sync_once_subprocess, should_poll_wakeup_signal_file,
-    should_retry_without_gpu_affinity, terminate_all_retiring_workers,
+    should_retry_without_gpu_affinity, should_suppress_duplicate_start_screenshot,
+    terminate_all_retiring_workers,
 };
 use super::worker_process::{
     ActiveUiWorker, UiWorkerSpawnRequest, shutdown_worker_gracefully, spawn_ui_worker_process,
@@ -211,11 +212,18 @@ fn dispatch_or_spawn_worker(
         WorkerDispatchPlan::SuppressDuplicateWhileStarting => false,
         WorkerDispatchPlan::ForwardToActive => {
             if let Some(worker) = active_worker.as_mut() {
-                if !worker.ready
-                    && let Some(queued) = pending_on_spawn
-                {
-                    worker.pending_initial_msg = Some(queued);
-                    return false;
+                if !worker.ready {
+                    if should_suppress_duplicate_start_screenshot(
+                        worker.started_for_screenshot,
+                        worker.ready,
+                        matches!(msg, DaemonToWorkerMsg::StartScreenshot),
+                    ) {
+                        return false;
+                    }
+                    if let Some(queued) = pending_on_spawn {
+                        worker.pending_initial_msg = Some(queued);
+                        return false;
+                    }
                 }
                 if worker.send(msg) {
                     return is_panel_show_or_toggle;

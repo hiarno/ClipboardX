@@ -7,7 +7,7 @@
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
-    numbered_arrow_badge_center,
+    clamp_badge_center_to_canvas, numbered_arrow_badge_center,
 };
 use cbx_ui_primitives::ui_font_family;
 use gpui_kit::prelude::*;
@@ -22,12 +22,36 @@ const ELLIPSE_KAPPA: f32 = 0.552_284_8;
 struct CanvasXform {
     ox: f32,
     oy: f32,
-    scale: f32,
+    scale_x: f32,
+    scale_y: f32,
+    stroke_scale: f32,
+    canvas_w_phys: f32,
+    canvas_h_phys: f32,
+}
+
+/// Accepts finite vector scales at or above `0.05`, including 4x/5x sticker zoom (`0.25`/`0.20`).
+pub(crate) fn sanitize_vector_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale >= 0.05 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Maps a physical annotation point into local overlay coordinates with independent axis scales.
+pub(crate) fn map_point_local(
+    ox: f32,
+    oy: f32,
+    scale_x: f32,
+    scale_y: f32,
+    p: AnnotationPoint,
+) -> (f32, f32) {
+    (ox + p.x / scale_x, oy + p.y / scale_y)
 }
 
 /// Returns `true` when `item` can be rendered directly on the GPU via GPUI vector paths without
 /// CPU pixel compositing.
-pub(super) const fn annotation_supports_gpu_vector(item: &AnnotationItem) -> bool {
+pub(crate) const fn annotation_supports_gpu_vector(item: &AnnotationItem) -> bool {
     matches!(
         item.kind,
         AnnotationKind::Rect { .. }
@@ -42,15 +66,15 @@ pub(super) const fn annotation_supports_gpu_vector(item: &AnnotationItem) -> boo
 /// Partition describing which annotations belong to the CPU raster prefix versus the GPU vector
 /// overlay tail while preserving strict Z-order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AnnotationLayerSplit {
+pub(crate) struct AnnotationLayerSplit {
     /// Number of leading items from `items` that must be rendered on the CPU raster layer.
-    pub(super) raster_prefix_len: usize,
+    pub(crate) raster_prefix_len: usize,
     /// Whether the active `draft` must be rendered on the CPU raster layer.
-    pub(super) raster_includes_draft: bool,
+    pub(crate) raster_includes_draft: bool,
     /// Whether `moving_id` targets an item inside the CPU raster prefix.
-    pub(super) raster_moving_active: bool,
+    pub(crate) raster_moving_active: bool,
     /// Whether at least one visible item/draft is rendered on the GPU vector overlay.
-    pub(super) has_vector_marks: bool,
+    pub(crate) has_vector_marks: bool,
 }
 
 /// Splits committed `items` and an optional active `draft` into CPU-raster and GPU-vector layers.
@@ -58,7 +82,7 @@ pub(super) struct AnnotationLayerSplit {
 /// Any visible non-vector item (`Mosaic`, `MosaicStroke`, `Blur`, `Spotlight`, `EraserStroke`,
 /// `Text`) forces everything up to and including it into the raster prefix so strict Z-order
 /// compositing (especially partial erasing and spotlight dimming) matches final export identically.
-pub(super) fn split_raster_and_vector_layers(
+pub(crate) fn split_raster_and_vector_layers(
     items: &[AnnotationItem],
     draft: Option<&AnnotationItem>,
     moving_id: Option<u64>,
@@ -120,9 +144,30 @@ fn draft_guide_rect(
 
 /// Renders GPU-accelerated vector annotations, selection handles (for both raster and vector
 /// items), badge numbers, and active raster-rect drag guides above `selection`.
-pub(super) fn render_vector_annotation_layer(
+pub(crate) fn render_vector_annotation_layer(
     sel_local: (f32, f32, f32, f32),
     scale: f32,
+    items: &[AnnotationItem],
+    draft: Option<&AnnotationItem>,
+    moving_id: Option<u64>,
+    selected_id: Option<u64>,
+    hidden_id: Option<u64>,
+) -> Option<AnyElement> {
+    render_vector_annotation_layer_xy(
+        sel_local,
+        (scale, scale),
+        items,
+        draft,
+        moving_id,
+        selected_id,
+        hidden_id,
+    )
+}
+
+/// Same as [`render_vector_annotation_layer`] with independent `(scale_x, scale_y)` axes.
+pub(crate) fn render_vector_annotation_layer_xy(
+    sel_local: (f32, f32, f32, f32),
+    (scale_x, scale_y): (f32, f32),
     items: &[AnnotationItem],
     draft: Option<&AnnotationItem>,
     moving_id: Option<u64>,
@@ -140,11 +185,12 @@ pub(super) fn render_vector_annotation_layer(
         return None;
     }
 
-    let safe_scale = if scale.is_finite() && scale > 0.25 {
-        scale
-    } else {
-        1.0
-    };
+    let sx_scale = sanitize_vector_scale(scale_x);
+    let sy_scale = sanitize_vector_scale(scale_y);
+    let stroke_scale = sx_scale.min(sy_scale);
+    let (sx, sy, sw, sh) = sel_local;
+    let canvas_w_phys = (sw * sx_scale).max(1.0);
+    let canvas_h_phys = (sh * sy_scale).max(1.0);
     let mut vector_items: Vec<AnnotationItem> = if split.has_vector_marks {
         items[split.raster_prefix_len..]
             .iter()
@@ -161,7 +207,14 @@ pub(super) fn render_vector_annotation_layer(
         vector_items.push(d.clone());
     }
 
-    let badge_labels = collect_badge_labels(&vector_items, safe_scale);
+    let badge_labels = collect_badge_labels(
+        &vector_items,
+        sx_scale,
+        sy_scale,
+        stroke_scale,
+        canvas_w_phys,
+        canvas_h_phys,
+    );
     let paint_items = vector_items;
     let canvas_el = gpui_kit::canvas(
         |_, _, _| {},
@@ -169,10 +222,14 @@ pub(super) fn render_vector_annotation_layer(
             let xf = CanvasXform {
                 ox: f32::from(bounds.origin.x),
                 oy: f32::from(bounds.origin.y),
-                scale: safe_scale,
+                scale_x: sx_scale,
+                scale_y: sy_scale,
+                stroke_scale,
+                canvas_w_phys,
+                canvas_h_phys,
             };
             for item in &paint_items {
-                paint_vector_item(window, xf.ox, xf.oy, xf.scale, item);
+                paint_vector_item(window, xf, item);
             }
             if let Some(gr) = guide_rect {
                 paint_dashed_rect(window, xf, gr, rgba(0x0A84_FFE8), 1.25, &[5.0, 3.0]);
@@ -185,7 +242,6 @@ pub(super) fn render_vector_annotation_layer(
     .absolute()
     .inset_0();
 
-    let (sx, sy, sw, sh) = sel_local;
     let mut layer = div()
         .id("screenshot-vector-layer")
         .absolute()
@@ -208,8 +264,9 @@ fn color_to_rgba(c: AnnotationColor, alpha_override: Option<u8>) -> Rgba {
     rgba(packed)
 }
 
-fn pt_local(ox: f32, oy: f32, scale: f32, p: AnnotationPoint) -> Point<Pixels> {
-    point(px(ox + p.x / scale), px(oy + p.y / scale))
+fn pt_local(xf: CanvasXform, p: AnnotationPoint) -> Point<Pixels> {
+    let (x, y) = map_point_local(xf.ox, xf.oy, xf.scale_x, xf.scale_y, p);
+    point(px(x), px(y))
 }
 
 fn stroke_builder(width_logical: f32, cap: LineCap, join: LineJoin) -> PathBuilder {
@@ -221,11 +278,11 @@ fn stroke_builder(width_logical: f32, cap: LineCap, join: LineJoin) -> PathBuild
     }))
 }
 
-fn push_rect_path(pb: &mut PathBuilder, ox: f32, oy: f32, scale: f32, rect: AnnotationRect) {
-    let x0 = ox + rect.x / scale;
-    let y0 = oy + rect.y / scale;
-    let x1 = x0 + rect.width / scale;
-    let y1 = y0 + rect.height / scale;
+fn push_rect_path(pb: &mut PathBuilder, xf: CanvasXform, rect: AnnotationRect) {
+    let x0 = xf.ox + rect.x / xf.scale_x;
+    let y0 = xf.oy + rect.y / xf.scale_y;
+    let x1 = x0 + rect.width / xf.scale_x;
+    let y1 = y0 + rect.height / xf.scale_y;
     pb.move_to(point(px(x0), px(y0)));
     pb.line_to(point(px(x1), px(y0)));
     pb.line_to(point(px(x1), px(y1)));
@@ -233,13 +290,13 @@ fn push_rect_path(pb: &mut PathBuilder, ox: f32, oy: f32, scale: f32, rect: Anno
     pb.close();
 }
 
-fn push_ellipse_path(pb: &mut PathBuilder, ox: f32, oy: f32, scale: f32, rect: AnnotationRect) {
-    let w = rect.width / scale;
-    let h = rect.height / scale;
+fn push_ellipse_path(pb: &mut PathBuilder, xf: CanvasXform, rect: AnnotationRect) {
+    let w = rect.width / xf.scale_x;
+    let h = rect.height / xf.scale_y;
     let rx = w * 0.5;
     let ry = h * 0.5;
-    let cx = ox + rect.x / scale + rx;
-    let cy = oy + rect.y / scale + ry;
+    let cx = xf.ox + rect.x / xf.scale_x + rx;
+    let cy = xf.oy + rect.y / xf.scale_y + ry;
     let kx = rx * ELLIPSE_KAPPA;
     let ky = ry * ELLIPSE_KAPPA;
     pb.move_to(point(px(cx + rx), px(cy)));
@@ -295,7 +352,7 @@ fn push_circle_path(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32) {
 fn paint_glow_layers(
     window: &mut Window,
     base_width_phys: f32,
-    scale: f32,
+    stroke_scale: f32,
     glow_color: Option<AnnotationColor>,
     subtle: bool,
     mut build_shape: impl FnMut(&mut PathBuilder),
@@ -312,7 +369,7 @@ fn paint_glow_layers(
     };
     for &(extra, alpha) in layers {
         let mut pb = stroke_builder(
-            (base_width_phys + extra) / scale,
+            (base_width_phys + extra) / stroke_scale,
             LineCap::Round,
             LineJoin::Round,
         );
@@ -323,7 +380,13 @@ fn paint_glow_layers(
     }
 }
 
-fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &AnnotationItem) {
+fn paint_vector_item(window: &mut Window, xf: CanvasXform, item: &AnnotationItem) {
+    let CanvasXform {
+        stroke_scale,
+        canvas_w_phys,
+        canvas_h_phys,
+        ..
+    } = xf;
     match &item.kind {
         AnnotationKind::Rect {
             rect,
@@ -336,11 +399,11 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
                 return;
             }
             let sw_phys = stroke_width.max(1.0);
-            paint_glow_layers(window, sw_phys, scale, *glow_color, false, |pb| {
-                push_rect_path(pb, ox, oy, scale, r);
+            paint_glow_layers(window, sw_phys, stroke_scale, *glow_color, false, |pb| {
+                push_rect_path(pb, xf, r);
             });
-            let mut pb = stroke_builder(sw_phys / scale, LineCap::Butt, LineJoin::Round);
-            push_rect_path(&mut pb, ox, oy, scale, r);
+            let mut pb = stroke_builder(sw_phys / stroke_scale, LineCap::Butt, LineJoin::Round);
+            push_rect_path(&mut pb, xf, r);
             if let Ok(path) = pb.build() {
                 window.paint_path(path, color_to_rgba(*color, None));
             }
@@ -356,11 +419,11 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
                 return;
             }
             let sw_phys = stroke_width.max(1.0);
-            paint_glow_layers(window, sw_phys, scale, *glow_color, false, |pb| {
-                push_ellipse_path(pb, ox, oy, scale, r);
+            paint_glow_layers(window, sw_phys, stroke_scale, *glow_color, false, |pb| {
+                push_ellipse_path(pb, xf, r);
             });
-            let mut pb = stroke_builder(sw_phys / scale, LineCap::Butt, LineJoin::Round);
-            push_ellipse_path(&mut pb, ox, oy, scale, r);
+            let mut pb = stroke_builder(sw_phys / stroke_scale, LineCap::Butt, LineJoin::Round);
+            push_ellipse_path(&mut pb, xf, r);
             if let Ok(path) = pb.build() {
                 window.paint_path(path, color_to_rgba(*color, None));
             }
@@ -375,7 +438,7 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
         } => {
             paint_arrow(
                 window,
-                CanvasXform { ox, oy, scale },
+                xf,
                 ArrowSpec {
                     start: *start,
                     end: *end,
@@ -396,7 +459,6 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
             glow_color,
             ..
         } => {
-            let xf = CanvasXform { ox, oy, scale };
             let rad = badge_radius.max(10.0);
             let dx = end.x - start.x;
             let dy = end.y - start.y;
@@ -414,7 +476,9 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
                     },
                 );
             }
-            let center = numbered_arrow_badge_center(*start, *end, rad);
+            let raw_center = numbered_arrow_badge_center(*start, *end, rad);
+            let center =
+                clamp_badge_center_to_canvas(raw_center, rad, canvas_w_phys, canvas_h_phys);
             paint_step_badge_circle(window, xf, center, *color, rad, *glow_color);
         }
         AnnotationKind::Freehand {
@@ -429,30 +493,25 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
             }
             let sw_phys = stroke_width.max(1.0);
             let build_stroke = |pb: &mut PathBuilder| {
-                pb.move_to(pt_local(ox, oy, scale, points[0]));
+                pb.move_to(pt_local(xf, points[0]));
                 if points.len() == 1 {
                     let p0 = points[0];
-                    pb.line_to(pt_local(
-                        ox,
-                        oy,
-                        scale,
-                        AnnotationPoint::new(p0.x + 0.5, p0.y + 0.5),
-                    ));
+                    pb.line_to(pt_local(xf, AnnotationPoint::new(p0.x + 0.5, p0.y + 0.5)));
                 } else {
                     for p in &points[1..] {
-                        pb.line_to(pt_local(ox, oy, scale, *p));
+                        pb.line_to(pt_local(xf, *p));
                     }
                 }
             };
             paint_glow_layers(
                 window,
                 sw_phys,
-                scale,
+                stroke_scale,
                 *glow_color,
                 *highlighter,
                 build_stroke,
             );
-            let mut pb = stroke_builder(sw_phys / scale, LineCap::Round, LineJoin::Round);
+            let mut pb = stroke_builder(sw_phys / stroke_scale, LineCap::Round, LineJoin::Round);
             build_stroke(&mut pb);
             if let Ok(path) = pb.build() {
                 let alpha = if *highlighter { Some(96) } else { None };
@@ -466,14 +525,7 @@ fn paint_vector_item(window: &mut Window, ox: f32, oy: f32, scale: f32, item: &A
             glow_color,
             ..
         } => {
-            paint_step_badge_circle(
-                window,
-                CanvasXform { ox, oy, scale },
-                *pos,
-                *color,
-                radius.max(8.0),
-                *glow_color,
-            );
+            paint_step_badge_circle(window, xf, *pos, *color, radius.max(8.0), *glow_color);
         }
         AnnotationKind::Mosaic { .. }
         | AnnotationKind::MosaicStroke { .. }
@@ -492,10 +544,9 @@ fn paint_step_badge_circle(
     rad_phys: f32,
     glow_color: Option<AnnotationColor>,
 ) {
-    let cx = xf.ox + pos.x / xf.scale;
-    let cy = xf.oy + pos.y / xf.scale;
-    let r = rad_phys / xf.scale;
-    paint_glow_layers(window, 2.5, xf.scale, glow_color, false, |pb| {
+    let (cx, cy) = map_point_local(xf.ox, xf.oy, xf.scale_x, xf.scale_y, pos);
+    let r = rad_phys / xf.stroke_scale;
+    paint_glow_layers(window, 2.5, xf.stroke_scale, glow_color, false, |pb| {
         push_circle_path(pb, cx, cy, r);
     });
     let mut fill_pb = PathBuilder::fill();
@@ -508,7 +559,7 @@ fn paint_step_badge_circle(
     } else {
         AnnotationColor::WHITE
     };
-    let mut border_pb = stroke_builder(2.0 / xf.scale, LineCap::Butt, LineJoin::Round);
+    let mut border_pb = stroke_builder(2.0 / xf.stroke_scale, LineCap::Butt, LineJoin::Round);
     push_circle_path(&mut border_pb, cx, cy, r);
     if let Ok(path) = border_pb.build() {
         window.paint_path(path, color_to_rgba(contrast, None));
@@ -526,7 +577,7 @@ struct ArrowSpec {
 }
 
 fn paint_arrow(window: &mut Window, xf: CanvasXform, spec: ArrowSpec) {
-    let CanvasXform { ox, oy, scale } = xf;
+    let stroke_scale = xf.stroke_scale;
     let ArrowSpec {
         start,
         end,
@@ -557,40 +608,28 @@ fn paint_arrow(window: &mut Window, xf: CanvasXform, spec: ArrowSpec) {
         let neck_y = end.y - uy * head_len;
         let build_poly = |pb: &mut PathBuilder| {
             pb.move_to(pt_local(
-                ox,
-                oy,
-                scale,
+                xf,
                 AnnotationPoint::new(start.x + px_v * start_half, start.y + py_v * start_half),
             ));
             pb.line_to(pt_local(
-                ox,
-                oy,
-                scale,
+                xf,
                 AnnotationPoint::new(neck_x + px_v * neck_half, neck_y + py_v * neck_half),
             ));
             pb.line_to(pt_local(
-                ox,
-                oy,
-                scale,
+                xf,
                 AnnotationPoint::new(neck_x + px_v * head_half, neck_y + py_v * head_half),
             ));
-            pb.line_to(pt_local(ox, oy, scale, end));
+            pb.line_to(pt_local(xf, end));
             pb.line_to(pt_local(
-                ox,
-                oy,
-                scale,
+                xf,
                 AnnotationPoint::new(neck_x - px_v * head_half, neck_y - py_v * head_half),
             ));
             pb.line_to(pt_local(
-                ox,
-                oy,
-                scale,
+                xf,
                 AnnotationPoint::new(neck_x - px_v * neck_half, neck_y - py_v * neck_half),
             ));
             pb.line_to(pt_local(
-                ox,
-                oy,
-                scale,
+                xf,
                 AnnotationPoint::new(start.x - px_v * start_half, start.y - py_v * start_half),
             ));
             pb.close();
@@ -598,7 +637,7 @@ fn paint_arrow(window: &mut Window, xf: CanvasXform, spec: ArrowSpec) {
         paint_glow_layers(
             window,
             (sw * 0.5).max(1.25),
-            scale,
+            stroke_scale,
             glow_color,
             false,
             build_poly,
@@ -625,35 +664,31 @@ fn paint_arrow(window: &mut Window, xf: CanvasXform, spec: ArrowSpec) {
     let perp_y = ux * head_w;
 
     let build_shaft = |pb: &mut PathBuilder| {
-        pb.move_to(pt_local(ox, oy, scale, start));
-        pb.line_to(pt_local(ox, oy, scale, shaft_end));
+        pb.move_to(pt_local(xf, start));
+        pb.line_to(pt_local(xf, shaft_end));
     };
     let build_head = |pb: &mut PathBuilder| {
-        pb.move_to(pt_local(ox, oy, scale, end));
+        pb.move_to(pt_local(xf, end));
         pb.line_to(pt_local(
-            ox,
-            oy,
-            scale,
+            xf,
             AnnotationPoint::new(base_x + perp_x, base_y + perp_y),
         ));
         pb.line_to(pt_local(
-            ox,
-            oy,
-            scale,
+            xf,
             AnnotationPoint::new(base_x - perp_x, base_y - perp_y),
         ));
         pb.close();
     };
-    paint_glow_layers(window, sw, scale, glow_color, false, build_shaft);
+    paint_glow_layers(window, sw, stroke_scale, glow_color, false, build_shaft);
     paint_glow_layers(
         window,
         (sw * 0.7).max(1.5),
-        scale,
+        stroke_scale,
         glow_color,
         false,
         build_head,
     );
-    let mut shaft_pb = stroke_builder(sw / scale, LineCap::Round, LineJoin::Round);
+    let mut shaft_pb = stroke_builder(sw / stroke_scale, LineCap::Round, LineJoin::Round);
     build_shaft(&mut shaft_pb);
     if let Ok(path) = shaft_pb.build() {
         window.paint_path(path, fill_color);
@@ -675,21 +710,19 @@ fn paint_dashed_rect(
 ) {
     let dashes: Vec<Pixels> = dash_logical.iter().map(|&d| px(d)).collect();
     let mut pb = stroke_builder(width_logical, LineCap::Butt, LineJoin::Miter).dash_array(&dashes);
-    push_rect_path(&mut pb, xf.ox, xf.oy, xf.scale, rect);
+    push_rect_path(&mut pb, xf, rect);
     if let Ok(path) = pb.build() {
         window.paint_path(path, color);
     }
 }
 
 fn paint_selection_handles(window: &mut Window, xf: CanvasXform, item: &AnnotationItem) {
-    let CanvasXform { ox, oy, scale } = xf;
     let white = rgba(0xFFFF_FFFF);
     let blue = rgba(0x0A84_FFFF);
     let dash_blue = rgba(0x0A84_FFC8);
     if let Some((start, end)) = item.arrow_endpoints() {
         for pt in [start, end] {
-            let cx = ox + pt.x / scale;
-            let cy = oy + pt.y / scale;
+            let (cx, cy) = map_point_local(xf.ox, xf.oy, xf.scale_x, xf.scale_y, pt);
             let mut fill_pb = PathBuilder::fill();
             push_circle_path(&mut fill_pb, cx, cy, 5.0);
             if let Ok(path) = fill_pb.build() {
@@ -703,10 +736,10 @@ fn paint_selection_handles(window: &mut Window, xf: CanvasXform, item: &Annotati
         }
     } else if let Some(bounds) = item.text_bounding_rect() {
         let padded = AnnotationRect {
-            x: (bounds.x - 4.0 * scale).max(0.5),
-            y: (bounds.y - 3.0 * scale).max(0.5),
-            width: bounds.width + 8.0 * scale,
-            height: bounds.height + 6.0 * scale,
+            x: (bounds.x - 4.0 * xf.scale_x).max(0.5),
+            y: (bounds.y - 3.0 * xf.scale_y).max(0.5),
+            width: bounds.width + 8.0 * xf.scale_x,
+            height: bounds.height + 6.0 * xf.scale_y,
         };
         paint_dashed_rect(window, xf, padded, rgba(0x0A84_FFDC), 1.5, &[5.0, 3.0]);
     } else if let Some(bounds) = item.rect_bounds() {
@@ -731,8 +764,13 @@ fn paint_selection_handles(window: &mut Window, xf: CanvasXform, item: &Annotati
             (b.x, by),
             (b.x, my),
         ] {
-            let cx = ox + hx / scale;
-            let cy = oy + hy / scale;
+            let (cx, cy) = map_point_local(
+                xf.ox,
+                xf.oy,
+                xf.scale_x,
+                xf.scale_y,
+                AnnotationPoint::new(hx, hy),
+            );
             let mut fill_pb = PathBuilder::fill();
             push_circle_path(&mut fill_pb, cx, cy, 4.5);
             if let Ok(path) = fill_pb.build() {
@@ -747,7 +785,14 @@ fn paint_selection_handles(window: &mut Window, xf: CanvasXform, item: &Annotati
     }
 }
 
-fn collect_badge_labels(items: &[AnnotationItem], scale: f32) -> Vec<AnyElement> {
+fn collect_badge_labels(
+    items: &[AnnotationItem],
+    scale_x: f32,
+    scale_y: f32,
+    stroke_scale: f32,
+    canvas_w_phys: f32,
+    canvas_h_phys: f32,
+) -> Vec<AnyElement> {
     let mut out = Vec::new();
     for item in items {
         let (center, number, color, rad_phys) = match item.kind {
@@ -760,8 +805,9 @@ fn collect_badge_labels(items: &[AnnotationItem], scale: f32) -> Vec<AnyElement>
                 ..
             } => {
                 let rad = badge_radius.max(10.0);
+                let raw = numbered_arrow_badge_center(start, end, rad);
                 (
-                    numbered_arrow_badge_center(start, end, rad),
+                    clamp_badge_center_to_canvas(raw, rad, canvas_w_phys, canvas_h_phys),
                     number,
                     color,
                     rad,
@@ -776,9 +822,9 @@ fn collect_badge_labels(items: &[AnnotationItem], scale: f32) -> Vec<AnyElement>
             } => (pos, number, color, radius.max(8.0)),
             _ => continue,
         };
-        let rad = rad_phys / scale;
-        let cx = center.x / scale;
-        let cy = center.y / scale;
+        let rad = rad_phys / stroke_scale;
+        let cx = center.x / scale_x;
+        let cy = center.y / scale_y;
         let label = number.to_string();
         let font_px = rad * if label.len() > 1 { 0.98 } else { 1.25 };
         let ink = if color == AnnotationColor::WHITE {
@@ -872,5 +918,28 @@ mod tests {
         assert_eq!(s4.raster_prefix_len, 3);
         assert!(s4.raster_includes_draft);
         assert!(!s4.has_vector_marks);
+    }
+
+    #[test]
+    fn sanitize_vector_scale_keeps_sticker_zoom_and_rejects_invalid() {
+        assert_eq!(sanitize_vector_scale(0.25), 0.25);
+        assert_eq!(sanitize_vector_scale(0.20), 0.20);
+        assert_eq!(sanitize_vector_scale(0.0), 1.0);
+        assert_eq!(sanitize_vector_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn independent_axis_scales_map_points_and_stroke_scale() {
+        let p = AnnotationPoint::new(40.0, 30.0);
+        let (x, y) = map_point_local(10.0, 20.0, 0.5, 0.25, p);
+        assert!((x - 90.0).abs() < 0.01);
+        assert!((y - 140.0).abs() < 0.01);
+        let stroke_scale = 0.5_f32.min(0.25);
+        assert!((stroke_scale - 0.25).abs() < 0.01);
+        assert!((6.0 / stroke_scale - 24.0).abs() < 0.01);
+        let canvas_w_phys = (200.0_f32 * 0.5).max(1.0);
+        let canvas_h_phys = (120.0_f32 * 0.25).max(1.0);
+        assert!((canvas_w_phys - 100.0).abs() < 0.01);
+        assert!((canvas_h_phys - 30.0).abs() < 0.01);
     }
 }

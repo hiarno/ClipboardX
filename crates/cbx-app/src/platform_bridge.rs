@@ -337,10 +337,23 @@ pub fn start_borderless_window_resize(
 }
 
 /// Initiates interactive dragging for a frameless pin sticker window when driven by GPUI.
-pub fn start_sticker_window_drag(window: &mut Window) {
+pub fn start_sticker_window_drag(native_handle: Option<NativeWindowHandle>, window: &mut Window) {
+    if let Some(h) = native_handle
+        && global_platform_bundle()
+            .window_frame
+            .begin_native_window_drag_for(h)
+    {
+        return;
+    }
     if static_capabilities().toolkit_window_move_for_stickers {
         window.start_window_move();
     }
+}
+
+/// Returns `true` when pin-sticker dragging is driven by GPUI's `Window::start_window_move()`
+/// (avoiding duplicate `WindowControlArea::Drag` registration on macOS).
+pub fn uses_toolkit_window_move_for_stickers() -> bool {
+    static_capabilities().toolkit_window_move_for_stickers
 }
 
 /// Returns `true` when blind-drag native fallback should invoke GPUI's `Window::start_window_move()`

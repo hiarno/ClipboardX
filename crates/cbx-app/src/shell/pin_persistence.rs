@@ -207,6 +207,11 @@ impl PendingStickerClipQueue {
         self.entries.insert(sticker_id, None);
     }
 
+    /// Returns `true` while `sticker_id` is still waiting for its window to register.
+    pub(super) fn is_opening(&self, sticker_id: u64) -> bool {
+        self.entries.contains_key(&sticker_id)
+    }
+
     /// Buffers `item_id` when `sticker_id` is still in flight; returns `false` if it was already
     /// registered, failed to open, or closed.
     pub(super) fn record_ingested_for_opening(
@@ -261,7 +266,8 @@ pub(super) type PinStickerRegisteredFn =
     Box<dyn FnOnce(&mut ShellController, u64, &Entity<PinStickerView>, &mut App)>;
 
 /// Optional shell callback invoked after a sticker window opens and completes native placement.
-pub(super) type PinStickerSettledFn = Box<dyn FnOnce(&mut ShellController, &mut App)>;
+/// The `bool` is `opened_ok`: `true` only when the window was registered into `pin_stickers`.
+pub(super) type PinStickerSettledFn = Box<dyn FnOnce(&mut ShellController, bool, &mut App)>;
 
 /// Shared launch specification for both clipboard-history and instant-screenshot pin stickers.
 pub(super) struct PinStickerSpawnSpec {
@@ -429,7 +435,7 @@ impl PinStickerView {
         if modifiers_blocked
             || self.editing_annotations
             || self.ocr_overlay.active
-            || self.context_menu_pos.is_some()
+            || self.context_menu_window.is_some()
             || note_focused
         {
             return false;
@@ -501,6 +507,8 @@ impl ShellController {
             on_settled,
         } = spec;
 
+        self.pending_sticker_clips.register_opening(sticker_id);
+
         let compositor = cx.compositor_name();
         let options = apply_borderless_window_chrome(
             WindowOptions {
@@ -560,7 +568,7 @@ impl ShellController {
             let opened = open_task.await;
             let built_view = built_view_slot.borrow_mut().take();
             let opened_native = opened_native_slot.get();
-            let registered_native = cx.update(|cx| {
+            let (registered_native, opened_ok) = cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
                         let any: AnyWindowHandle = handle.into();
@@ -573,11 +581,27 @@ impl ShellController {
                             .window_frame
                             .unbind_window_role(WindowRole::PinSticker, Some(h));
                     }
-                    return None;
+                    return (None, false);
                 };
                 let mut shell = ctrl.borrow_mut();
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
+                        if !shell.pending_sticker_clips.is_opening(sticker_id) {
+                            let any: AnyWindowHandle = handle.into();
+                            let _ = any.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                            if let Some(h) = opened_native {
+                                platform
+                                    .window_frame
+                                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+                            }
+                            tracing::warn!(
+                                sticker_id,
+                                "pin sticker window closed before registration completed"
+                            );
+                            return (None, false);
+                        }
                         shell.pin_stickers.push((
                             sticker_id,
                             handle.into(),
@@ -592,10 +616,16 @@ impl ShellController {
                             shell.pending_sticker_clips.take_on_registered(sticker_id)
                             && let Ok(item) = shell.runtime.engine.load_cold_clip(item_id)
                         {
-                            view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+                            view.update(cx, |sticker, cx| {
+                                if sticker.payload.edited_png.is_none()
+                                    && sticker.payload.item.summary.id.0 == 0
+                                {
+                                    sticker.attach_ingested_item(item, cx);
+                                }
+                            });
                             shell.persist_pin_stickers(cx);
                         }
-                        opened_native
+                        (opened_native, true)
                     }
                     (Err(err), _) => {
                         shell.pending_sticker_clips.cancel(sticker_id);
@@ -605,7 +635,7 @@ impl ShellController {
                                 .unbind_window_role(WindowRole::PinSticker, Some(h));
                         }
                         tracing::warn!(error = %err, "{error_context}");
-                        None
+                        (None, false)
                     }
                     (Ok(_), None) => {
                         shell.pending_sticker_clips.cancel(sticker_id);
@@ -614,7 +644,7 @@ impl ShellController {
                                 .window_frame
                                 .unbind_window_role(WindowRole::PinSticker, Some(h));
                         }
-                        None
+                        (None, false)
                     }
                 }
             });
@@ -637,7 +667,7 @@ impl ShellController {
             if let Some(settled) = on_settled {
                 cx.update(|cx| {
                     if let Some(ctrl) = weak_ctrl.upgrade() {
-                        settled(&mut ctrl.borrow_mut(), cx);
+                        settled(&mut ctrl.borrow_mut(), opened_ok, cx);
                     }
                 });
             }
@@ -661,7 +691,11 @@ impl ShellController {
             let base_w = v.payload.base_w;
             let base_h = v.payload.base_h;
             let scale = v.scale;
-            let opacity = v.opacity;
+            let opacity = if v.click_through {
+                v.pre_ghost_opacity
+            } else {
+                v.opacity
+            };
             let rotation_quarter_turns = v.rotation_quarter_turns % 4;
             let flip_h = v.flip_h;
             let flip_v = v.flip_v;
@@ -853,7 +887,9 @@ mod tests {
 
         // 3. Window open fails or sticker closes before ingest finishes.
         q.register_opening(3);
+        assert!(q.is_opening(3));
         q.cancel(3);
+        assert!(!q.is_opening(3));
         assert!(!q.record_ingested_for_opening(3, ClipItemId(101)));
         assert_eq!(q.len(), 0);
 

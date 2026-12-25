@@ -249,7 +249,7 @@ mod native {
     const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
     const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
     const SCK_COMPLETION_TIMEOUT: Duration = Duration::from_secs(4);
-    const SCK_CONTENT_CACHE_TTL: Duration = Duration::from_secs(120);
+    const SCK_CONTENT_CACHE_TTL: Duration = Duration::from_secs(30);
 
     struct CachedSckContent {
         content: ObjcOwnedGuard,
@@ -289,6 +289,7 @@ mod native {
         link(name = "CoreGraphics", kind = "framework")
     )]
     unsafe extern "C" {
+        static kCGColorSpaceSRGB: *const c_void;
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGRequestScreenCaptureAccess() -> bool;
         fn CGGetActiveDisplayList(
@@ -305,8 +306,11 @@ mod native {
         fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
         fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
         fn CGImageGetBitmapInfo(image: *const c_void) -> u32;
+        fn CGImageGetColorSpace(image: *const c_void) -> *const c_void;
         fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
         fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
+        fn CGColorSpaceCopyName(space: *const c_void) -> *const c_void;
+        fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
         fn CGColorSpaceRelease(space: *mut c_void);
         fn CGBitmapContextCreate(
@@ -706,7 +710,23 @@ mod native {
         granted
     }
 
-    /// Fast-path direct row copy from a native 32-bit `BGRA8888` `CGImageRef` via
+    fn cg_image_is_srgb(image: &CgImageGuard) -> bool {
+        // SAFETY: Queries the borrowed `CGColorSpaceRef` and copies its name into an owned
+        // `CFStringRef` released via `CfGuard`. Returns `false` for Display P3 / unknown spaces
+        // so `cg_image_to_bgra8888` color-matches into sRGB through CoreGraphics.
+        unsafe {
+            let cs = CGImageGetColorSpace(image.as_ptr());
+            if cs.is_null() {
+                return false;
+            }
+            let Some(name_cf) = CfGuard::from_owned(CGColorSpaceCopyName(cs).cast_mut()) else {
+                return false;
+            };
+            cfstring_to_rust(name_cf.as_ptr()).as_deref() == Some("kCGColorSpaceSRGB")
+        }
+    }
+
+    /// Fast-path direct row copy from a native 32-bit `BGRA8888` sRGB `CGImageRef` via
     /// `CGDataProviderCopyData`, avoiding `CGBitmapContextCreate` zero-fill and CPU redraw.
     fn try_direct_cg_image_bgra8888(
         image: &CgImageGuard,
@@ -714,6 +734,9 @@ mod native {
         height: usize,
         row_bytes: usize,
     ) -> Option<Vec<u8>> {
+        if !cg_image_is_srgb(image) {
+            return None;
+        }
         // SAFETY: Read-only CoreGraphics queries on a live `CGImageRef`.
         let (src_w, src_h, bpc, bpp, src_bpr, bitmap_info, provider) = unsafe {
             let ptr = image.as_ptr();
@@ -813,8 +836,20 @@ mod native {
         let total_bytes = row_bytes.checked_mul(height)?;
         let mut bgra_buf = vec![0u8; total_bytes];
 
-        // SAFETY: Creates an owned DeviceRGB `CGColorSpaceRef` released by `CgColorSpaceGuard`.
-        let color_space = CgColorSpaceGuard::from_owned(unsafe { CGColorSpaceCreateDeviceRGB() })?;
+        // SAFETY: Prefers an explicit sRGB target `CGColorSpaceRef` so wide-gamut Display P3
+        // frames convert accurately into sRGB before encoding untagged PNGs.
+        let color_space = CgColorSpaceGuard::from_owned(unsafe {
+            let srgb = if !kCGColorSpaceSRGB.is_null() {
+                CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
+            } else {
+                null_mut()
+            };
+            if !srgb.is_null() {
+                srgb
+            } else {
+                CGColorSpaceCreateDeviceRGB()
+            }
+        })?;
         let bitmap_info = K_CG_BITMAP_BYTE_ORDER_32_LITTLE | K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST;
 
         // SAFETY: `bgra_buf` provides `total_bytes` writable bytes and outlives `ctx`, which is
@@ -1192,6 +1227,7 @@ mod native {
             })
             .collect();
 
+        let target_count = targets.len();
         let mut sck_succeeded = 0usize;
         let captured_images: Vec<(DisplayCaptureTarget, CgImageGuard)> = targets
             .into_iter()
@@ -1207,7 +1243,7 @@ mod native {
                 Some((target, image))
             })
             .collect();
-        if used_cached_sck && sck_succeeded == 0 {
+        if used_cached_sck && sck_succeeded < target_count {
             invalidate_sck_content_cache();
         }
 

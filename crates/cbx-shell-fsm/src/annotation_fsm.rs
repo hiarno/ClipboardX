@@ -1,5 +1,4 @@
-//! Pure-functional annotation editor state machine (`AnnotationFsm`) shared by
-//! the screenshot overlay and pin-sticker editor.
+//! Annotation editor state machine (`AnnotationFsm`) for screenshot overlay and pin stickers.
 
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
@@ -33,13 +32,13 @@ enum ActiveGesture {
     },
 }
 
-/// Pure annotation editor state machine with undo/redo, selection/dragging, deletion,
-/// per-tool width memory, live style conversion, and exact size stepping.
+/// Annotation editor state machine with undo/redo, selection, and exact size stepping.
 #[derive(Debug, Clone)]
 pub struct AnnotationFsm {
     pub tool: AnnotationTool,
     pub arrow_tapered: bool,
     pub display_scale: f32,
+    pub canvas_size: Option<(f32, f32)>,
     pub color: AnnotationColor,
     pub glow_enabled: bool,
     pub glow_color_override: Option<AnnotationColor>,
@@ -72,6 +71,7 @@ impl AnnotationFsm {
             tool: AnnotationTool::Select,
             arrow_tapered: false,
             display_scale: 1.0,
+            canvas_size: None,
             color: AnnotationColor::RED,
             glow_enabled: true,
             glow_color_override: None,
@@ -207,8 +207,7 @@ impl AnnotationFsm {
         had
     }
 
-    /// Clears all annotations, drafts, undo/redo history, and returns to `Select` when abandoning
-    /// or replacing the active screenshot selection.
+    /// Clears annotations, drafts, undo/redo, and canvas size when replacing the selection.
     pub fn reset_for_new_selection(&mut self) {
         self.tool = AnnotationTool::Select;
         self.items.clear();
@@ -217,6 +216,7 @@ impl AnnotationFsm {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.gesture = None;
+        self.canvas_size = None;
     }
 
     pub fn set_color(&mut self, color: AnnotationColor) {
@@ -320,7 +320,7 @@ impl AnnotationFsm {
         self.items
             .iter()
             .find(|it| it.id == sel)
-            .is_some_and(|it| it.hit_test_with_scale(pos, s))
+            .is_some_and(|it| it.hit_test_with_scale_in_canvas(pos, s, self.canvas_size))
     }
 
     /// Adjusts stroke width (`±1px` per step) or text font size (`±font_step_px` per step) on the
@@ -344,7 +344,7 @@ impl AnnotationFsm {
                 }
                 return false;
             }
-            if let Some(cur_w) = self.items[idx].stroke_width() {
+            if let Some(cur_w) = self.items[idx].stroke_width_with_scale(self.display_scale) {
                 let next_w =
                     (cur_w + delta_steps).clamp(ANNOTATION_STROKE_MIN, ANNOTATION_STROKE_MAX);
                 let item_tool = self.selected_item_tool();
@@ -354,7 +354,7 @@ impl AnnotationFsm {
                 }
                 if (next_w - cur_w).abs() > 0.01 {
                     self.push_undo_snapshot();
-                    let _ = self.items[idx].set_stroke_width(next_w);
+                    let _ = self.items[idx].set_stroke_width_with_scale(next_w, self.display_scale);
                     return true;
                 }
                 return false;
@@ -570,7 +570,7 @@ impl AnnotationFsm {
                 });
                 return;
             }
-            if item.hit_test_with_scale(pos, self.display_scale) {
+            if item.hit_test_with_scale_in_canvas(pos, self.display_scale, self.canvas_size) {
                 self.gesture = Some(ActiveGesture::Moving {
                     item_id: sel,
                     last_pos: pos,
@@ -582,11 +582,13 @@ impl AnnotationFsm {
 
         let id = self.alloc_id();
         let glow_color = self.effective_glow_color();
+        let badge_s = self.display_scale.clamp(1.0, 4.0);
         match self.tool {
             AnnotationTool::CounterBubble => {
                 self.push_undo_snapshot();
                 let number = self.next_step_number();
-                let radius = (10.0 + self.stroke_width * 1.2).clamp(12.0, 28.0);
+                let radius = ((10.0 + self.stroke_width * 1.2) * badge_s)
+                    .clamp(12.0 * badge_s, 28.0 * badge_s);
                 self.items.push(AnnotationItem {
                     id,
                     kind: AnnotationKind::CounterBubble {
@@ -653,7 +655,8 @@ impl AnnotationFsm {
             }
             AnnotationTool::NumberedArrow => {
                 let number = self.next_step_number();
-                let badge_radius = (11.0 + self.stroke_width * 1.4).clamp(13.0, 30.0);
+                let badge_radius = ((11.0 + self.stroke_width * 1.4) * badge_s)
+                    .clamp(13.0 * badge_s, 30.0 * badge_s);
                 self.draft = Some(AnnotationItem {
                     id,
                     kind: AnnotationKind::NumberedArrow {
@@ -677,7 +680,7 @@ impl AnnotationFsm {
                         points: vec![pos],
                         color: self.color,
                         stroke_width: if highlighter {
-                            (self.stroke_width * 3.0).clamp(8.0, 36.0)
+                            (self.stroke_width * 3.0).clamp(8.0, 72.0)
                         } else {
                             self.stroke_width
                         },
@@ -733,6 +736,10 @@ impl AnnotationFsm {
     }
 
     pub fn pointer_move(&mut self, pos: AnnotationPoint) {
+        self.pointer_move_with_modifiers(pos, false);
+    }
+
+    pub fn pointer_move_with_modifiers(&mut self, pos: AnnotationPoint, shift_held: bool) {
         let Some(gesture) = self.gesture else {
             return;
         };
@@ -741,15 +748,25 @@ impl AnnotationFsm {
                 if let Some(ref mut draft) = self.draft {
                     match &mut draft.kind {
                         AnnotationKind::Rect { rect, .. }
-                        | AnnotationKind::Ellipse { rect, .. }
-                        | AnnotationKind::Mosaic { rect, .. }
+                        | AnnotationKind::Ellipse { rect, .. } => {
+                            *rect = if shift_held {
+                                cbx_model::snap_rect_square_from_anchor(anchor, pos)
+                            } else {
+                                AnnotationRect::from_points(anchor, pos)
+                            };
+                        }
+                        AnnotationKind::Mosaic { rect, .. }
                         | AnnotationKind::Blur { rect, .. }
                         | AnnotationKind::Spotlight { rect, .. } => {
                             *rect = AnnotationRect::from_points(anchor, pos);
                         }
                         AnnotationKind::Arrow { end, .. }
                         | AnnotationKind::NumberedArrow { end, .. } => {
-                            *end = pos;
+                            *end = if shift_held {
+                                cbx_model::snap_arrow_endpoint_45_deg(anchor, pos)
+                            } else {
+                                pos
+                            };
                         }
                         AnnotationKind::Freehand { points, .. }
                         | AnnotationKind::MosaicStroke { points, .. }
@@ -798,7 +815,16 @@ impl AnnotationFsm {
                     self.push_undo_snapshot();
                 }
                 if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-                    let _ = item.set_arrow_endpoint(endpoint, pos);
+                    let target = if shift_held && let Some((start, end)) = item.arrow_endpoints() {
+                        let anchor = match endpoint {
+                            ArrowEndpoint::Start => end,
+                            ArrowEndpoint::End => start,
+                        };
+                        cbx_model::snap_arrow_endpoint_45_deg(anchor, pos)
+                    } else {
+                        pos
+                    };
+                    let _ = item.set_arrow_endpoint(endpoint, target);
                 }
                 self.gesture = Some(ActiveGesture::ResizingArrow {
                     item_id,
@@ -828,7 +854,7 @@ impl AnnotationFsm {
 
     pub fn pointer_up(&mut self) {
         if let Some(draft) = self.draft.take()
-            && is_meaningful_draft(&draft)
+            && draft.is_meaningful_draft()
         {
             self.push_undo_snapshot();
             let id = draft.id;
@@ -845,12 +871,12 @@ impl AnnotationFsm {
         self.items
             .iter()
             .rev()
-            .find(|it| it.hit_test_precise_with_scale(pos, s))
+            .find(|it| it.hit_test_precise_with_scale_in_canvas(pos, s, self.canvas_size))
             .or_else(|| {
                 self.items
                     .iter()
                     .rev()
-                    .find(|it| it.hit_test_with_scale(pos, s))
+                    .find(|it| it.hit_test_with_scale_in_canvas(pos, s, self.canvas_size))
             })
             .map(|it| it.id)
     }
@@ -862,7 +888,8 @@ impl AnnotationFsm {
             .iter()
             .rev()
             .find(|it| {
-                matches!(it.kind, AnnotationKind::Text { .. }) && it.hit_test_with_scale(pos, s)
+                matches!(it.kind, AnnotationKind::Text { .. })
+                    && it.hit_test_with_scale_in_canvas(pos, s, self.canvas_size)
             })
             .map(|it| it.id)
     }
@@ -889,41 +916,31 @@ impl AnnotationFsm {
         })
     }
 
-    /// Updates the text payload of a specific `Text` annotation by `id`.
     pub fn update_text_by_id(&mut self, id: u64, text: String) -> bool {
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
-            && let AnnotationKind::Text {
-                text: ref mut t, ..
-            } = item.kind
-        {
-            *t = text;
-            return true;
-        }
-        false
+        self.items.iter_mut().any(|it| match &mut it.kind {
+            AnnotationKind::Text { text: t, .. } if it.id == id => {
+                *t = text.clone();
+                true
+            }
+            _ => false,
+        })
     }
 
-    /// Updates the color and font size of a specific `Text` annotation by `id`.
-    pub fn update_text_style_by_id(
-        &mut self,
-        id: u64,
-        color: AnnotationColor,
-        font_size: f32,
-    ) -> bool {
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
+    pub fn update_text_style_by_id(&mut self, id: u64, color: AnnotationColor, fs: f32) -> bool {
+        if let Some(it) = self.items.iter_mut().find(|it| it.id == id)
             && let AnnotationKind::Text {
-                color: ref mut c,
-                font_size: ref mut fs,
+                color: c,
+                font_size,
                 ..
-            } = item.kind
+            } = &mut it.kind
         {
             *c = color;
-            *fs = font_size.clamp(ANNOTATION_FONT_MIN, ANNOTATION_FONT_MAX);
+            *font_size = fs.clamp(ANNOTATION_FONT_MIN, ANNOTATION_FONT_MAX);
             return true;
         }
         false
     }
 
-    /// Updates the origin and optional soft-wrap width of a `Text` annotation by `id`.
     pub fn set_text_layout_by_id(
         &mut self,
         id: u64,
@@ -933,12 +950,12 @@ impl AnnotationFsm {
         if !pos.x.is_finite() || !pos.y.is_finite() {
             return false;
         }
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
+        if let Some(it) = self.items.iter_mut().find(|it| it.id == id)
             && let AnnotationKind::Text {
-                pos: ref mut p,
-                max_width: ref mut mw,
+                pos: p,
+                max_width: mw,
                 ..
-            } = item.kind
+            } = &mut it.kind
         {
             *p = pos;
             *mw = max_width.filter(|w| w.is_finite() && *w > 0.0);
@@ -965,14 +982,12 @@ impl AnnotationFsm {
         }
     }
 
-    /// Updates the image-space origin of a specific `Text` annotation by `id` while dragging
-    /// the live virtual text input box.
     pub fn set_text_pos_by_id(&mut self, id: u64, pos: AnnotationPoint) -> bool {
         if !pos.x.is_finite() || !pos.y.is_finite() {
             return false;
         }
         if let Some(item) = self.items.iter_mut().find(|it| it.id == id)
-            && let AnnotationKind::Text { pos: ref mut p, .. } = item.kind
+            && let AnnotationKind::Text { pos: p, .. } = &mut item.kind
         {
             *p = pos;
             return true;
@@ -1175,7 +1190,7 @@ impl AnnotationFsm {
         self.items
             .iter()
             .find(|it| it.id == sel)
-            .and_then(AnnotationItem::stroke_width)
+            .and_then(|it| it.stroke_width_with_scale(self.display_scale))
     }
 
     /// Returns the physical pixel font size of the currently selected `Text` annotation.
@@ -1242,29 +1257,34 @@ impl AnnotationFsm {
                 stroke_width,
                 glow_color,
                 ..
-            } => {
-                if numbered {
-                    AnnotationKind::NumberedArrow {
-                        start: *start,
-                        end: *end,
-                        number: next_num,
-                        color: *color,
-                        stroke_width: *stroke_width,
-                        badge_radius: (11.0 + *stroke_width * 1.4).clamp(13.0, 30.0),
-                        tapered,
-                        glow_color: *glow_color,
-                    }
-                } else {
-                    AnnotationKind::Arrow {
-                        start: *start,
-                        end: *end,
-                        color: *color,
-                        stroke_width: *stroke_width,
-                        tapered,
-                        glow_color: *glow_color,
-                    }
+            } if numbered => {
+                let bs = self.display_scale.clamp(1.0, 4.0);
+                AnnotationKind::NumberedArrow {
+                    start: *start,
+                    end: *end,
+                    number: next_num,
+                    color: *color,
+                    stroke_width: *stroke_width,
+                    badge_radius: ((11.0 + *stroke_width * 1.4) * bs).clamp(13.0 * bs, 30.0 * bs),
+                    tapered,
+                    glow_color: *glow_color,
                 }
             }
+            AnnotationKind::Arrow {
+                start,
+                end,
+                color,
+                stroke_width,
+                glow_color,
+                ..
+            } => AnnotationKind::Arrow {
+                start: *start,
+                end: *end,
+                color: *color,
+                stroke_width: *stroke_width,
+                tapered,
+                glow_color: *glow_color,
+            },
             AnnotationKind::NumberedArrow {
                 start,
                 end,
@@ -1274,29 +1294,31 @@ impl AnnotationFsm {
                 badge_radius,
                 glow_color,
                 ..
-            } => {
-                if numbered {
-                    AnnotationKind::NumberedArrow {
-                        start: *start,
-                        end: *end,
-                        number: *number,
-                        color: *color,
-                        stroke_width: *stroke_width,
-                        badge_radius: *badge_radius,
-                        tapered,
-                        glow_color: *glow_color,
-                    }
-                } else {
-                    AnnotationKind::Arrow {
-                        start: *start,
-                        end: *end,
-                        color: *color,
-                        stroke_width: *stroke_width,
-                        tapered,
-                        glow_color: *glow_color,
-                    }
-                }
-            }
+            } if numbered => AnnotationKind::NumberedArrow {
+                start: *start,
+                end: *end,
+                number: *number,
+                color: *color,
+                stroke_width: *stroke_width,
+                badge_radius: *badge_radius,
+                tapered,
+                glow_color: *glow_color,
+            },
+            AnnotationKind::NumberedArrow {
+                start,
+                end,
+                color,
+                stroke_width,
+                glow_color,
+                ..
+            } => AnnotationKind::Arrow {
+                start: *start,
+                end: *end,
+                color: *color,
+                stroke_width: *stroke_width,
+                tapered,
+                glow_color: *glow_color,
+            },
             _ => return false,
         };
         self.items[idx].kind = next_kind;
@@ -1464,25 +1486,10 @@ impl AnnotationFsm {
         self.undo_stack.push(self.items.clone());
         self.redo_stack.clear();
     }
-}
 
-fn is_meaningful_draft(item: &AnnotationItem) -> bool {
-    match &item.kind {
-        AnnotationKind::Rect { rect, .. }
-        | AnnotationKind::Ellipse { rect, .. }
-        | AnnotationKind::Mosaic { rect, .. }
-        | AnnotationKind::Blur { rect, .. }
-        | AnnotationKind::Spotlight { rect, .. } => rect.width >= 2.0 || rect.height >= 2.0,
-        AnnotationKind::Arrow { start, end, .. }
-        | AnnotationKind::NumberedArrow { start, end, .. } => {
-            let dx = end.x - start.x;
-            let dy = end.y - start.y;
-            dx * dx + dy * dy >= 9.0
-        }
-        AnnotationKind::Freehand { points, .. }
-        | AnnotationKind::MosaicStroke { points, .. }
-        | AnnotationKind::EraserStroke { points, .. } => !points.is_empty(),
-        AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => true,
+    /// Pushes the current items onto the undo stack before an in-place edit.
+    pub fn snapshot_undo(&mut self) {
+        self.push_undo_snapshot();
     }
 }
 

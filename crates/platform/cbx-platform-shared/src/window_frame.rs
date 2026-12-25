@@ -92,6 +92,12 @@ pub trait WindowFrameBackend: Send + Sync {
     /// Initiates an OS-native borderless window drag on the currently active window.
     fn begin_native_window_drag(&self) {}
 
+    /// Initiates a safe native window drag for an arbitrary live native window handle outside
+    /// toolkit mutexes (e.g. macOS pin stickers). Returns `true` if handled natively.
+    fn begin_native_window_drag_for(&self, _handle: NativeWindowHandle) -> bool {
+        false
+    }
+
     /// Initiates an OS-native borderless window resize from the specified edge or corner.
     fn begin_native_window_resize(&self, _edge: WindowResizeEdge) {}
 

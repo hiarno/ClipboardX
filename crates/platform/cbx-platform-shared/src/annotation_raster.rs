@@ -9,14 +9,16 @@
 use ab_glyph::FontRef;
 use cbx_model::{
     AnnotationColor, AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect,
-    numbered_arrow_badge_center,
+    clamp_badge_center_to_canvas, numbered_arrow_badge_center_scaled,
 };
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
     Transform,
 };
 
-use crate::annotation_text::{TextDrawSpec, draw_text_ab_glyph, primary_embedded_font};
+use crate::annotation_text::{
+    TextDrawSpec, draw_centered_label_ab_glyph, draw_text_ab_glyph, primary_embedded_font,
+};
 
 /// Composites `annotations` onto a BGRA8 image buffer without touching any GPU/UI window.
 ///
@@ -166,6 +168,16 @@ pub(crate) fn apply_annotations_onto_pixmap(
     annotations: &[AnnotationItem],
     font: Option<&FontRef<'_>>,
 ) {
+    apply_annotations_onto_pixmap_scaled(pixmap, clean_base, annotations, font, 1.0);
+}
+
+pub(crate) fn apply_annotations_onto_pixmap_scaled(
+    pixmap: &mut Pixmap,
+    clean_base: Option<&Pixmap>,
+    annotations: &[AnnotationItem],
+    font: Option<&FontRef<'_>>,
+    coord_scale: f32,
+) {
     for item in annotations {
         match &item.kind {
             AnnotationKind::Mosaic { rect, block_size } => {
@@ -191,7 +203,7 @@ pub(crate) fn apply_annotations_onto_pixmap(
             }
             AnnotationKind::Spotlight { .. } => {}
             _ => {
-                draw_vector_item(pixmap, item, font);
+                draw_vector_item(pixmap, item, font, coord_scale);
             }
         }
     }
@@ -847,7 +859,17 @@ fn stroke_glow_halo(
     }
 }
 
-fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&FontRef<'_>>) {
+fn draw_vector_item(
+    pixmap: &mut Pixmap,
+    item: &AnnotationItem,
+    font: Option<&FontRef<'_>>,
+    coord_scale: f32,
+) {
+    let safe_coord_scale = if coord_scale.is_finite() {
+        coord_scale.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
     match &item.kind {
         AnnotationKind::Rect {
             rect,
@@ -889,6 +911,7 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 let paint = make_paint(*color, None);
                 let stroke = Stroke {
                     width,
+                    line_join: LineJoin::Round,
                     ..Stroke::default()
                 };
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -922,7 +945,7 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
             tapered,
             glow_color,
         } => {
-            let rad = badge_radius.max(10.0);
+            let rad = badge_radius.max(10.0 * safe_coord_scale);
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             let len = (dx * dx + dy * dy).sqrt();
@@ -937,7 +960,14 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                     *glow_color,
                 );
             }
-            let badge_center = numbered_arrow_badge_center(*start, *end, rad);
+            let raw_center =
+                numbered_arrow_badge_center_scaled(*start, *end, rad, safe_coord_scale);
+            let badge_center = clamp_badge_center_to_canvas(
+                raw_center,
+                rad,
+                pixmap.width() as f32,
+                pixmap.height() as f32,
+            );
             draw_step_badge(
                 pixmap,
                 font,
@@ -946,6 +976,7 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 *color,
                 rad,
                 *glow_color,
+                safe_coord_scale,
             );
         }
         AnnotationKind::Freehand {
@@ -994,8 +1025,9 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
                 *pos,
                 *number,
                 *color,
-                radius.max(8.0),
+                radius.max(8.0 * safe_coord_scale),
                 *glow_color,
+                safe_coord_scale,
             );
         }
         AnnotationKind::Text {
@@ -1030,6 +1062,10 @@ fn draw_vector_item(pixmap: &mut Pixmap, item: &AnnotationItem, font: Option<&Fo
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "draws circle badge, border, glow, and centered numeral in one pass"
+)]
 fn draw_step_badge(
     pixmap: &mut Pixmap,
     font: Option<&FontRef<'_>>,
@@ -1038,6 +1074,7 @@ fn draw_step_badge(
     color: AnnotationColor,
     rad: f32,
     glow_color: Option<AnnotationColor>,
+    coord_scale: f32,
 ) {
     let contrast = if color == AnnotationColor::WHITE {
         AnnotationColor::BLACK
@@ -1045,12 +1082,18 @@ fn draw_step_badge(
         AnnotationColor::WHITE
     };
     if let Some(path) = PathBuilder::from_circle(pos.x, pos.y, rad) {
-        stroke_glow_halo(pixmap, &path, 2.5, glow_color, false);
+        stroke_glow_halo(
+            pixmap,
+            &path,
+            (2.5 * coord_scale).max(1.0),
+            glow_color,
+            false,
+        );
         let fill = make_paint(color, None);
         pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
         let border = make_paint(contrast, None);
         let stroke = Stroke {
-            width: 2.0,
+            width: (2.0 * coord_scale).max(1.0),
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
@@ -1058,20 +1101,7 @@ fn draw_step_badge(
     if let Some(f) = font {
         let label = number.to_string();
         let font_px = rad * if label.len() > 1 { 0.98 } else { 1.25 };
-        let tx = pos.x - (label.len() as f32 * font_px * 0.30);
-        let ty = pos.y - font_px * 0.52;
-        draw_text_ab_glyph(
-            pixmap,
-            f,
-            &label,
-            TextDrawSpec {
-                origin_x: tx,
-                origin_y: ty,
-                font_size: font_px,
-                color: contrast,
-                max_width: None,
-            },
-        );
+        draw_centered_label_ab_glyph(pixmap, f, &label, pos.x, pos.y, font_px, contrast);
     }
 }
 

@@ -187,6 +187,8 @@ editor:
   restored_original_toast: "已无损恢复初始多格式内容"
 pin:
   copied: "已复制"
+  annotations_saved: "标注已应用"
+  esc_discard_hint: "再按 Esc 放弃标注"
   copy: "复制"
   copy_selected: "复制选中"
   opacity_short: "透明"

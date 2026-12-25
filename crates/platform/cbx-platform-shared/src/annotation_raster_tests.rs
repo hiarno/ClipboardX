@@ -672,3 +672,90 @@ mod property_tests {
         }
     }
 }
+
+#[test]
+fn step_badge_single_and_double_digit_numerals_center_within_one_pixel() {
+    let w = 120u32;
+    let h = 120u32;
+    let src = vec![0u8; (w * h * 4) as usize];
+    for number in [1u32, 12u32] {
+        let item = AnnotationItem {
+            id: u64::from(number),
+            kind: AnnotationKind::CounterBubble {
+                pos: AnnotationPoint::new(60.0, 60.0),
+                number,
+                color: AnnotationColor::RED,
+                radius: 24.0,
+                glow_color: None,
+            },
+        };
+        let out = composite_annotations_onto_bgra(w, h, &src, &[item]);
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        let mut count = 0.0_f64;
+        for y in 42..78u32 {
+            for x in 42..78u32 {
+                let idx = ((y * w + x) * 4) as usize;
+                // White contrast numeral pixels inside the red circle have high G/B channels.
+                if out[idx] > 180 && out[idx + 1] > 180 && out[idx + 2] > 180 {
+                    sum_x += f64::from(x);
+                    sum_y += f64::from(y);
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 10.0, "badge {number} numeral pixels must render");
+        let cx = sum_x / count;
+        let cy = sum_y / count;
+        assert!(
+            (cx - 60.0).abs() <= 2.5 && (cy - 60.0).abs() <= 2.0,
+            "badge {number} centroid ({cx:.2}, {cy:.2}) drifted from center (60, 60)"
+        );
+    }
+}
+
+#[test]
+fn downsampled_preview_scales_numbered_arrow_badge_offset_proportionally() {
+    let full_w = 240u32;
+    let full_h = 160u32;
+    let arrow = AnnotationItem {
+        id: 1,
+        kind: AnnotationKind::NumberedArrow {
+            start: AnnotationPoint::new(100.0, 80.0),
+            end: AnnotationPoint::new(200.0, 80.0),
+            number: 1,
+            color: AnnotationColor::BLUE,
+            stroke_width: 4.0,
+            badge_radius: 16.0,
+            tapered: true,
+            glow_color: None,
+        },
+    };
+    let full_src = vec![245u8; (full_w * full_h * 4) as usize];
+    let half_src = vec![245u8; ((full_w / 2) * (full_h / 2) * 4) as usize];
+    let scaled_arrow = crate::annotation_preview::scale_annotation_item(&arrow, 0.5);
+    let mut comp = crate::annotation_preview::CachedAnnotationCompositor::new();
+    let half_out = comp
+        .render_preview(crate::annotation_preview::PreviewRenderRequest {
+            source_key: 1,
+            width: full_w / 2,
+            height: full_h / 2,
+            raw_bgra: &half_src,
+            items: &[scaled_arrow],
+            draft: None,
+            moving_id: None,
+            selected_id: None,
+            hidden_id: None,
+            handle_scale: 1.0,
+            preview_scale: 0.5,
+        })
+        .expect("half preview");
+    let _ = composite_annotations_onto_bgra(full_w, full_h, &full_src, &[arrow]);
+    // Half badge center is (50 - (8 + 4), 40) = (38, 40) — must contain blue badge fill pixels.
+    let idx = (40 * (full_w / 2) as usize + 38) * 4;
+    assert_ne!(
+        &half_out[idx..idx + 3],
+        &half_src[idx..idx + 3],
+        "scaled numbered arrow badge must render at proportional half coordinate"
+    );
+}

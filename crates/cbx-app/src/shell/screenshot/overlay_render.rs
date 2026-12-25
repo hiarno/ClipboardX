@@ -43,6 +43,10 @@ pub(super) const VIRTUAL_TEXT_BOX_PAD_X: f32 = 6.0;
 pub(super) const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 4.0;
 pub(super) const VIRTUAL_TEXT_DRAG_HANDLE_H: f32 = 16.0;
 
+pub(super) fn should_place_text_drag_handle_below(pos_y_local: f32) -> bool {
+    pos_y_local < VIRTUAL_TEXT_DRAG_HANDLE_H + VIRTUAL_TEXT_BOX_PAD_Y
+}
+
 impl ScreenshotOverlayView {
     /// Replaces snap targets with asynchronously enriched AX UI-element bounds while in `HoverSnap`.
     pub(crate) fn update_window_rects(
@@ -51,6 +55,7 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) {
         self.window_rects = rects;
+        self.snap_cycle_index = 0;
         if let cbx_shell_fsm::ScreenshotState::HoverSnap { snapped_rect } = self.fsm.state()
             && let Some((lx, ly)) = self.cursor_local
         {
@@ -186,6 +191,7 @@ impl ScreenshotOverlayView {
                 selected_id: None,
                 hidden_id: self.editing_text_id,
                 handle_scale,
+                preview_scale: pscale,
             })
         else {
             return;
@@ -233,12 +239,22 @@ impl ScreenshotOverlayView {
         );
         let total_h = inner_box_h + VIRTUAL_TEXT_DRAG_HANDLE_H;
         let box_x = raw_x.clamp(sx, (sx + sw - box_w).max(sx));
-        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_DRAG_HANDLE_H - VIRTUAL_TEXT_BOX_PAD_Y)
-            .clamp(sy, (sy + sh - total_h).max(sy));
-        let clamped_pos = cbx_model::AnnotationPoint::new(
-            (box_x + VIRTUAL_TEXT_BOX_PAD_X - sx) * scale,
-            (box_y + VIRTUAL_TEXT_DRAG_HANDLE_H + VIRTUAL_TEXT_BOX_PAD_Y - sy) * scale,
-        );
+        let handle_below = should_place_text_drag_handle_below(pos.y / scale);
+        let clamped_pos = if handle_below {
+            let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y)
+                .clamp(sy, (sy + sh - total_h).max(sy));
+            cbx_model::AnnotationPoint::new(
+                (box_x + VIRTUAL_TEXT_BOX_PAD_X - sx) * scale,
+                (box_y + VIRTUAL_TEXT_BOX_PAD_Y - sy) * scale,
+            )
+        } else {
+            let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_DRAG_HANDLE_H - VIRTUAL_TEXT_BOX_PAD_Y)
+                .clamp(sy, (sy + sh - total_h).max(sy));
+            cbx_model::AnnotationPoint::new(
+                (box_x + VIRTUAL_TEXT_BOX_PAD_X - sx) * scale,
+                (box_y + VIRTUAL_TEXT_DRAG_HANDLE_H + VIRTUAL_TEXT_BOX_PAD_Y - sy) * scale,
+            )
+        };
         let wrap_w_phys = self.compute_text_wrap_width_phys_impl(sel, font_px);
         let _ = self
             .annotations
@@ -360,8 +376,13 @@ impl ScreenshotOverlayView {
         );
         let total_h = inner_box_h + VIRTUAL_TEXT_DRAG_HANDLE_H;
         let box_x = raw_x.clamp(sx, (sx + sw - box_w).max(sx));
-        let box_y = (sy + pos.y / scale - VIRTUAL_TEXT_DRAG_HANDLE_H - VIRTUAL_TEXT_BOX_PAD_Y)
-            .clamp(sy, (sy + sh - total_h).max(sy));
+        let handle_below = should_place_text_drag_handle_below(pos.y / scale);
+        let box_y = if handle_below {
+            (sy + pos.y / scale - VIRTUAL_TEXT_BOX_PAD_Y).clamp(sy, (sy + sh - total_h).max(sy))
+        } else {
+            (sy + pos.y / scale - VIRTUAL_TEXT_DRAG_HANDLE_H - VIRTUAL_TEXT_BOX_PAD_Y)
+                .clamp(sy, (sy + sh - total_h).max(sy))
+        };
         let text_ink = rgb(color.to_hex_u32());
         let is_dragging = self.text_box_drag.is_some();
         let drag_cursor = if is_dragging {
@@ -408,136 +429,134 @@ impl ScreenshotOverlayView {
         if !is_dragging {
             box_el = box_el.shadow(palette.popover_shadows());
         }
-        Some(
-            box_el
-                .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_text_box_drag))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, win, cx| {
-                        this.finish_text_box_drag(win, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(
-                    gpui_kit::canvas(
-                        |_, _, _| {},
-                        move |_, _, window, _| {
-                            let view_scroll = view_weak.clone();
-                            window.on_mouse_event(move |ev: &ScrollEvent, phase, win, cx| {
-                                if phase == gpui_kit::DispatchPhase::Capture
-                                    && view_scroll.upgrade().is_some_and(|e| {
-                                        e.update(cx, |this, cx| {
-                                            this.consume_scroll_wheel(ev, win, cx)
-                                        })
+        let handle_el = div()
+            .id("screenshot-text-drag-handle")
+            .debug_selector(|| "screenshot-text-drag-handle".to_owned())
+            .w_full()
+            .h(px(VIRTUAL_TEXT_DRAG_HANDLE_H))
+            .px(px(6.0))
+            .bg(handle_bg)
+            .when(!handle_below, |d| d.border_b_1())
+            .when(handle_below, |d| d.border_t_1())
+            .border_color(hsla(0.59, 0.85, 0.52, 0.30))
+            .cursor(drag_cursor)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.5))
+                    .child(grip_dot())
+                    .child(grip_dot())
+                    .child(grip_dot())
+                    .child(grip_dot()),
+            )
+            .child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_blue)
+                    .child(format!("{}pt", font_px.round() as u32)),
+            );
+        let editor_el = div()
+            .w_full()
+            .min_w_0()
+            .px(px(VIRTUAL_TEXT_BOX_PAD_X))
+            .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
+            .cursor(drag_cursor)
+            .font_family(ui_font_family())
+            .text_size(px(font_px))
+            .line_height(px(line_px))
+            .text_color(text_ink)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .cursor_text()
+                    .child(textarea_shield(
+                        "screenshot-text-input-shield",
+                        Textarea::new(&self.text_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(text_h))
+                            .p_0()
+                            .font_family(ui_font_family())
+                            .text_size(px(font_px))
+                            .line_height(px(line_px))
+                            .text_color(text_ink)
+                            .into_any_element(),
+                    )),
+            );
+        let mut final_box = box_el
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_text_box_drag))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, win, cx| {
+                    this.finish_text_box_drag(win, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                gpui_kit::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let view_scroll = view_weak.clone();
+                        window.on_mouse_event(move |ev: &ScrollEvent, phase, win, cx| {
+                            if phase == gpui_kit::DispatchPhase::Capture
+                                && view_scroll.upgrade().is_some_and(|e| {
+                                    e.update(cx, |this, cx| this.consume_scroll_wheel(ev, win, cx))
+                                })
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                        // Capture pointer movement and release at window scope so `.occlude()`
+                        // on the virtual text box and inner textarea shield never blocks drag
+                        // updates while the cursor stays inside the box.
+                        let view_move = view_weak.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase == gpui_kit::DispatchPhase::Capture
+                                && view_move.upgrade().is_some_and(|e| {
+                                    e.update(cx, |this, cx| {
+                                        this.update_text_box_drag(
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        )
                                     })
-                                {
-                                    cx.stop_propagation();
-                                }
-                            });
-                            // Capture pointer movement and release at window scope so `.occlude()`
-                            // on the virtual text box and inner textarea shield never blocks drag
-                            // updates while the cursor stays inside the box.
-                            let view_move = view_weak.clone();
-                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                                if phase == gpui_kit::DispatchPhase::Capture
-                                    && view_move.upgrade().is_some_and(|e| {
-                                        e.update(cx, |this, cx| {
-                                            this.update_text_box_drag(
-                                                f32::from(ev.position.x),
-                                                f32::from(ev.position.y),
-                                                cx,
-                                            )
-                                        })
-                                    })
-                                {
-                                    cx.stop_propagation();
-                                }
-                            });
-                            let view_up = view_weak.clone();
-                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, win, cx| {
-                                if phase == gpui_kit::DispatchPhase::Capture
-                                    && ev.button == MouseButton::Left
-                                    && view_up.upgrade().is_some_and(|e| {
-                                        e.update(cx, |this, cx| this.finish_text_box_drag(win, cx))
-                                    })
-                                {
-                                    cx.stop_propagation();
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .size_0(),
+                                })
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                        let view_up = view_weak.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, win, cx| {
+                            if phase == gpui_kit::DispatchPhase::Capture
+                                && ev.button == MouseButton::Left
+                                && view_up.upgrade().is_some_and(|e| {
+                                    e.update(cx, |this, cx| this.finish_text_box_drag(win, cx))
+                                })
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
                 )
-                .child(
-                    div()
-                        .id("screenshot-text-drag-handle")
-                        .debug_selector(|| "screenshot-text-drag-handle".to_owned())
-                        .w_full()
-                        .h(px(VIRTUAL_TEXT_DRAG_HANDLE_H))
-                        .px(px(6.0))
-                        .bg(handle_bg)
-                        .border_b_1()
-                        .border_color(hsla(0.59, 0.85, 0.52, 0.30))
-                        .cursor(drag_cursor)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(2.5))
-                                .child(grip_dot())
-                                .child(grip_dot())
-                                .child(grip_dot())
-                                .child(grip_dot()),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_blue)
-                                .child(format!("{}pt", font_px.round() as u32)),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(VIRTUAL_TEXT_BOX_PAD_X))
-                        .py(px(VIRTUAL_TEXT_BOX_PAD_Y))
-                        .cursor(drag_cursor)
-                        .font_family(ui_font_family())
-                        .text_size(px(font_px))
-                        .line_height(px(line_px))
-                        .text_color(text_ink)
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .cursor_text()
-                                .child(textarea_shield(
-                                    "screenshot-text-input-shield",
-                                    Textarea::new(&self.text_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .h(px(text_h))
-                                        .p_0()
-                                        .font_family(ui_font_family())
-                                        .text_size(px(font_px))
-                                        .line_height(px(line_px))
-                                        .text_color(text_ink)
-                                        .into_any_element(),
-                                )),
-                        ),
-                )
-                .into_any_element(),
-        )
+                .absolute()
+                .size_0(),
+            );
+        if handle_below {
+            final_box = final_box.child(editor_el).child(handle_el);
+        } else {
+            final_box = final_box.child(handle_el).child(editor_el);
+        }
+        Some(final_box.into_any_element())
     }
 
     pub(super) fn render_loupe(&self, disp_w: f32, disp_h: f32) -> Option<AnyElement> {

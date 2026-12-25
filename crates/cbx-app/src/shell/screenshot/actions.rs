@@ -381,7 +381,7 @@ pub(crate) fn compute_virtual_text_box_metrics(
     for line in live_text.split('\n') {
         let units: f32 = line
             .chars()
-            .map(|c| if c.is_ascii() { 0.65 } else { 1.15 })
+            .map(|c| if c.is_ascii() { 0.58 } else { 1.04 })
             .sum();
         max_line_units = max_line_units.max(units);
         line_widths.push(units * font_px);
@@ -820,9 +820,18 @@ pub(crate) fn execute_pin_action(
             let ctrl = weak_shell.upgrade()?;
             let mut shell = ctrl.borrow_mut();
             let on_settled: crate::shell::pin_persistence::PinStickerSettledFn =
-                Box::new(move |shell, cx| {
+                Box::new(move |shell, opened_ok, cx| {
                     if shell.screenshot_session_gen.get() == session_gen {
                         shell.close_all_screenshot_overlays(cx);
+                    }
+                    if !opened_ok {
+                        shell.runtime.push_toast(
+                            crate::t!(
+                                "screenshot.pin_failed",
+                                error = "sticker window failed to open"
+                            )
+                            .into_owned(),
+                        );
                     }
                 });
             let sid = shell.open_pin_sticker_from_screenshot(

@@ -9,7 +9,7 @@ use cbx_model::{AnnotationItem, AnnotationKind, AnnotationPoint, AnnotationRect}
 use tiny_skia::Pixmap;
 
 use crate::annotation_raster::{
-    apply_annotations_onto_pixmap, apply_eraser_stroke_pixmap, apply_mosaic_stroke_pixmap,
+    apply_annotations_onto_pixmap_scaled, apply_eraser_stroke_pixmap, apply_mosaic_stroke_pixmap,
     apply_spotlights_pixmap, bgra_to_premul_pixmap, draw_selection_handles_on_pixmap,
     premul_pixmap_to_bgra,
 };
@@ -17,7 +17,7 @@ use crate::annotation_text::primary_embedded_font;
 
 /// Maximum longest edge (physical pixels) for real-time interactive annotation previews.
 /// Full-resolution source buffers are always used for final export/OCR/save.
-pub const INTERACTIVE_PREVIEW_MAX_EDGE: u32 = 1280;
+pub const INTERACTIVE_PREVIEW_MAX_EDGE: u32 = 2048;
 
 fn scale_point(pt: AnnotationPoint, scale: f32) -> AnnotationPoint {
     AnnotationPoint::new(pt.x * scale, pt.y * scale)
@@ -247,6 +247,8 @@ pub struct PreviewRenderRequest<'a> {
     pub selected_id: Option<u64>,
     pub hidden_id: Option<u64>,
     pub handle_scale: f32,
+    /// Downsample factor applied to `items`/`draft` relative to full-resolution pixels (`1.0` if unscaled).
+    pub preview_scale: f32,
 }
 
 /// Cached multi-layer premultiplied pixmap compositor for interactive annotation editing.
@@ -264,6 +266,7 @@ pub struct CachedAnnotationCompositor {
     cached_after_items: Vec<AnnotationItem>,
     cached_hidden_id: Option<u64>,
     cached_moving_id: Option<u64>,
+    cached_preview_scale_bits: u32,
     inc_draft_id: Option<u64>,
     inc_point_count: usize,
     inc_pixmap: Option<Pixmap>,
@@ -289,6 +292,7 @@ impl CachedAnnotationCompositor {
         self.cached_after_items.clear();
         self.cached_hidden_id = None;
         self.cached_moving_id = None;
+        self.cached_preview_scale_bits = 1.0_f32.to_bits();
         self.clear_incremental_brush();
     }
 
@@ -387,9 +391,16 @@ impl CachedAnnotationCompositor {
         };
 
         // Step C: Rebuild static base layer only when items before `moving_id` or spotlights changed.
+        let safe_preview_scale = if req.preview_scale.is_finite() {
+            req.preview_scale.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        let preview_scale_bits = safe_preview_scale.to_bits();
         let base_valid = self.base_pixmap.is_some()
             && self.cached_hidden_id == req.hidden_id
             && self.cached_moving_id == req.moving_id
+            && self.cached_preview_scale_bits == preview_scale_bits
             && items_match(&self.cached_static_items, &static_items)
             && items_match(&self.cached_after_items, &after_items);
         let font = primary_embedded_font();
@@ -401,12 +412,19 @@ impl CachedAnnotationCompositor {
             let mut base = clean.clone();
             let owned_static: Vec<AnnotationItem> =
                 static_items.iter().map(|it| (*it).clone()).collect();
-            apply_annotations_onto_pixmap(&mut base, Some(clean), &owned_static, font.as_ref());
+            apply_annotations_onto_pixmap_scaled(
+                &mut base,
+                Some(clean),
+                &owned_static,
+                font.as_ref(),
+                safe_preview_scale,
+            );
             self.base_pixmap = Some(base);
             self.cached_static_items = owned_static;
             self.cached_after_items = after_items.iter().map(|it| (*it).clone()).collect();
             self.cached_hidden_id = req.hidden_id;
             self.cached_moving_id = req.moving_id;
+            self.cached_preview_scale_bits = preview_scale_bits;
             self.clear_incremental_brush();
         }
 
@@ -442,29 +460,32 @@ impl CachedAnnotationCompositor {
             self.work_pixmap.as_mut()?
         };
         if let Some(active) = moving_item {
-            apply_annotations_onto_pixmap(
+            apply_annotations_onto_pixmap_scaled(
                 work,
                 Some(clean_ref),
                 std::slice::from_ref(active),
                 font.as_ref(),
+                safe_preview_scale,
             );
             if !self.cached_after_items.is_empty() {
-                apply_annotations_onto_pixmap(
+                apply_annotations_onto_pixmap_scaled(
                     work,
                     Some(clean_ref),
                     &self.cached_after_items,
                     font.as_ref(),
+                    safe_preview_scale,
                 );
             }
         } else if let Some(draft) = req.draft
             && req.hidden_id != Some(draft.id)
             && !matches!(draft.kind, AnnotationKind::Spotlight { .. })
         {
-            apply_annotations_onto_pixmap(
+            apply_annotations_onto_pixmap_scaled(
                 work,
                 Some(clean_ref),
                 std::slice::from_ref(draft),
                 font.as_ref(),
+                safe_preview_scale,
             );
         }
 
@@ -583,6 +604,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         let during_step1 = compositor
@@ -597,6 +619,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         assert_ne!(
@@ -619,6 +642,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         let final_export = composite_annotations_onto_bgra(w, h, &src, &[rect_item, eraser_draft]);
@@ -665,6 +689,7 @@ mod tests {
             selected_id: None,
             hidden_id: None,
             handle_scale: 1.0,
+            preview_scale: 1.0,
         });
         if let AnnotationKind::Spotlight { ref mut rect, .. } = spot.kind {
             rect.width = 20.0;
@@ -681,6 +706,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         let expected = composite_annotations_onto_bgra(w, h, &src, &[arrow, spot]);
@@ -770,6 +796,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         if let AnnotationKind::MosaicStroke { ref mut points, .. } = brush.kind {
@@ -787,6 +814,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         assert_ne!(frame1, src);
@@ -867,6 +895,7 @@ mod tests {
                 selected_id: None,
                 hidden_id: None,
                 handle_scale: 1.0,
+                preview_scale: 1.0,
             })
             .unwrap();
         assert_eq!(out.len(), src.len());

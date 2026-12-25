@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AnnotationColor, AnnotationTool, ClipKind, SmartSubtype};
+use cbx_model::{ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla,
     render_selectable_text_box, selected_textarea_snippet, ui_font_family,
@@ -212,8 +212,8 @@ impl PinStickerView {
                             .line_height(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_tertiary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sticker_ocr_overlay(cx);
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                this.toggle_sticker_ocr_overlay(win, cx);
                             }))
                             .child("OCR"),
                     )
@@ -348,8 +348,8 @@ impl PinStickerView {
                         palette.accent_purple,
                         true,
                         palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_sticker_ocr_overlay(cx);
+                        cx.listener(|this, _, win, cx| {
+                            this.toggle_sticker_ocr_overlay(win, cx);
                         }),
                     ))
                     .child(pin_action_chip(
@@ -875,6 +875,9 @@ impl Render for PinStickerView {
             .h(px(h))
             .rounded(px(card_radius))
             .shadow(pin_sticker_shadows(palette.is_dark))
+            .when(self.editing_annotations, |d| {
+                d.cursor(self.resolve_sticker_edit_cursor())
+            })
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.card_hovered != *hovered {
                     this.card_hovered = *hovered;
@@ -889,14 +892,20 @@ impl Render for PinStickerView {
                 cx.listener(Self::handle_card_right_click),
             )
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
-            .child(
-                div()
+            .child({
+                let mut image_layer = div()
                     .size_full()
                     .rounded(px(card_radius))
                     .overflow_hidden()
                     .opacity(self.opacity)
-                    .child(card),
-            );
+                    .child(card);
+                if self.editing_annotations
+                    && let Some(vector_layer) = self.render_sticker_vector_layer()
+                {
+                    image_layer = image_layer.child(vector_layer);
+                }
+                image_layer
+            });
         if self.editing_annotations {
             if let Some(text_box) = self.render_sticker_text_input_box(&palette, cx) {
                 shell = shell.child(text_box);
@@ -906,10 +915,8 @@ impl Render for PinStickerView {
         if self.ocr_overlay.active {
             shell = shell.child(self.render_sticker_ocr_overlay(w, h, &palette, cx));
         }
-        if let Some((mx, my)) = self.context_menu_pos {
-            shell = shell.child(self.render_context_menu(mx, my, w, h, &palette, cx));
-        }
         if style.uses_native_drag_control_area
+            && !crate::platform_bridge::uses_toolkit_window_move_for_stickers()
             && !self.editing_annotations
             && !self.ocr_overlay.active
         {
@@ -922,7 +929,7 @@ impl Render for PinStickerView {
                 self.payload.sticker_id
             )))
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .p(px(style.outer_margin))
             .bg(gpui_kit::transparent_black())
@@ -932,78 +939,6 @@ impl Render for PinStickerView {
 }
 
 impl PinStickerView {
-    /// Renders the live IME-capable virtual text box while editing a text annotation on a sticker.
-    fn render_sticker_text_input_box(
-        &self,
-        palette: &ThemePalette,
-        cx: &Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        let id = self.editing_text_id?;
-        let input = self.annotation_text_input.as_ref()?;
-        let (pos, _, color, font_size) = self.annotations.text_item_by_id(id)?;
-        let (img_w, img_h) = self.effective_source_dims()?;
-        let (ox, oy, draw_w, draw_h) = self.image_viewport_in_sticker();
-        let margin = pin_window_style_spec().outer_margin;
-        let rel_ox = ox - margin;
-        let rel_oy = oy - margin;
-        let scale_x = draw_w / img_w.max(1) as f32;
-        let scale_y = draw_h / img_h.max(1) as f32;
-        let font_px = (font_size * scale_y).clamp(10.0, 48.0);
-        let line_px = (font_px * 1.35).max(font_px + 4.0);
-        let box_w = (draw_w * 0.72).clamp(112.0, draw_w.max(112.0));
-        let box_y = (rel_oy + pos.y * scale_y - 3.0)
-            .clamp(rel_oy, (rel_oy + draw_h - (line_px + 12.0)).max(rel_oy));
-        let box_bg = if color == AnnotationColor::WHITE {
-            hsla(0.0, 0.0, 0.06, 0.42)
-        } else {
-            hsla(0.0, 0.0, 1.0, 0.24)
-        };
-        let text_ink = gpui_kit::rgb(color.to_hex_u32());
-        let val = input.read(cx).value();
-        let (computed_w, text_h, _) =
-            crate::shell::screenshot::actions::compute_virtual_text_box_metrics(
-                &val,
-                font_px,
-                line_px,
-                box_w.min(112.0),
-                box_w,
-                4.0,
-            );
-        let eff_box_w = computed_w.max(box_w.min(112.0)).min(draw_w.max(112.0));
-        let box_x = (rel_ox + pos.x * scale_x - 4.0)
-            .clamp(rel_ox, (rel_ox + draw_w - eff_box_w).max(rel_ox));
-        Some(
-            div()
-                .id("pin-sticker-text-input-box")
-                .occlude()
-                .absolute()
-                .left(px(box_x))
-                .top(px(box_y))
-                .w(px(eff_box_w))
-                .p(px(4.0))
-                .rounded(px(5.0))
-                .bg(box_bg)
-                .border_1()
-                .border_color(palette.accent_blue)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(cbx_ui_primitives::textarea_shield(
-                    "pin-sticker-text-input-shield",
-                    gpui_kit::component::input::Textarea::new(input)
-                        .appearance(false)
-                        .bordered(false)
-                        .h(px(text_h))
-                        .p_0()
-                        .font_family(ui_font_family())
-                        .text_size(px(font_px))
-                        .line_height(px(line_px))
-                        .text_color(text_ink)
-                        .into_any_element(),
-                ))
-                .into_any_element(),
-        )
-    }
-
     /// Renders a pure borderless 1:1 image capture sticker with zero title bar or frame chrome.
     fn render_frameless_capture_sticker(
         &self,
@@ -1055,227 +990,24 @@ impl PinStickerView {
                     .text_color(palette.accent_green)
                     .child(msg.clone()),
             );
-        }
-        root.into_any_element()
-    }
-
-    /// Renders the compact inline annotation toolbar when `Space` enters sticker edit mode.
-    fn render_annotation_toolbar(
-        &self,
-        card_w: f32,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let cur_tool = self.annotations.tool;
-        let tool_btn = |id: &'static str,
-                        label: &'static str,
-                        tool: AnnotationTool,
-                        cx: &mut Context<'_, Self>| {
-            let active = cur_tool == tool;
-            div()
-                .id(id)
-                .occlude()
-                .cursor_pointer()
-                .px(px(4.5))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(if active {
-                    palette.accent_blue_soft
-                } else {
-                    palette.bg_surface
-                })
-                .text_size(px(9.5))
-                .text_color(if active {
-                    palette.accent_blue
-                } else {
-                    palette.text_secondary
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, win, cx| {
-                    if this.editing_text_id.is_some() {
-                        this.finish_sticker_text_editing(win, cx);
-                    }
-                    let next = if this.annotations.tool == tool {
-                        AnnotationTool::Select
-                    } else {
-                        tool
-                    };
-                    if next == AnnotationTool::Text {
-                        cx.background_executor()
-                            .spawn(async {
-                                cbx_platform_shared::prewarm_cjk_fallback_font();
-                            })
-                            .detach();
-                    }
-                    this.annotations.set_tool(next);
-                    cx.notify();
-                    cx.stop_propagation();
-                }))
-                .child(label)
-        };
-
-        let size_badge = if self.annotations.tool == AnnotationTool::Text {
-            format!("{}pt", self.annotations.font_size.round() as u32)
-        } else {
-            format!("{}px", self.annotations.stroke_width.round() as u32)
-        };
-
-        let mut bar = div()
-            .id("pin-annotation-toolbar")
-            .occlude()
-            .absolute()
-            .left(px(6.0))
-            .bottom(px(6.0))
-            .max_w(px((card_w - 12.0).max(120.0)))
-            .p(px(4.0))
-            .rounded(px(7.0))
-            .bg(palette.bg_window)
-            .border_1()
-            .border_color(palette.divider_subtle)
-            .shadow(pin_sticker_shadows(palette.is_dark))
-            .overflow_x_scroll()
-            .flex()
-            .flex_nowrap()
-            .items_center()
-            .gap(px(2.5))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for (id, label, tool) in [
-            ("pin-ann-rect", "□", AnnotationTool::Rect),
-            ("pin-ann-oval", "○", AnnotationTool::Ellipse),
-            ("pin-ann-arrow", "↗", AnnotationTool::Arrow),
-            ("pin-ann-num-arrow", "①↗", AnnotationTool::NumberedArrow),
-            ("pin-ann-pen", "✎", AnnotationTool::Pen),
-            ("pin-ann-hi", "HL", AnnotationTool::Highlighter),
-            ("pin-ann-mosaic", "▦", AnnotationTool::Mosaic),
-            ("pin-ann-blur", "◌", AnnotationTool::Blur),
-            ("pin-ann-text", "T", AnnotationTool::Text),
-            ("pin-ann-num", "①", AnnotationTool::CounterBubble),
-            ("pin-ann-spot", "◎", AnnotationTool::Spotlight),
-        ] {
-            bar = bar.child(tool_btn(id, label, tool, cx));
-        }
-
-        for (idx, color) in AnnotationColor::PALETTE.iter().copied().enumerate() {
-            let is_cur = self.annotations.color == color;
-            bar = bar.child(
+        } else if let Some((ref hud, _)) = self.hud_feedback {
+            root = root.child(
                 div()
-                    .id(SharedString::from(format!("pin-ann-color-{idx}")))
-                    .occlude()
-                    .cursor_pointer()
-                    .size(px(11.0))
-                    .rounded(px(999.0))
-                    .bg(gpui_kit::rgb(color.to_hex_u32()))
-                    .border_1()
-                    .border_color(if is_cur {
-                        palette.accent_blue
-                    } else {
-                        palette.divider_subtle
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.annotations.set_color(color);
-                        if let Some(id) = this.editing_text_id {
-                            let fs = this.annotations.font_size;
-                            this.annotations.update_text_style_by_id(id, color, fs);
-                            if let Some(ref input) = this.annotation_text_input {
-                                crate::focus_driver::focus_textarea(input, None, win, cx);
-                            }
-                        } else if this.annotations.update_selected_color(color) {
-                            this.rebuild_transformed_gpu_image(win, cx);
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                    })),
+                    .absolute()
+                    .top(px(6.0))
+                    .left(px(6.0))
+                    .px(px(7.0))
+                    .py(px(2.5))
+                    .rounded(px(5.0))
+                    .bg(hsla(0.0, 0.0, 0.08, 0.84))
+                    .font_family(mono_font_family())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(gpui_kit::rgb(0xF8FAFC))
+                    .child(hud.clone()),
             );
         }
-
-        bar.child(
-            div()
-                .px(px(4.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(palette.bg_surface)
-                .font_family(mono_font_family())
-                .text_size(px(9.0))
-                .text_color(palette.text_secondary)
-                .child(size_badge),
-        )
-        .child(
-            div()
-                .id("pin-ann-undo")
-                .occlude()
-                .cursor_pointer()
-                .px(px(4.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(palette.bg_surface)
-                .text_size(px(9.5))
-                .text_color(if self.annotations.can_undo() {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, win, cx| {
-                    if this.editing_text_id.is_some() {
-                        this.finish_sticker_text_editing(win, cx);
-                    }
-                    if this.annotations.undo() {
-                        this.rebuild_transformed_gpu_image(win, cx);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }))
-                .child("↩"),
-        )
-        .child(
-            div()
-                .id("pin-ann-redo")
-                .occlude()
-                .cursor_pointer()
-                .px(px(4.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(palette.bg_surface)
-                .text_size(px(9.5))
-                .text_color(if self.annotations.can_redo() {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, win, cx| {
-                    if this.editing_text_id.is_some() {
-                        this.finish_sticker_text_editing(win, cx);
-                    }
-                    if this.annotations.redo() {
-                        this.rebuild_transformed_gpu_image(win, cx);
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }))
-                .child("↪"),
-        )
-        .child(
-            div()
-                .id("pin-ann-commit")
-                .occlude()
-                .cursor_pointer()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(palette.accent_blue)
-                .text_size(px(9.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(gpui_kit::rgb(0xFFFFFF))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, win, cx| {
-                    this.commit_annotations_and_copy(win, cx);
-                    cx.stop_propagation();
-                }))
-                .child("↵"),
-        )
-        .into_any_element()
+        root.into_any_element()
     }
 }
 

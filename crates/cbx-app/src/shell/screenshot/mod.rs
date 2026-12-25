@@ -13,7 +13,7 @@ mod tests;
 #[cfg(test)]
 mod text_tests;
 mod toolbar;
-mod vector_canvas;
+pub(crate) mod vector_canvas;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -49,6 +49,7 @@ struct OverlayLaunchContext {
     compositor: &'static str,
     session_gen: u64,
     pending_count: Rc<Cell<usize>>,
+    enriched_window_rects: Rc<RefCell<Option<Vec<cbx_model::ScreenWindowRect>>>>,
 }
 
 /// Parameters for instantaneously opening a desktop pin sticker from a cropped screenshot region.
@@ -127,6 +128,9 @@ impl ShellController {
         let display = Arc::clone(&self.runtime.platform.display);
         let display_enrich = Arc::clone(&self.runtime.platform.display);
         let weak_ctrl = self.weak_self.clone();
+        let enriched_window_rects: Rc<RefCell<Option<Vec<cbx_model::ScreenWindowRect>>>> =
+            Rc::new(RefCell::new(None));
+        let enriched_slot_for_apply = Rc::clone(&enriched_window_rects);
         cx.spawn(async move |cx| {
             let (mut frames, window_rects, cursor_pos) = cx
                 .background_executor()
@@ -180,6 +184,7 @@ impl ShellController {
                     compositor,
                     session_gen,
                     pending_count,
+                    enriched_window_rects: Rc::clone(&enriched_window_rects),
                 };
                 for (idx, raw_frame) in frames.into_iter().enumerate() {
                     shell.open_single_display_overlay(raw_frame, &launch, idx == 0, cx);
@@ -204,6 +209,7 @@ impl ShellController {
                 if shell.screenshot_session_gen.get() != session_gen {
                     return;
                 }
+                *enriched_slot_for_apply.borrow_mut() = Some(enriched_rects.clone());
                 for overlay in &shell.screenshot_overlays {
                     let rects = enriched_rects.clone();
                     overlay
@@ -234,6 +240,7 @@ impl ShellController {
         let compositor = launch.compositor;
         let session_gen = launch.session_gen;
         let pending_count = Rc::clone(&launch.pending_count);
+        let enriched_slot = Rc::clone(&launch.enriched_window_rects);
         let defer_show = self
             .runtime
             .platform
@@ -349,11 +356,16 @@ impl ShellController {
 
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
+                        let view_for_enrich = view.clone();
                         shell.screenshot_overlays.push(OpenScreenshotOverlay {
                             handle: handle.into(),
                             native: opened_native,
                             view,
                         });
+                        if let Some(rects) = enriched_slot.borrow().as_ref() {
+                            let rects = rects.clone();
+                            view_for_enrich.update(cx, |ov, cx| ov.update_window_rects(rects, cx));
+                        }
                         opened_native
                     }
                     (Err(err), _) => {
@@ -480,9 +492,13 @@ impl ShellController {
         let prev_fg = self.screenshot_prev_foreground.take();
         let platform = Arc::clone(&self.runtime.platform);
         cx.spawn(async move |_| {
-            platform.window_frame.relinquish_screenshot_overlay_focus();
             if let Some(token) = prev_fg {
+                // `restore_foreground_window` synchronously relinquishes own key windows before
+                // activating `token`; firing async `relinquish_screenshot_overlay_focus` first
+                // can race on the main GCD queue and deactivate after restore.
                 let _ = platform.window_focus.restore_foreground_window(token);
+            } else {
+                platform.window_frame.relinquish_screenshot_overlay_focus();
             }
         })
         .detach();
@@ -769,7 +785,13 @@ impl ShellController {
             .find(|(sid, _, _, _)| *sid == sticker_id)
         {
             if let Ok(item) = self.runtime.engine.load_cold_clip(item_id) {
-                view.update(cx, |sticker, cx| sticker.attach_ingested_item(item, cx));
+                view.update(cx, |sticker, cx| {
+                    if sticker.payload.edited_png.is_none()
+                        && sticker.payload.item.summary.id.0 == 0
+                    {
+                        sticker.attach_ingested_item(item, cx);
+                    }
+                });
                 self.persist_pin_stickers(cx);
             }
             return;

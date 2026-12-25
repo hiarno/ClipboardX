@@ -147,9 +147,9 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) last_focus_request_at: Option<Instant>,
     pub(super) last_loupe_visible: bool,
     pub(super) last_cursor_style: CursorStyle,
-    emitted: bool,
+    pub(super) emitted: bool,
     pub(super) focus_handle: FocusHandle,
-    on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
+    pub(super) on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
     pub(super) on_selection_started: Option<Rc<dyn Fn(u32)>>,
 }
 
@@ -1377,7 +1377,7 @@ impl Render for ScreenshotOverlayView {
             if let Some(ocr_overlay) = self.render_ocr_image_overlay(sel, &palette, cx) {
                 root = root.child(ocr_overlay);
             }
-            root = root.child(self.render_toolbar(sel, disp_h, &palette, cx));
+            root = root.child(self.render_toolbar(sel, disp_w, disp_h, &palette, cx));
             if let Some(ocr_panel) = self.render_ocr_panel(sel, &palette, cx) {
                 root = root.child(ocr_panel);
             }

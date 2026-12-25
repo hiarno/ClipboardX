@@ -160,10 +160,28 @@ fn subbar_mode_chip(
         .into_any_element()
 }
 
+pub(super) fn estimate_subbar_width(effective_tool: AnnotationTool) -> f32 {
+    match effective_tool {
+        AnnotationTool::Arrow | AnnotationTool::NumberedArrow => 580.0,
+        AnnotationTool::Rect | AnnotationTool::Ellipse => 520.0,
+        AnnotationTool::MosaicBrush | AnnotationTool::Mosaic | AnnotationTool::Blur => 340.0,
+        AnnotationTool::Pen | AnnotationTool::Highlighter | AnnotationTool::CounterBubble => 410.0,
+        AnnotationTool::Text => 260.0,
+        AnnotationTool::Eraser => 96.0,
+        _ => TOOLBAR_ESTIMATED_W,
+    }
+}
+
+pub(super) fn compute_subbar_x(main_x: f32, subbar_w: f32, disp_w: f32) -> f32 {
+    let margin = 8.0;
+    main_x.clamp(margin, (disp_w - subbar_w - margin).max(margin))
+}
+
 impl ScreenshotOverlayView {
     pub(super) fn render_toolbar(
         &self,
         selection: SelectionRect,
+        disp_w: f32,
         disp_h: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
@@ -179,6 +197,7 @@ impl ScreenshotOverlayView {
         let undo_hint = if is_cmd { "⌘Z" } else { "Ctrl+Z" };
         let redo_hint = if is_cmd { "⇧⌘Z" } else { "Ctrl+Shift+Z" };
         let save_hint = if is_cmd { "⌘S" } else { "Ctrl+S" };
+        let copy_hint = if is_cmd { "↵ / ⌘C" } else { "↵ / Ctrl+C" };
 
         let active_tool = self.annotations.tool;
         let shape_active = matches!(active_tool, AnnotationTool::Rect | AnnotationTool::Ellipse);
@@ -276,7 +295,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-shape",
                     tooltip: t!("screenshot.toolbar.shape").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("1"),
                     bg: shape_bg,
                     hover_bg: shape_hover,
                     disabled: false,
@@ -290,7 +309,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-arrow",
                     tooltip: t!("screenshot.toolbar.arrow").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("2"),
                     bg: arrow_bg,
                     hover_bg: arrow_hover,
                     disabled: false,
@@ -304,7 +323,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-pencil",
                     tooltip: t!("screenshot.toolbar.pencil").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("3"),
                     bg: pen_bg,
                     hover_bg: pen_hover,
                     disabled: false,
@@ -318,7 +337,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-highlighter",
                     tooltip: t!("screenshot.toolbar.highlighter").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("4"),
                     bg: hi_bg,
                     hover_bg: hi_hover,
                     disabled: false,
@@ -334,7 +353,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-mosaic",
                     tooltip: t!("screenshot.toolbar.mosaic").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("5"),
                     bg: mosaic_bg,
                     hover_bg: mosaic_hover,
                     disabled: false,
@@ -348,7 +367,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-text",
                     tooltip: t!("screenshot.toolbar.text").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("6"),
                     bg: text_bg,
                     hover_bg: text_hover,
                     disabled: false,
@@ -362,7 +381,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-tool-eraser",
                     tooltip: t!("screenshot.toolbar.eraser").into_owned(),
-                    shortcut: None,
+                    shortcut: Some("7"),
                     bg: eraser_bg,
                     hover_bg: eraser_hover,
                     disabled: false,
@@ -484,7 +503,7 @@ impl ScreenshotOverlayView {
                 ToolbarBtnSpec {
                     id: "ss-btn-copy",
                     tooltip: t!("screenshot.toolbar.copy").into_owned(),
-                    shortcut: Some("↵"),
+                    shortcut: Some(copy_hint),
                     bg: palette.accent_blue,
                     hover_bg: palette.accent_blue,
                     disabled: false,
@@ -499,31 +518,24 @@ impl ScreenshotOverlayView {
         let subbar = self.render_tool_subbar(palette, cx);
         let subbar_below =
             ty + TOOLBAR_ESTIMATED_H + SUBBAR_GAP + SUBBAR_ESTIMATED_H + 8.0 <= disp_h;
-        let container_y = if subbar.is_some() && !subbar_below {
-            (ty - SUBBAR_ESTIMATED_H - SUBBAR_GAP).max(8.0)
+        let sub_y = if subbar_below {
+            ty + TOOLBAR_ESTIMATED_H + SUBBAR_GAP
         } else {
-            ty
+            (ty - SUBBAR_ESTIMATED_H - SUBBAR_GAP).max(8.0)
         };
+        let effective_tool = (active_tool == AnnotationTool::Select)
+            .then(|| self.annotations.selected_item_tool())
+            .flatten()
+            .unwrap_or(active_tool);
+        let sub_x = compute_subbar_x(tx, estimate_subbar_width(effective_tool), disp_w);
 
         let mut stack = div()
             .absolute()
-            .left(px(tx))
-            .top(px(container_y))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(SUBBAR_GAP));
-
+            .inset_0()
+            .child(div().absolute().left(px(tx)).top(px(ty)).child(main_row));
         if let Some(sub) = subbar {
-            if subbar_below {
-                stack = stack.child(main_row).child(sub);
-            } else {
-                stack = stack.child(sub).child(main_row);
-            }
-        } else {
-            stack = stack.child(main_row);
+            stack = stack.child(div().absolute().left(px(sub_x)).top(px(sub_y)).child(sub));
         }
-
         stack.into_any_element()
     }
 

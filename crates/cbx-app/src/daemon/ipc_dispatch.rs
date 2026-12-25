@@ -278,6 +278,7 @@ fn handle_daemon_notice<F: FnOnce()>(
         } => {
             if is_current && let Some(worker) = ctx.active_worker.as_mut() {
                 worker.ready = true;
+                worker.started_for_screenshot = false;
                 if worker_ready_matches_daemon(
                     &app_version,
                     protocol_version,

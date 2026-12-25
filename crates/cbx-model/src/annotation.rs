@@ -285,14 +285,21 @@ pub enum ArrowEndpoint {
 /// so neither the arrow tail nor the selected start-endpoint drag handle obscures the numeral.
 pub const NUMBERED_ARROW_BADGE_GAP: f32 = 8.0;
 
-/// Computes the step-badge center offset cleanly behind `start` along the inverse arrow axis.
-pub fn numbered_arrow_badge_center(
+/// Computes the step-badge center offset cleanly behind `start` along the inverse arrow axis,
+/// scaling both minimum radius and gap by `coord_scale` so downsampled previews match full export.
+pub fn numbered_arrow_badge_center_scaled(
     start: AnnotationPoint,
     end: AnnotationPoint,
     badge_radius: f32,
+    coord_scale: f32,
 ) -> AnnotationPoint {
-    let rad = badge_radius.max(10.0);
-    let offset = rad + NUMBERED_ARROW_BADGE_GAP;
+    let s = if coord_scale.is_finite() {
+        coord_scale.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+    let rad = badge_radius.max(10.0 * s);
+    let offset = rad + NUMBERED_ARROW_BADGE_GAP * s;
     let dx = end.x - start.x;
     let dy = end.y - start.y;
     let len = (dx * dx + dy * dy).sqrt();
@@ -302,6 +309,79 @@ pub fn numbered_arrow_badge_center(
         (1.0, 0.0)
     };
     AnnotationPoint::new(start.x - ux * offset, start.y - uy * offset)
+}
+
+/// Computes the step-badge center offset cleanly behind `start` along the inverse arrow axis.
+pub fn numbered_arrow_badge_center(
+    start: AnnotationPoint,
+    end: AnnotationPoint,
+    badge_radius: f32,
+) -> AnnotationPoint {
+    numbered_arrow_badge_center_scaled(start, end, badge_radius, 1.0)
+}
+
+/// Clamps a circular step-badge center so the full badge stays inside `(canvas_w, canvas_h)`.
+pub fn clamp_badge_center_to_canvas(
+    center: AnnotationPoint,
+    rad: f32,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> AnnotationPoint {
+    let cw = if canvas_w.is_finite() {
+        canvas_w.max(0.0)
+    } else {
+        0.0
+    };
+    let ch = if canvas_h.is_finite() {
+        canvas_h.max(0.0)
+    } else {
+        0.0
+    };
+    let r = if rad.is_finite() { rad.max(0.0) } else { 0.0 };
+    let x = if cw >= r * 2.0 + 4.0 {
+        center.x.clamp(r + 2.0, cw - r - 2.0)
+    } else {
+        center.x.clamp(0.0, cw)
+    };
+    let y = if ch >= r * 2.0 + 4.0 {
+        center.y.clamp(r + 2.0, ch - r - 2.0)
+    } else {
+        center.y.clamp(0.0, ch)
+    };
+    AnnotationPoint::new(x, y)
+}
+
+/// Snaps `target` relative to `anchor` to the nearest multiple of 45° preserving segment length.
+pub fn snap_arrow_endpoint_45_deg(
+    anchor: AnnotationPoint,
+    target: AnnotationPoint,
+) -> AnnotationPoint {
+    let dx = target.x - anchor.x;
+    let dy = target.y - anchor.y;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 1.0 {
+        return target;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    AnnotationPoint::new(
+        anchor.x + len * snapped.cos(),
+        anchor.y + len * snapped.sin(),
+    )
+}
+
+/// Constrains a rectangle or ellipse drawn from `anchor` to `target` into a square/circle.
+pub fn snap_rect_square_from_anchor(
+    anchor: AnnotationPoint,
+    target: AnnotationPoint,
+) -> AnnotationRect {
+    let dx = target.x - anchor.x;
+    let dy = target.y - anchor.y;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    let snapped = AnnotationPoint::new(anchor.x + sx * side, anchor.y + sy * side);
+    AnnotationRect::from_points(anchor, snapped)
 }
 
 /// An identifiable annotation mark placed on a captured image.
@@ -547,6 +627,12 @@ impl AnnotationItem {
 
     /// Returns the normalized toolbar stroke-width value (`1.0..=24.0`) for this annotation.
     pub fn stroke_width(&self) -> Option<f32> {
+        self.stroke_width_with_scale(1.0)
+    }
+
+    /// Returns the normalized toolbar stroke-width, dividing `CounterBubble` radii by
+    /// `display_scale` so HiDPI badges report the same logical width used at creation.
+    pub fn stroke_width_with_scale(&self, display_scale: f32) -> Option<f32> {
         match self.kind {
             AnnotationKind::Rect { stroke_width, .. }
             | AnnotationKind::Ellipse { stroke_width, .. }
@@ -570,7 +656,8 @@ impl AnnotationItem {
             }
             AnnotationKind::Blur { radius, .. } => Some((radius as f32 / 2.0).clamp(1.0, 24.0)),
             AnnotationKind::CounterBubble { radius, .. } => {
-                Some(((radius - 10.0) / 1.2).clamp(1.0, 24.0))
+                let s = safe_hit_scale(display_scale);
+                Some(((radius / s - 10.0) / 1.2).clamp(1.0, 24.0))
             }
             AnnotationKind::Text { .. }
             | AnnotationKind::Spotlight { .. }
@@ -580,10 +667,17 @@ impl AnnotationItem {
 
     /// Sets the normalized toolbar stroke width (`1.0..=24.0`) without moving item coordinates.
     pub fn set_stroke_width(&mut self, width: f32) -> bool {
+        self.set_stroke_width_with_scale(width, 1.0)
+    }
+
+    /// Sets the normalized toolbar stroke width (`1.0..=24.0`), scaling step-badge radii by
+    /// `display_scale` so HiDPI displays render consistently proportioned badges.
+    pub fn set_stroke_width_with_scale(&mut self, width: f32, display_scale: f32) -> bool {
         if !width.is_finite() {
             return false;
         }
         let w = width.clamp(1.0, 24.0);
+        let s = safe_hit_scale(display_scale);
         match &mut self.kind {
             AnnotationKind::Rect { stroke_width, .. }
             | AnnotationKind::Ellipse { stroke_width, .. }
@@ -602,7 +696,7 @@ impl AnnotationItem {
                 ..
             } => {
                 *stroke_width = w;
-                *badge_radius = (11.0 + w * 1.4).clamp(13.0, 30.0);
+                *badge_radius = ((11.0 + w * 1.4) * s).clamp(13.0 * s, 30.0 * s);
                 true
             }
             AnnotationKind::Freehand {
@@ -631,7 +725,7 @@ impl AnnotationItem {
                 true
             }
             AnnotationKind::CounterBubble { radius, .. } => {
-                *radius = (10.0 + w * 1.2).clamp(12.0, 28.0);
+                *radius = ((10.0 + w * 1.2) * s).clamp(12.0 * s, 28.0 * s);
                 true
             }
             AnnotationKind::Text { .. }
@@ -664,6 +758,27 @@ impl AnnotationItem {
 
     pub fn is_scalable(&self) -> bool {
         !matches!(self.kind, AnnotationKind::EraserStroke { .. })
+    }
+
+    /// Returns `true` when this draft mark has non-degenerate geometry worth committing.
+    pub fn is_meaningful_draft(&self) -> bool {
+        match &self.kind {
+            AnnotationKind::Rect { rect, .. }
+            | AnnotationKind::Ellipse { rect, .. }
+            | AnnotationKind::Mosaic { rect, .. }
+            | AnnotationKind::Blur { rect, .. }
+            | AnnotationKind::Spotlight { rect, .. } => rect.width >= 2.0 || rect.height >= 2.0,
+            AnnotationKind::Arrow { start, end, .. }
+            | AnnotationKind::NumberedArrow { start, end, .. } => {
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                dx * dx + dy * dy >= 9.0
+            }
+            AnnotationKind::Freehand { points, .. }
+            | AnnotationKind::MosaicStroke { points, .. }
+            | AnnotationKind::EraserStroke { points, .. } => !points.is_empty(),
+            AnnotationKind::Text { .. } | AnnotationKind::CounterBubble { .. } => true,
+        }
     }
 
     pub fn scale_arrow(&mut self, factor: f32) -> bool {
@@ -802,6 +917,16 @@ impl AnnotationItem {
     /// Hit-tests this annotation with padding scaled for HiDPI displays (fallback pass includes
     /// hollow `Rect` / `Ellipse` interiors).
     pub fn hit_test_with_scale(&self, p: AnnotationPoint, scale: f32) -> bool {
+        self.hit_test_with_scale_in_canvas(p, scale, None)
+    }
+
+    /// Same as [`Self::hit_test_with_scale`], clamping `NumberedArrow` badges into `canvas_size`.
+    pub fn hit_test_with_scale_in_canvas(
+        &self,
+        p: AnnotationPoint,
+        scale: f32,
+        canvas_size: Option<(f32, f32)>,
+    ) -> bool {
         let pad = 8.0 * safe_hit_scale(scale);
         match &self.kind {
             AnnotationKind::Rect { rect, .. }
@@ -809,13 +934,24 @@ impl AnnotationItem {
             | AnnotationKind::Mosaic { rect, .. }
             | AnnotationKind::Blur { rect, .. }
             | AnnotationKind::Spotlight { rect, .. } => rect.contains_with_padding(p, pad),
-            _ => self.hit_test_precise_with_scale(p, scale),
+            _ => self.hit_test_precise_with_scale_in_canvas(p, scale, canvas_size),
         }
     }
 
     /// Precise HiDPI-aware hit-test: hollow `Rect` / `Ellipse` match only near their borders so
     /// annotations nested inside them stay directly selectable.
     pub fn hit_test_precise_with_scale(&self, p: AnnotationPoint, scale: f32) -> bool {
+        self.hit_test_precise_with_scale_in_canvas(p, scale, None)
+    }
+
+    /// Same as [`Self::hit_test_precise_with_scale`], clamping `NumberedArrow` badges into
+    /// `canvas_size` so edge-adjacent step marks stay selectable at their painted centers.
+    pub fn hit_test_precise_with_scale_in_canvas(
+        &self,
+        p: AnnotationPoint,
+        scale: f32,
+        canvas_size: Option<(f32, f32)>,
+    ) -> bool {
         let safe_scale = safe_hit_scale(scale);
         let pad = 8.0 * safe_scale;
         match &self.kind {
@@ -880,7 +1016,13 @@ impl AnnotationItem {
             } => {
                 let on_arrow =
                     hit_test_arrow_body(p, *start, *end, *stroke_width, *tapered, pad, safe_scale);
-                let badge = numbered_arrow_badge_center(*start, *end, *badge_radius);
+                let raw = numbered_arrow_badge_center(*start, *end, *badge_radius);
+                let badge = match canvas_size {
+                    Some((cw, ch)) => {
+                        clamp_badge_center_to_canvas(raw, badge_radius.max(10.0), cw, ch)
+                    }
+                    None => raw,
+                };
                 let dx = p.x - badge.x;
                 let dy = p.y - badge.y;
                 let on_badge = dx * dx + dy * dy <= (badge_radius.max(10.0) + pad).powi(2);

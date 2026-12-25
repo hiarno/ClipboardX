@@ -806,3 +806,91 @@ fn headless_screenshot_initial_cursor_snaps_and_ax_enrichment_refines_first_fram
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_primary_c_copies_and_digit_keys_switch_tools(cx: &mut TestAppContext) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_cmd_c_and_digits");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(960, 600, 1.0);
+    let snap_rect = SelectionRect::new(100, 80, 640, 320);
+    let window_rects = vec![ScreenWindowRect {
+        window_id: 41,
+        owner_app: Some("TestApp".to_owned()),
+        bounds: snap_rect.to_screen_rect(),
+        z_order: 0,
+    }];
+    let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&outcomes);
+    let win = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            runtime,
+            frame,
+            window_rects,
+            Rc::new(move |out| sink.borrow_mut().push(out)),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+    vcx.simulate_mouse_move(point(px(220.0), px(160.0)), None, Modifiers::none());
+    vcx.simulate_click(point(px(220.0), px(160.0)), Modifiers::none());
+    vcx.run_until_parked();
+
+    for (key, expected) in [
+        ("1", AnnotationTool::Rect),
+        ("2", AnnotationTool::NumberedArrow),
+        ("3", AnnotationTool::Pen),
+        ("4", AnnotationTool::Highlighter),
+        ("5", AnnotationTool::MosaicBrush),
+        ("6", AnnotationTool::Text),
+        ("7", AnnotationTool::Eraser),
+    ] {
+        vcx.simulate_keystrokes(key);
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read_entity(&view, |v, _| v.active_tool()),
+            expected,
+            "digit `{key}` must switch active screenshot tool"
+        );
+    }
+
+    let copy_chord = if crate::platform_bridge::primary_modifier_is_command() {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    vcx.simulate_keystrokes(copy_chord);
+    vcx.run_until_parked();
+    assert!(matches!(
+        outcomes.borrow().as_slice(),
+        [ScreenshotOutcome::Commit {
+            action: cbx_model::ScreenshotAction::Copy,
+            ..
+        }]
+    ));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[test]
+fn screenshot_wide_subbar_and_top_edge_text_handle_stay_within_bounds() {
+    let arrow_w = crate::shell::screenshot::toolbar::estimate_subbar_width(AnnotationTool::Arrow);
+    let sub_x = crate::shell::screenshot::toolbar::compute_subbar_x(700.0, arrow_w, 900.0);
+    assert!(
+        sub_x >= 8.0 && sub_x + arrow_w <= 900.0 - 8.0 + 0.01,
+        "arrow subbar must clamp cleanly inside right display edge, got x={sub_x} w={arrow_w}"
+    );
+    assert!(crate::shell::screenshot::overlay_render::should_place_text_drag_handle_below(4.0));
+    assert!(!crate::shell::screenshot::overlay_render::should_place_text_drag_handle_below(40.0));
+}

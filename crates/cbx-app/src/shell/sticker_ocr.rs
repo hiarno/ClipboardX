@@ -15,8 +15,8 @@ use cbx_platform_shared::screenshot_ops::encode_bgra_to_png_bytes;
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, div, hsla, px,
-    rgb,
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Window, div,
+    hsla, px, rgb,
 };
 
 use crate::platform_bridge::primary_modifier_is_command;
@@ -89,7 +89,11 @@ pub(crate) fn extract_first_http_url(blocks: &[OcrTextBlock], full_text: &str) -
 
 impl PinStickerView {
     /// Toggles the on-sticker OCR & QR text selection overlay (`O` key or context menu).
-    pub(super) fn toggle_sticker_ocr_overlay(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn toggle_sticker_ocr_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.payload.item.summary.kind != ClipKind::Image {
             return;
         }
@@ -99,10 +103,17 @@ impl PinStickerView {
             return;
         }
         if self.editing_annotations {
-            self.editing_annotations = false;
-            self.annotation_dragging = false;
+            if self.editing_text_id.is_some() {
+                self.finish_sticker_text_editing(window, cx);
+            }
+            if self.annotations.items.is_empty() {
+                self.exit_annotation_editor_discarding(window, cx);
+            } else {
+                self.set_hud_toast(t!("pin.esc_discard_hint").into_owned(), cx);
+                return;
+            }
         }
-        self.context_menu_pos = None;
+        self.close_context_menu(cx);
         self.ocr_overlay.active = true;
 
         if self.ocr_overlay.selection.has_blocks() {

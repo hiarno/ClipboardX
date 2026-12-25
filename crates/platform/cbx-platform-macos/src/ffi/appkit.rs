@@ -2,6 +2,7 @@
 //! `NSScreen` coordinate mapping, and `NSPasteboard` / `NSBitmapImageRep` FFI helpers.
 
 use std::ffi::c_void;
+use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,11 +21,12 @@ use cbx_platform_shared::{sound_cue_wav_bytes, try_acquire_global_audio_cue_slot
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
-    AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
-    msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0, msg_point0, msg_ptr0,
-    msg_ptr1_ptr, msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0,
-    msg_void1_bool, msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_size,
-    msg_void1_usize, rust_to_nsstring, sel, slice_to_nsdata,
+    AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
+    msg_bool1_isize, msg_bool1_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size,
+    msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_ptr1_ptr,
+    msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0, msg_void1_bool,
+    msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize,
+    rust_to_nsstring, sel, slice_to_nsdata,
 };
 pub(crate) use super::pasteboard::{
     MacosPasteboardReadResult, clear_general_pasteboard, convert_tiff_to_png_with_dims,
@@ -1251,6 +1253,114 @@ pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
             SoundCue::PasteDispatched => 2,
         };
         dispatch_main_async(tag as *mut c_void, play_sound_cue_trampoline);
+    }
+}
+
+const NS_EVENT_TYPE_LEFT_MOUSE_DOWN: usize = 1;
+const NS_EVENT_TYPE_LEFT_MOUSE_UP: usize = 2;
+const NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED: usize = 6;
+const NS_EVENT_MASK_SAFE_WINDOW_DRAG: usize =
+    (1 << NS_EVENT_TYPE_LEFT_MOUSE_UP) | (1 << NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED);
+const SAFE_WINDOW_DRAG_POLL_SECS: f64 = 0.016;
+
+/// Schedules a crash-free native drag of `win` onto the AppKit main queue, fully outside GPUI's
+/// non-reentrant `parking_lot::Mutex`.
+pub(crate) fn dispatch_safe_nswindow_drag(win: *mut c_void) {
+    if win.is_null() {
+        return;
+    }
+    dispatch_main_async(win, run_safe_nswindow_drag_trampoline);
+}
+
+unsafe extern "C" fn run_safe_nswindow_drag_trampoline(win: *mut c_void) {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Runs on `_dispatch_main_q` after GPUI released its `App` borrow. Validates the live
+    // visible `NSWindow*`, primary mouse button, and `[NSApp currentEvent]` before calling
+    // `performWindowDragWithEvent:`; otherwise tracks mouse deltas with `setFrameOrigin:`.
+    unsafe {
+        if win.is_null() || !is_nswindow_live(win) || !msg_bool0(win, sel(c"isVisible")) {
+            return;
+        }
+        let ns_event_cls = cls(c"NSEvent");
+        if (msg_usize0(ns_event_cls, sel(c"pressedMouseButtons")) & 1) == 0 {
+            return;
+        }
+        let app = shared_application();
+        let event = if app.is_null() {
+            null_mut()
+        } else {
+            msg_ptr0(app, sel(c"currentEvent"))
+        };
+        let win_num_sel = sel(c"windowNumber");
+        let target_win_num = msg_isize0(win, win_num_sel);
+        if !event.is_null()
+            && msg_usize0(event, sel(c"type")) == NS_EVENT_TYPE_LEFT_MOUSE_DOWN
+            && target_win_num > 0
+            && msg_isize0(event, win_num_sel) == target_win_num
+        {
+            msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
+            return;
+        }
+        run_safe_manual_nswindow_drag(win, app, ns_event_cls);
+    }
+}
+
+unsafe fn run_safe_manual_nswindow_drag(
+    win: *mut c_void,
+    app: *mut c_void,
+    ns_event_cls: *mut c_void,
+) {
+    // SAFETY: Caller already verified `win` is a live visible `NSWindow*` on the main thread.
+    // The tracking loop only messages that window and `[NSEvent mouseLocation]` until mouse-up.
+    unsafe {
+        let tracking_mode = NSEventTrackingRunLoopMode;
+        if app.is_null() || tracking_mode.is_null() {
+            return;
+        }
+        let start_frame = msg_rect0(win, sel(c"frame"));
+        let start_mouse = msg_point0(ns_event_cls, sel(c"mouseLocation"));
+        let ns_date_cls = cls(c"NSDate");
+        let date_sel = sel(c"dateWithTimeIntervalSinceNow:");
+        let mouse_loc_sel = sel(c"mouseLocation");
+        let event_type_sel = sel(c"type");
+        let pressed_sel = sel(c"pressedMouseButtons");
+        let origin_sel = sel(c"setFrameOrigin:");
+        loop {
+            let _iter_pool = AutoreleasePool::new();
+            if !is_nswindow_live(win) {
+                break;
+            }
+            if (msg_usize0(ns_event_cls, pressed_sel) & 1) == 0 {
+                break;
+            }
+            let deadline = msg_ptr1_f64(ns_date_cls, date_sel, SAFE_WINDOW_DRAG_POLL_SECS);
+            let event = msg_next_event_matching_mask(
+                app,
+                NS_EVENT_MASK_SAFE_WINDOW_DRAG,
+                deadline,
+                tracking_mode,
+                true,
+            );
+            if !event.is_null() && msg_usize0(event, event_type_sel) == NS_EVENT_TYPE_LEFT_MOUSE_UP
+            {
+                break;
+            }
+            let cur = msg_point0(ns_event_cls, mouse_loc_sel);
+            if start_mouse.x.is_finite()
+                && start_mouse.y.is_finite()
+                && cur.x.is_finite()
+                && cur.y.is_finite()
+            {
+                msg_void1_point(
+                    win,
+                    origin_sel,
+                    CgPoint {
+                        x: start_frame.origin.x + (cur.x - start_mouse.x),
+                        y: start_frame.origin.y + (cur.y - start_mouse.y),
+                    },
+                );
+            }
+        }
     }
 }
 
