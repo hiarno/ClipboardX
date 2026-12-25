@@ -397,6 +397,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
         336.0,
         440.0,
         None,
+        None,
         2.0,
         None,
     );
@@ -414,6 +415,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
         None,
         336.0,
         440.0,
+        None,
         None,
         2.0,
         None,

@@ -75,75 +75,24 @@ pub const fn effective_macos_popup_capture_exclusion(
 /// Filters degenerate or whole-container Accessibility `AXBoundsForRange` rectangles so only
 /// genuine text insertion carets are accepted.
 pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
-    width_pts.is_finite()
-        && height_pts.is_finite()
-        && height_pts > 0.0
-        && height_pts <= 400.0
-        && (0.0..=200.0).contains(&width_pts)
+    cbx_platform_shared::is_valid_caret_size_pts(width_pts, height_pts)
 }
 
 /// Filters fallback `AXFocusedUIElement` frame rectangles (for Electron/Web/WeChat/custom text
 /// fields that omit `AXBoundsForRange` or expose a multi-line compose area) so chat/form input
-/// boxes up to `320pt` tall are accepted while giant full-window editors are rejected.
+/// boxes up to `360pt` tall are accepted while giant full-window editors are rejected.
 pub fn is_valid_ax_input_fallback_size(width_pts: f64, height_pts: f64) -> bool {
-    width_pts.is_finite()
-        && height_pts.is_finite()
-        && width_pts > 0.0
-        && width_pts <= 2000.0
-        && (8.0..=320.0).contains(&height_pts)
+    cbx_platform_shared::is_valid_input_box_size_pts(width_pts, height_pts)
 }
 
 /// Resolves the best Accessibility avoidance rectangle `(x, y, width, height)` in global top-left
 /// logical points from an optional `AXBoundsForRange` caret rect and the enclosing focused
 /// element's `AXPosition`/`AXSize` rect.
-///
-/// - Rejects bogus `AXBoundsForRange` origins (such as `(0, 0)` returned by Qt/Electron/WeChat
-///   when a range is empty) that fall outside the focused element.
-/// - When the caret sits inside a compact/chat input box (`is_valid_ax_input_fallback_size`),
-///   returns the union of both rects so the clipboard popup avoids covering the entire input box
-///   rather than only the 2px text cursor.
-/// - When the caret sits inside a large full-window editor (`height > 320pt`), keeps the exact
-///   caret rect so the popup opens beside the active editing line.
 pub fn resolve_ax_avoidance_rect_pts(
     caret: Option<(f64, f64, f64, f64)>,
     element: Option<(f64, f64, f64, f64)>,
 ) -> Option<(f64, f64, f64, f64)> {
-    let valid_caret = caret
-        .filter(|&(x, y, w, h)| x.is_finite() && y.is_finite() && is_valid_ax_caret_size(w, h));
-    let valid_elem = element.filter(|&(x, y, w, h)| {
-        x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
-    });
-    let compact_elem = valid_elem.filter(|&(_, _, w, h)| is_valid_ax_input_fallback_size(w, h));
-
-    match (valid_caret, valid_elem) {
-        (Some((cx, cy, cw, ch)), Some((ex, ey, ew, eh))) => {
-            let tol = 32.0;
-            let caret_near_elem = cx + cw >= ex - tol
-                && cx <= ex + ew + tol
-                && cy + ch >= ey - tol
-                && cy <= ey + eh + tol;
-            if !caret_near_elem {
-                return compact_elem;
-            }
-            if let Some((bx, by, bw, bh)) = compact_elem {
-                let left = cx.min(bx);
-                let top = cy.min(by);
-                let right = (cx + cw).max(bx + bw);
-                let bottom = (cy + ch).max(by + bh);
-                Some((left, top, right - left, bottom - top))
-            } else {
-                Some((cx, cy, cw, ch))
-            }
-        }
-        (Some((cx, cy, cw, ch)), None) => {
-            if cx.abs() < 0.5 && cy.abs() < 0.5 && cw <= 2.0 {
-                None
-            } else {
-                Some((cx, cy, cw, ch))
-            }
-        }
-        (None, _) => compact_elem,
-    }
+    cbx_platform_shared::resolve_input_box_avoidance_rect_pts(caret, element, None)
 }
 
 static COMPANION_UI_PID: AtomicI32 = AtomicI32::new(0);
@@ -270,9 +219,8 @@ mod macos_impl {
     use super::{
         COMPANION_UI_PID, MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
         compute_hover_popup_outer_frame_phys, current_companion_ui_pid, is_clipboardx_family_pid,
-        is_macos_target_ready_for_paste_with_companion, is_valid_ax_caret_size,
-        macos_popup_uses_native_window_shadow, popup_collection_behavior,
-        resolve_ax_avoidance_rect_pts, validate_macos_restore_outcome,
+        is_macos_target_ready_for_paste_with_companion, macos_popup_uses_native_window_shadow,
+        popup_collection_behavior, validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
         NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
@@ -288,13 +236,13 @@ mod macos_impl {
         unbind_role_handle, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
-        AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
-        AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid,
-        CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFDictionaryGetValue,
-        CFGetTypeID, CGWindowListCopyWindowInfo, CfGuard, K_AX_VALUE_TYPE_CGPOINT,
-        K_AX_VALUE_TYPE_CGRECT, K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementCreateSystemWide,
+        AXUIElementGetPid, CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID,
+        CFDictionaryGetValue, CFGetTypeID, CGWindowListCopyWindowInfo, CfGuard,
+        K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
         K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ax_value_get_value, cf_boolean_get_value, cf_str,
         cfnumber_to_i32, cfstring_to_rust, cg_rect_make_with_dict, is_accessibility_trusted,
+        query_focused_ax_caret_and_input_rects_pts,
     };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_ptr, msg_bool1_usize,
@@ -702,124 +650,25 @@ mod macos_impl {
         }
 
         fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
-            if !is_accessibility_trusted() {
-                return None;
-            }
-            let attr_focused = cf_str("AXFocusedUIElement")?;
-            let attr_range = cf_str("AXSelectedTextRange")?;
-            let attr_bounds = cf_str("AXBoundsForRange")?;
-            let attr_pos = cf_str("AXPosition")?;
-            let attr_size = cf_str("AXSize")?;
-
-            // SAFETY: Queries the system-wide focused AX element's caret bounds (falling back to
-            // the focused input element's frame for compact inputs when `AXBoundsForRange` is
-            // unavailable); every returned CoreFoundation object is owned and released via `CfGuard`.
-            let rect = unsafe {
-                let sys = AXUIElementCreateSystemWide();
-                let sys_guard = CfGuard::from_owned(sys.cast())?;
-
-                let mut focused: *mut c_void = null_mut();
-                if AXUIElementCopyAttributeValue(
-                    sys_guard.as_ptr().cast_mut(),
-                    attr_focused.as_ptr(),
-                    &mut focused,
-                ) != 0
-                {
-                    return None;
-                }
-                let focused_guard = CfGuard::from_owned(focused.cast())?;
-
-                let mut caret_rect: Option<CgRect> = None;
-                let mut range_val: *mut c_void = null_mut();
-                if AXUIElementCopyAttributeValue(
-                    focused_guard.as_ptr().cast_mut(),
-                    attr_range.as_ptr(),
-                    &mut range_val,
-                ) == 0
-                    && let Some(range_guard) = CfGuard::from_owned(range_val.cast())
-                {
-                    let mut bounds_val: *mut c_void = null_mut();
-                    if AXUIElementCopyParameterizedAttributeValue(
-                        focused_guard.as_ptr().cast_mut(),
-                        attr_bounds.as_ptr(),
-                        range_guard.as_ptr(),
-                        &mut bounds_val,
-                    ) == 0
-                        && let Some(bounds_guard) = CfGuard::from_owned(bounds_val.cast())
-                    {
-                        let mut candidate = CgRect::default();
-                        if ax_value_get_value(
-                            bounds_guard.as_ptr(),
-                            K_AX_VALUE_TYPE_CGRECT,
-                            (&mut candidate as *mut CgRect).cast(),
-                        ) && is_valid_ax_caret_size(candidate.size.width, candidate.size.height)
-                        {
-                            caret_rect = Some(candidate);
-                        }
-                    }
-                }
-
-                let mut elem_rect: Option<(f64, f64, f64, f64)> = None;
-                let mut pos_raw: *mut c_void = null_mut();
-                let mut size_raw: *mut c_void = null_mut();
-                if AXUIElementCopyAttributeValue(
-                    focused_guard.as_ptr().cast_mut(),
-                    attr_pos.as_ptr(),
-                    &mut pos_raw,
-                ) == 0
-                    && AXUIElementCopyAttributeValue(
-                        focused_guard.as_ptr().cast_mut(),
-                        attr_size.as_ptr(),
-                        &mut size_raw,
-                    ) == 0
-                    && let (Some(pos_guard), Some(size_guard)) = (
-                        CfGuard::from_owned(pos_raw.cast()),
-                        CfGuard::from_owned(size_raw.cast()),
-                    )
-                {
-                    let mut pos = CgPoint::default();
-                    let mut size = CgSize::default();
-                    if ax_value_get_value(
-                        pos_guard.as_ptr(),
-                        K_AX_VALUE_TYPE_CGPOINT,
-                        (&mut pos as *mut CgPoint).cast(),
-                    ) && ax_value_get_value(
-                        size_guard.as_ptr(),
-                        K_AX_VALUE_TYPE_CGSIZE,
-                        (&mut size as *mut CgSize).cast(),
-                    ) {
-                        elem_rect = Some((pos.x, pos.y, size.width, size.height));
-                    }
-                } else {
-                    let _ = CfGuard::from_owned(pos_raw.cast());
-                    let _ = CfGuard::from_owned(size_raw.cast());
-                }
-
-                let caret_tuple =
-                    caret_rect.map(|r| (r.origin.x, r.origin.y, r.size.width, r.size.height));
-                let (rx, ry, rw, rh) = resolve_ax_avoidance_rect_pts(caret_tuple, elem_rect)?;
-                CgRect {
-                    origin: CgPoint { x: rx, y: ry },
-                    size: CgSize {
-                        width: rw,
-                        height: rh,
-                    },
-                }
-            };
+            let (caret_pts, elem_pts, container_pts) = query_focused_ax_caret_and_input_rects_pts(
+                std::process::id() as i32,
+                current_companion_ui_pid(),
+                frontmost_application_pid(),
+            )?;
+            let (rx, ry, rw, rh) = cbx_platform_shared::resolve_input_box_avoidance_rect_pts(
+                caret_pts,
+                elem_pts,
+                container_pts,
+            )?;
 
             let (_, space) = snapshot_display_space();
             space
-                .top_left_float_rect_to_phys(
-                    rect.origin.x,
-                    rect.origin.y,
-                    rect.size.width.max(1.0),
-                    rect.size.height,
-                )
+                .top_left_float_rect_to_phys(rx, ry, rw.max(1.0), rh)
                 .or_else(|| {
-                    let l = rect.origin.x.round() as i32;
-                    let t = rect.origin.y.round() as i32;
-                    let w = rect.size.width.max(1.0).round() as i32;
-                    let h = rect.size.height.max(1.0).round() as i32;
+                    let l = rx.round() as i32;
+                    let t = ry.round() as i32;
+                    let w = rw.max(1.0).round() as i32;
+                    let h = rh.max(1.0).round() as i32;
                     Some((l, t, l + w, t + h))
                 })
         }

@@ -25,17 +25,30 @@ fn candidate_score(
     (overlap, dist)
 }
 
+fn candidate_score_with_margin(
+    origin: (i32, i32),
+    pw: i64,
+    ph: i64,
+    avoid_box: (i64, i64, i64, i64),
+    margin_bounds: (i32, i32, i32, i32),
+) -> (i64, u8, i64) {
+    let (overlap, dist) = candidate_score(origin, pw, ph, avoid_box);
+    let (cmin_x, cmax_x, cmin_y, cmax_y) = margin_bounds;
+    let outside_margin =
+        origin.0 < cmin_x || origin.0 > cmax_x || origin.1 < cmin_y || origin.1 > cmax_y;
+    (overlap, u8::from(outside_margin), dist)
+}
+
 /// Resolves a non-occluding popup origin near `caret_rect` (caret or full compact input box)
 /// inside `cwork`.
 ///
 /// Placement priority:
-/// 1. Below `caret_rect` (`cb + gap`) when it fits inside the work area.
-/// 2. Above `caret_rect` (`ct - gap - phys_h`) when it fits inside the work area.
-/// 3. To the right of `caret_rect` (`cr + gap`) when neither below nor above fits vertically.
-/// 4. To the left of `caret_rect` (`cl - gap - phys_w`).
-/// 5. Tight-display fallback: evaluates the 4 clamped cardinal positions plus all 4 work-area
-///    corners, picking minimum overlap area with `caret_rect` (preferring `0`) and breaking ties
-///    by proximity to the input center.
+/// 1. Below `avoid_box` (`avoid_box.3 + gap`) when it fits inside the work area without overlap.
+/// 2. Above `avoid_box` (`avoid_box.1 - gap - phys_h`) when it fits without overlap.
+/// 3. To the right of `avoid_box` (`avoid_box.2 + gap`) when neither below nor above fits vertically.
+/// 4. To the left of `avoid_box` (`avoid_box.0 - gap - phys_w`).
+/// 5. Tight-display fallback: evaluates margin-inset and edge-flush cardinal positions plus all 4
+///    corners, strictly preferring zero overlap, then margin clearance, then proximity.
 pub(crate) fn resolve_caret_popup_origin(
     caret_rect: (i32, i32, i32, i32),
     phys_w: i32,
@@ -47,57 +60,93 @@ pub(crate) fn resolve_caret_popup_origin(
     let (cwl, cwt, cwr, cwb) = cwork;
     let (cmin_x, cmax_x) = work_span_bounds(cwl, cwr, phys_w, margin);
     let (cmin_y, cmax_y) = work_span_bounds(cwt, cwb, phys_h, margin);
-    let gap = (margin.max(0) / 2).clamp(6, 14);
+    let (edge_min_x, edge_max_x) = work_span_bounds(cwl, cwr, phys_w, 0);
+    let (edge_min_y, edge_max_y) = work_span_bounds(cwt, cwb, phys_h, 0);
+    let gap = margin.max(8);
     let eff_m = i64::from(margin.max(0));
     let pw = i64::from(phys_w.max(0));
     let ph = i64::from(phys_h.max(0));
 
+    let caret_w = i64::from(cr.saturating_sub(cl).max(1));
+    let caret_h = i64::from(cb.saturating_sub(ct).max(1));
+    let is_bare_caret =
+        caret_w <= i64::from(margin.max(8)) && caret_h <= i64::from(margin.max(8)) * 4;
+    let v_pad = if is_bare_caret {
+        (caret_h / 2).clamp(i64::from(gap) / 2, i64::from(gap))
+    } else {
+        0
+    };
+    let avoid_box = (
+        i64::from(cl),
+        i64::from(ct) - v_pad,
+        i64::from(cr.max(cl.saturating_add(1))),
+        i64::from(cb.max(ct.saturating_add(1))) + v_pad,
+    );
+    let is_clear = |(x, y): (i32, i32)| {
+        rect_overlap_area(
+            (
+                i64::from(x),
+                i64::from(y),
+                i64::from(x) + pw,
+                i64::from(y) + ph,
+            ),
+            avoid_box,
+        ) == 0
+    };
+
     let x_aligned = cl.clamp(cmin_x, cmax_x);
-    let below_y = i64::from(cb) + i64::from(gap);
+    let below_y = avoid_box.3 + i64::from(gap);
     if below_y + ph <= i64::from(cwb) - eff_m {
-        return (
+        let cand = (
             x_aligned,
             below_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
         );
+        if is_clear(cand) {
+            return cand;
+        }
     }
 
-    let above_y = i64::from(ct) - i64::from(gap) - ph;
+    let above_y = avoid_box.1 - i64::from(gap) - ph;
     if above_y >= i64::from(cwt) + eff_m {
-        return (
+        let cand = (
             x_aligned,
             above_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32,
         );
+        if is_clear(cand) {
+            return cand;
+        }
     }
 
-    let caret_mid_y = i64::from(ct) + (i64::from(cb) - i64::from(ct)) / 2;
+    let caret_mid_y = avoid_box.1 + (avoid_box.3 - avoid_box.1) / 2;
     let side_y = (caret_mid_y - ph / 2).clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32;
 
-    let right_x = i64::from(cr) + i64::from(gap);
+    let right_x = avoid_box.2 + i64::from(gap);
     if right_x + pw <= i64::from(cwr) - eff_m {
-        return (
+        let cand = (
             right_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
             side_y,
         );
+        if is_clear(cand) {
+            return cand;
+        }
     }
 
-    let left_x = i64::from(cl) - i64::from(gap) - pw;
+    let left_x = avoid_box.0 - i64::from(gap) - pw;
     if left_x >= i64::from(cwl) + eff_m {
-        return (
+        let cand = (
             left_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32,
             side_y,
         );
+        if is_clear(cand) {
+            return cand;
+        }
     }
 
-    let avoid_box = (
-        i64::from(cl),
-        i64::from(ct),
-        i64::from(cr.max(cl.saturating_add(1))),
-        i64::from(cb.max(ct.saturating_add(1))),
-    );
     let clamped_below_y = below_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32;
     let clamped_above_y = above_y.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32;
     let clamped_right_x = right_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32;
     let clamped_left_x = left_x.clamp(i64::from(cmin_x), i64::from(cmax_x)) as i32;
+    let margin_bounds = (cmin_x, cmax_x, cmin_y, cmax_y);
 
     let candidates = [
         (x_aligned, clamped_below_y),
@@ -108,11 +157,19 @@ pub(crate) fn resolve_caret_popup_origin(
         (cmax_x, cmin_y),
         (cmin_x, cmax_y),
         (cmax_x, cmax_y),
+        (x_aligned, edge_max_y),
+        (x_aligned, edge_min_y),
+        (edge_max_x, side_y),
+        (edge_min_x, side_y),
+        (edge_min_x, edge_min_y),
+        (edge_max_x, edge_min_y),
+        (edge_min_x, edge_max_y),
+        (edge_max_x, edge_max_y),
     ];
 
     candidates
         .into_iter()
-        .min_by_key(|&cand| candidate_score(cand, pw, ph, avoid_box))
+        .min_by_key(|&cand| candidate_score_with_margin(cand, pw, ph, avoid_box, margin_bounds))
         .unwrap_or(candidates[0])
 }
 
@@ -129,7 +186,7 @@ pub(crate) fn resolve_cursor_popup_origin(
     let (wl, wt, wr, wb) = work;
     let (min_x, max_x) = work_span_bounds(wl, wr, phys_w, margin);
     let (min_y, max_y) = work_span_bounds(wt, wb, phys_h, margin);
-    let offset = margin.clamp(8, 18) + 6;
+    let offset = margin.max(10) + (margin.max(10) / 2);
     let eff_m = i64::from(margin.max(0));
     let pw = i64::from(phys_w.max(0));
     let ph = i64::from(phys_h.max(0));
@@ -144,23 +201,24 @@ pub(crate) fn resolve_cursor_popup_origin(
     let fits_below = below_y + ph <= i64::from(wb) - eff_m;
     let fits_above = above_y >= i64::from(wt) + eff_m;
 
-    if (fits_right || fits_left) || (fits_below || fits_above) {
+    if fits_below || fits_above {
         let x = if fits_right {
             right_x
         } else if fits_left {
             left_x
         } else {
-            right_x
+            i64::from(cx)
         }
         .clamp(i64::from(min_x), i64::from(max_x)) as i32;
-        let y = if fits_below {
-            below_y
-        } else if fits_above {
-            above_y
-        } else {
-            below_y
-        }
-        .clamp(i64::from(min_y), i64::from(max_y)) as i32;
+        let y = if fits_below { below_y } else { above_y }.clamp(i64::from(min_y), i64::from(max_y))
+            as i32;
+        return (x, y);
+    }
+
+    if fits_right || fits_left {
+        let x = if fits_right { right_x } else { left_x }.clamp(i64::from(min_x), i64::from(max_x))
+            as i32;
+        let y = (i64::from(cy) - ph / 2).clamp(i64::from(min_y), i64::from(max_y)) as i32;
         return (x, y);
     }
 
@@ -264,5 +322,42 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn hidpi_gap_bare_caret_padding_edge_fallback_and_cursor_centering() {
+        // 2x Retina DPI (margin = 24): visual gap stays 24px (12pt), not clamped to 12px.
+        let work_2x = (0, 0, 2880, 1800);
+        let input_2x = (400, 1400, 1600, 1640);
+        let (_, above_2x_y) = resolve_caret_popup_origin(input_2x, 720, 880, work_2x, 24);
+        assert_eq!(above_2x_y, 1400 - 24 - 880);
+
+        // Bare 2x20pt caret inside a 44pt single-line input box clears vertical padding below/above.
+        let work = (0, 0, 1440, 900);
+        let bare_top = (300, 112, 302, 132);
+        let (_, below_y) = resolve_caret_popup_origin(bare_top, 360, 420, work, 12);
+        assert!(below_y >= 132 + 10 + 12);
+        let bare_bot = (300, 768, 302, 788);
+        let (_, above_y) = resolve_caret_popup_origin(bare_bot, 360, 420, work, 12);
+        assert!(above_y + 420 <= 768 - 10 - 12);
+
+        // Tight display where `below` is 4px shy of `margin`: edge-flush zero-overlap wins.
+        let tight_work = (0, 0, 800, 900);
+        let mid_input = (100, 380, 700, 460);
+        let (_, tight_y) = resolve_caret_popup_origin(mid_input, 400, 436, tight_work, 12);
+        assert_eq!(
+            rect_overlap_area(
+                (100, i64::from(tight_y), 500, i64::from(tight_y) + 436),
+                (100, 380, 700, 460),
+            ),
+            0
+        );
+
+        // Cursor popup on tight vertical display centers `y` around cursor when docked horizontally.
+        let (cx_pos, cy_pos) = resolve_cursor_popup_origin((300, 450), 360, 860, work, 12);
+        assert_eq!(cx_pos, 300 + 18);
+        assert_eq!(cy_pos, 450 - 430);
+        let (cx_2x, _) = resolve_cursor_popup_origin((600, 900), 720, 880, work_2x, 24);
+        assert_eq!(cx_2x, 600 + 36);
     }
 }

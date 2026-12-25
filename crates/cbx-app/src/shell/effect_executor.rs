@@ -186,6 +186,7 @@ pub(super) fn resolve_and_sync_panel_placement(
         desired_logical_w,
         desired_logical_h,
         cursor_override,
+        None,
         fallback_scale,
         primary_logical_size,
     );
@@ -199,11 +200,10 @@ pub(super) fn resolve_and_sync_panel_placement(
     placement
 }
 
-/// Resolves target-monitor-first physical placement across heterogeneous mixed-DPI monitors for
-/// every main-panel invocation path (cold open, hidden resident reuse, and cross-monitor capsule summon).
+/// Resolves target-monitor-first physical placement across mixed-DPI monitors for all summon paths.
 #[expect(
     clippy::too_many_arguments,
-    reason = "popup placement unifies OS display queries, popup mode, cursor-monitor policy, persisted origin, desired logical dimensions, cursor override, and toolkit fallback metrics"
+    reason = "popup placement unifies OS display queries, popup mode, cursor-monitor policy, persisted origin, desired logical dimensions, cursor/caret overrides, and toolkit fallback metrics"
 )]
 pub(super) fn resolve_panel_placement_with_platform(
     platform: &PlatformBundle,
@@ -213,6 +213,7 @@ pub(super) fn resolve_panel_placement_with_platform(
     desired_logical_w: f32,
     desired_logical_h: f32,
     cursor_override: Option<(i32, i32)>,
+    pre_captured_caret: Option<(Option<cbx_model::ScreenRect>, Option<cbx_model::ScreenRect>)>,
     fallback_scale: f32,
     primary_logical_size: Option<(f32, f32)>,
 ) -> ResolvedPopupPlacement {
@@ -222,7 +223,8 @@ pub(super) fn resolve_panel_placement_with_platform(
         .or_else(|| platform.display.cursor_monitor_work_area());
     let fallback_work = platform.display.main_window_monitor_work_area();
     let all_monitors = platform.display.all_monitor_work_areas();
-    let (caret_rect, caret_work) = capture_caret_context(platform, mode);
+    let (caret_rect, caret_work) =
+        pre_captured_caret.unwrap_or_else(|| capture_caret_context(platform, mode));
 
     resolve_popup_physical_placement(
         TargetMonitorInput {

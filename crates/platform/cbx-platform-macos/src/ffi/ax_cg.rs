@@ -12,7 +12,7 @@ use cbx_model::PlatformError;
 use cbx_platform_shared::MACOS_VK_ANSI_V;
 
 use super::appkit;
-use super::objc::CgRect;
+use super::objc::{CgPoint, CgRect, CgSize};
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
@@ -325,6 +325,211 @@ pub(crate) fn cfnumber_to_i32(cf: *const c_void) -> Option<i32> {
 pub(crate) fn is_accessibility_trusted() -> bool {
     // SAFETY: `AXIsProcessTrusted` is a thread-safe read-only ApplicationServices query.
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Queries `(caret_rect_pts, focused_element_rect_pts, compact_container_rect_pts)` from macOS
+/// Accessibility in global top-left logical points, filtering out ClipboardX's own process and
+/// walking up to 3 `AXParent` hops to capture compact scroll/input containers.
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::type_complexity,
+    reason = "returns raw optional caret, focused element, and enclosing container rects in logical points"
+)]
+pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
+    self_pid: i32,
+    companion_pid: Option<i32>,
+    frontmost_pid: Option<i32>,
+) -> Option<(
+    Option<(f64, f64, f64, f64)>,
+    Option<(f64, f64, f64, f64)>,
+    Option<(f64, f64, f64, f64)>,
+)> {
+    const AX_TIMEOUT_SECS: f32 = 0.15;
+    const MAX_PARENT_HOPS: usize = 3;
+
+    if !is_accessibility_trusted() {
+        return None;
+    }
+    let attr_focused = cf_str("AXFocusedUIElement")?;
+    let attr_range = cf_str("AXSelectedTextRange")?;
+    let attr_bounds = cf_str("AXBoundsForRange")?;
+    let attr_marker_range = cf_str("AXSelectedTextMarkerRange")?;
+    let attr_marker_bounds = cf_str("AXBoundsForTextMarkerRange")?;
+    let attr_pos = cf_str("AXPosition")?;
+    let attr_size = cf_str("AXSize")?;
+    let attr_role = cf_str("AXRole")?;
+    let attr_parent = cf_str("AXParent")?;
+
+    let is_own_pid =
+        |pid: i32| pid <= 0 || pid == self_pid || matches!(companion_pid, Some(cp) if cp == pid);
+
+    unsafe fn copy_ax_attr(element: *mut c_void, attr: *const c_void) -> Option<CfGuard> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Caller guarantees `element` and `attr` are valid AX/CF references.
+        let err = unsafe { AXUIElementCopyAttributeValue(element, attr, &mut raw) };
+        // SAFETY: Immediately wrap any returned ref under the Copy Rule so even error paths release.
+        let guard = unsafe { CfGuard::from_owned(raw.cast_const()) };
+        if err == 0 { guard } else { None }
+    }
+
+    unsafe fn copy_ax_bounds_for_range_attr(
+        element: *mut c_void,
+        range_attr: *const c_void,
+        bounds_attr: *const c_void,
+    ) -> Option<(f64, f64, f64, f64)> {
+        // SAFETY: Caller guarantees `element`, `range_attr`, and `bounds_attr` are valid.
+        let range_guard = unsafe { copy_ax_attr(element, range_attr) }?;
+        let mut bounds_raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Parameterized query with owned `range_guard`.
+        let err = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(
+                element,
+                bounds_attr,
+                range_guard.as_ptr(),
+                &mut bounds_raw,
+            )
+        };
+        // SAFETY: Immediately wrap any returned ref under the Copy Rule so even error paths release.
+        let bounds_guard = unsafe { CfGuard::from_owned(bounds_raw.cast_const()) }?;
+        if err != 0 {
+            return None;
+        }
+        let mut candidate = CgRect::default();
+        // SAFETY: `candidate` matches `K_AX_VALUE_TYPE_CGRECT`.
+        let ok = unsafe {
+            ax_value_get_value(
+                bounds_guard.as_ptr(),
+                K_AX_VALUE_TYPE_CGRECT,
+                (&mut candidate as *mut CgRect).cast::<c_void>(),
+            )
+        };
+        if ok
+            && candidate.origin.x.is_finite()
+            && candidate.origin.y.is_finite()
+            && cbx_platform_shared::is_valid_caret_size_pts(
+                candidate.size.width,
+                candidate.size.height,
+            )
+            && !cbx_platform_shared::is_bogus_origin_caret_pts(
+                candidate.origin.x,
+                candidate.origin.y,
+                candidate.size.width,
+            )
+        {
+            Some((
+                candidate.origin.x,
+                candidate.origin.y,
+                candidate.size.width,
+                candidate.size.height,
+            ))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn copy_ax_rect_pts(
+        element: *mut c_void,
+        pos_attr: *const c_void,
+        size_attr: *const c_void,
+    ) -> Option<(f64, f64, f64, f64)> {
+        // SAFETY: Caller guarantees `element`, `pos_attr`, and `size_attr` are valid.
+        let pos_guard = unsafe { copy_ax_attr(element, pos_attr) }?;
+        let size_guard = unsafe { copy_ax_attr(element, size_attr) }?;
+        let mut pos = CgPoint::default();
+        let mut size = CgSize::default();
+        // SAFETY: `pos` and `size` match `K_AX_VALUE_TYPE_CGPOINT` / `K_AX_VALUE_TYPE_CGSIZE`.
+        let ok = unsafe {
+            ax_value_get_value(
+                pos_guard.as_ptr(),
+                K_AX_VALUE_TYPE_CGPOINT,
+                (&mut pos as *mut CgPoint).cast::<c_void>(),
+            ) && ax_value_get_value(
+                size_guard.as_ptr(),
+                K_AX_VALUE_TYPE_CGSIZE,
+                (&mut size as *mut CgSize).cast::<c_void>(),
+            )
+        };
+        if ok {
+            Some((pos.x, pos.y, size.width, size.height))
+        } else {
+            None
+        }
+    }
+
+    // SAFETY: Queries Accessibility attributes with bounded IPC timeouts and wraps every owned
+    // CoreFoundation object in `CfGuard` immediately upon creation.
+    unsafe {
+        let sys_guard = CfGuard::from_owned(AXUIElementCreateSystemWide().cast_const())?;
+        let _ = AXUIElementSetMessagingTimeout(sys_guard.as_ptr().cast_mut(), AX_TIMEOUT_SECS);
+
+        let focused_guard = copy_ax_attr(sys_guard.as_ptr().cast_mut(), attr_focused.as_ptr())
+            .or_else(|| {
+                let fp = frontmost_pid?;
+                if is_own_pid(fp) {
+                    return None;
+                }
+                let app_guard = CfGuard::from_owned(AXUIElementCreateApplication(fp).cast_const())?;
+                let _ =
+                    AXUIElementSetMessagingTimeout(app_guard.as_ptr().cast_mut(), AX_TIMEOUT_SECS);
+                copy_ax_attr(app_guard.as_ptr().cast_mut(), attr_focused.as_ptr())
+            })?;
+
+        let mut focused_pid: i32 = 0;
+        if AXUIElementGetPid(focused_guard.as_ptr(), &mut focused_pid) == 0
+            && is_own_pid(focused_pid)
+        {
+            return None;
+        }
+        let focused_ptr = focused_guard.as_ptr().cast_mut();
+        let _ = AXUIElementSetMessagingTimeout(focused_ptr, AX_TIMEOUT_SECS);
+
+        let caret_rect =
+            copy_ax_bounds_for_range_attr(focused_ptr, attr_range.as_ptr(), attr_bounds.as_ptr())
+                .or_else(|| {
+                    copy_ax_bounds_for_range_attr(
+                        focused_ptr,
+                        attr_marker_range.as_ptr(),
+                        attr_marker_bounds.as_ptr(),
+                    )
+                });
+
+        let elem_rect = copy_ax_rect_pts(focused_ptr, attr_pos.as_ptr(), attr_size.as_ptr());
+
+        let mut container_rect: Option<(f64, f64, f64, f64)> = None;
+        let mut current = copy_ax_attr(focused_ptr, attr_parent.as_ptr());
+        for _ in 0..MAX_PARENT_HOPS {
+            let Some(parent_guard) = current else {
+                break;
+            };
+            let parent_ptr = parent_guard.as_ptr().cast_mut();
+            let _ = AXUIElementSetMessagingTimeout(parent_ptr, AX_TIMEOUT_SECS);
+            let role = copy_ax_attr(parent_ptr, attr_role.as_ptr())
+                .and_then(|role_guard| cfstring_to_rust(role_guard.as_ptr()));
+            if let Some(role_name) = role.as_deref() {
+                if matches!(
+                    role_name,
+                    "AXWindow" | "AXApplication" | "AXWebArea" | "AXSplitGroup" | "AXSheet"
+                ) {
+                    break;
+                }
+                if matches!(
+                    role_name,
+                    "AXScrollArea" | "AXTextField" | "AXSearchField" | "AXComboBox" | "AXTextArea"
+                ) && let Some(rect) =
+                    copy_ax_rect_pts(parent_ptr, attr_pos.as_ptr(), attr_size.as_ptr())
+                    && cbx_platform_shared::is_valid_input_box_size_pts(rect.2, rect.3)
+                {
+                    container_rect = Some(rect);
+                    if role_name == "AXScrollArea" {
+                        break;
+                    }
+                }
+            }
+            current = copy_ax_attr(parent_ptr, attr_parent.as_ptr());
+        }
+
+        Some((caret_rect, elem_rect, container_rect))
+    }
 }
 
 /// Checks macOS Accessibility trust and asks `ApplicationServices` to display the system

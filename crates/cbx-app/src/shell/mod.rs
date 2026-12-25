@@ -66,6 +66,7 @@ use crate::shell::effect_executor::{
     schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
     sync_passive_overlay_for_summon,
 };
+use crate::shell::focus_controller::capture_caret_context;
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::tray_menu::TrayMenuCommand;
@@ -670,6 +671,7 @@ impl ShellController {
             let b = d.bounds();
             (f32::from(b.size.width), f32::from(b.size.height))
         });
+        let pre_open_caret = capture_caret_context(platform.as_ref(), effective_popup_mode);
         let initial_placement = resolve_panel_placement_with_platform(
             platform.as_ref(),
             effective_popup_mode,
@@ -678,6 +680,7 @@ impl ShellController {
             visual_w,
             cfg.effective_window_height(),
             cursor_summon_override,
+            Some(pre_open_caret),
             1.0,
             primary_logical,
         );
@@ -862,6 +865,7 @@ impl ShellController {
                             effective_w,
                             latest_cfg.effective_window_height(),
                             cursor_summon_override,
+                            (post_open_mode == effective_popup_mode).then_some(pre_open_caret),
                             scale,
                             primary_logical,
                         );

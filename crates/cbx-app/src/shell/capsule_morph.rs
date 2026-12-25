@@ -871,6 +871,7 @@ impl AppWorkspaceView {
                 target_w,
                 self.base_height(),
                 None,
+                None,
                 capsule_scale,
                 primary_logical,
             );

@@ -203,6 +203,111 @@ pub fn verify_foreground_active(
     Ok(())
 }
 
+/// Filters degenerate or whole-container caret rectangles so only genuine text insertion
+/// carets are accepted.
+pub fn is_valid_caret_size_pts(width_pts: f64, height_pts: f64) -> bool {
+    width_pts.is_finite()
+        && height_pts.is_finite()
+        && height_pts > 0.0
+        && height_pts <= 400.0
+        && (0.0..=200.0).contains(&width_pts)
+}
+
+/// Filters compact/chat input-box frames (for Electron/Web/WeChat/Edit/RichEdit controls) so
+/// form and compose boxes up to `360pt` tall are accepted while giant full-window editors are
+/// rejected.
+pub fn is_valid_input_box_size_pts(width_pts: f64, height_pts: f64) -> bool {
+    width_pts.is_finite()
+        && height_pts.is_finite()
+        && width_pts > 0.0
+        && width_pts <= 2000.0
+        && (8.0..=360.0).contains(&height_pts)
+}
+
+/// Detects bogus `(0, 0)` thin caret origins emitted by frameworks when a selection range is
+/// empty or unlayouted.
+pub fn is_bogus_origin_caret_pts(x: f64, y: f64, w: f64) -> bool {
+    x.abs() < 0.5 && y.abs() < 0.5 && w <= 2.0
+}
+
+fn is_valid_rect_pts(rect: (f64, f64, f64, f64)) -> bool {
+    let (x, y, w, h) = rect;
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+}
+
+fn rects_near_pts(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64), tol: f64) -> bool {
+    a.0 + a.2 >= b.0 - tol
+        && a.0 <= b.0 + b.2 + tol
+        && a.1 + a.3 >= b.1 - tol
+        && a.1 <= b.1 + b.3 + tol
+}
+
+fn union_rect_pts(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let left = a.0.min(b.0);
+    let top = a.1.min(b.1);
+    let right = (a.0 + a.2).max(b.0 + b.2);
+    let bottom = (a.1 + a.3).max(b.1 + b.3);
+    (left, top, right - left, bottom - top)
+}
+
+/// Resolves the best input-box avoidance rectangle `(x, y, width, height)` in global top-left
+/// logical points from an optional caret rect, the focused element's frame, and an optional
+/// enclosing compact container frame (such as an `AXScrollArea` around a chat compose box).
+///
+/// - Rejects bogus `(0, 0)` thin caret origins unconditionally (even inside maximized web areas).
+/// - Prefers a compact enclosing container so both 1-line text views inside taller compose boxes
+///   and scrolled `> 360pt` text areas clipped inside compact containers avoid occluding the box.
+/// - Preserves the exact caret rect inside large full-window editors (`height > 360pt`).
+pub fn resolve_input_box_avoidance_rect_pts(
+    caret: Option<(f64, f64, f64, f64)>,
+    element: Option<(f64, f64, f64, f64)>,
+    container: Option<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    const TOL: f64 = 32.0;
+
+    let valid_caret = caret.filter(|&(x, y, w, h)| {
+        x.is_finite()
+            && y.is_finite()
+            && is_valid_caret_size_pts(w, h)
+            && !is_bogus_origin_caret_pts(x, y, w)
+    });
+    let valid_elem = element.filter(|&r| is_valid_rect_pts(r));
+    let compact_elem = valid_elem.filter(|&(_, _, w, h)| is_valid_input_box_size_pts(w, h));
+    let compact_container =
+        container.filter(|&r| is_valid_rect_pts(r) && is_valid_input_box_size_pts(r.2, r.3));
+
+    let compact_box = match (compact_container, compact_elem) {
+        (Some(cont), Some(el)) if rects_near_pts(el, cont, TOL) => {
+            let merged = union_rect_pts(el, cont);
+            if merged.3 <= 360.0 {
+                Some(merged)
+            } else {
+                Some(cont)
+            }
+        }
+        (Some(cont), _) => Some(cont),
+        (None, compact) => compact,
+    };
+
+    match (valid_caret, compact_box) {
+        (Some(c), Some(box_rect)) => {
+            let near_box = rects_near_pts(c, box_rect, TOL);
+            let near_elem = valid_elem.is_some_and(|el| rects_near_pts(c, el, TOL));
+            if near_box || near_elem {
+                Some(union_rect_pts(c, box_rect))
+            } else {
+                Some(box_rect)
+            }
+        }
+        (Some(c), None) => match valid_elem {
+            Some(el) if rects_near_pts(c, el, TOL) => Some(c),
+            Some(_) => None,
+            None => Some(c),
+        },
+        (None, compact) => compact,
+    }
+}
+
 /// Restores focus to `target` and verifies foreground activation and elevation safety.
 pub fn restore_and_verify_foreground(
     focus: &dyn WindowFocusBackend,
@@ -294,5 +399,64 @@ mod tests {
             ),
             Err(PlatformError::Window(_))
         ));
+    }
+
+    #[test]
+    fn input_box_avoidance_handles_containers_bogus_origin_and_full_window_editors() {
+        // Compact chat compose box: union caret + input bounds.
+        assert_eq!(
+            resolve_input_box_avoidance_rect_pts(
+                Some((400.0, 720.0, 2.0, 20.0)),
+                Some((380.0, 700.0, 700.0, 180.0)),
+                None,
+            ),
+            Some((380.0, 700.0, 700.0, 180.0))
+        );
+
+        // 1-line text view inside a taller compact AXScrollArea avoids the entire scroll area.
+        assert_eq!(
+            resolve_input_box_avoidance_rect_pts(
+                Some((410.0, 712.0, 2.0, 20.0)),
+                Some((400.0, 708.0, 680.0, 28.0)),
+                Some((390.0, 700.0, 700.0, 160.0)),
+            ),
+            Some((390.0, 700.0, 700.0, 160.0))
+        );
+
+        // Scrolled multi-line AXTextArea (>360pt) clipped inside compact AXScrollArea avoids container.
+        assert_eq!(
+            resolve_input_box_avoidance_rect_pts(
+                Some((410.0, 780.0, 2.0, 20.0)),
+                Some((400.0, 420.0, 680.0, 440.0)),
+                Some((390.0, 680.0, 700.0, 180.0)),
+            ),
+            Some((390.0, 680.0, 700.0, 180.0))
+        );
+
+        // Bogus (0,0) thin caret inside maximized (0,0,1440,900) web area must be rejected.
+        assert_eq!(
+            resolve_input_box_avoidance_rect_pts(
+                Some((0.0, 0.0, 1.0, 18.0)),
+                Some((0.0, 0.0, 1440.0, 900.0)),
+                None,
+            ),
+            None
+        );
+
+        // Full-window editor (>360pt) with real caret keeps exact caret rect.
+        assert_eq!(
+            resolve_input_box_avoidance_rect_pts(
+                Some((500.0, 300.0, 2.0, 20.0)),
+                Some((0.0, 40.0, 1440.0, 820.0)),
+                None,
+            ),
+            Some((500.0, 300.0, 2.0, 20.0))
+        );
+
+        // Missing caret falls back to compact input element or container.
+        assert_eq!(
+            resolve_input_box_avoidance_rect_pts(None, Some((380.0, 700.0, 700.0, 120.0)), None,),
+            Some((380.0, 700.0, 700.0, 120.0))
+        );
     }
 }

@@ -2,11 +2,9 @@
 //! UAC target elevation probing, native text caret discovery, fullscreen app detection, and
 //! explicitly bound hover-preview / transient popup coordination.
 
-#[cfg(any(target_os = "windows", test))]
-use cbx_model::ScreenRect;
 #[cfg(target_os = "windows")]
 use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
-use cbx_model::{ForegroundWindowToken, NativeWindowHandle, PlatformError, WindowRole};
+use cbx_model::{ForegroundWindowToken, NativeWindowHandle, PlatformError, ScreenRect, WindowRole};
 use cbx_platform_shared::WindowFocusBackend;
 
 /// Windows native implementation of [`WindowFocusBackend`].
@@ -162,6 +160,45 @@ fn is_windows_desktop_or_shell_class(class_name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
 }
 
+/// Merges a Win32 caret rect with its owning control window rect in logical points so compact
+/// Edit/RichEdit/ComboBox input boxes are avoided without expanding full-window editors.
+pub fn merge_win32_caret_and_control_rect_phys(
+    caret_phys: ScreenRect,
+    control_phys: Option<ScreenRect>,
+    dpi: u32,
+) -> ScreenRect {
+    let scale = (f64::from(dpi.max(96)) / 96.0).clamp(1.0, 8.0);
+    let to_pts = |(l, t, r, b): ScreenRect| {
+        (
+            f64::from(l) / scale,
+            f64::from(t) / scale,
+            f64::from(r.saturating_sub(l).max(1)) / scale,
+            f64::from(b.saturating_sub(t).max(1)) / scale,
+        )
+    };
+    let caret_pts = to_pts(caret_phys);
+    let control_pts = control_phys
+        .filter(|&(l, t, r, b)| r > l && b > t)
+        .map(to_pts);
+    let Some((rx, ry, rw, rh)) = cbx_platform_shared::resolve_input_box_avoidance_rect_pts(
+        Some(caret_pts),
+        control_pts,
+        None,
+    ) else {
+        return caret_phys;
+    };
+    let left = (rx * scale).round() as i32;
+    let top = (ry * scale).round() as i32;
+    let right = ((rx + rw) * scale).round() as i32;
+    let bottom = ((ry + rh) * scale).round() as i32;
+    (
+        left,
+        top,
+        right.max(left.saturating_add(1)),
+        bottom.max(top.saturating_add(1)),
+    )
+}
+
 #[cfg(target_os = "windows")]
 mod foreground {
     use std::collections::BTreeSet;
@@ -196,7 +233,9 @@ mod foreground {
     };
     use windows::core::{BOOL, PWSTR};
 
-    use crate::ffi::win32_hwnd::{OwnedHandle, ThreadInputAttachGuard, set_no_activate_click_mode};
+    use crate::ffi::win32_hwnd::{
+        OwnedHandle, ThreadInputAttachGuard, query_window_dpi, set_no_activate_click_mode,
+    };
 
     fn read_window_title(hwnd: HWND) -> Option<String> {
         const MAX_TITLE_UNITS: usize = 512;
@@ -763,6 +802,14 @@ mod foreground {
         if !unsafe { IsWindow(Some(info.hwndCaret)).as_bool() } {
             return None;
         }
+        let mut caret_pid: u32 = 0;
+        // SAFETY: `caret_pid` is a valid stack mutable `u32` passed to `GetWindowThreadProcessId`.
+        unsafe {
+            GetWindowThreadProcessId(info.hwndCaret, Some(&mut caret_pid));
+        }
+        if caret_pid == std::process::id() {
+            return None;
+        }
         let rc = info.rcCaret;
         let (l, t, r, b) = validate_and_normalize_caret_rect(rc.left, rc.top, rc.right, rc.bottom)?;
 
@@ -780,11 +827,21 @@ mod foreground {
         if top_left.x <= -30_000 || top_left.y <= -30_000 || bottom_right.y <= top_left.y {
             return None;
         }
-        Some((
+        let caret_phys = (
             top_left.x,
             top_left.y,
             bottom_right.x.max(top_left.x.saturating_add(1)),
             bottom_right.y,
+        );
+        let mut win_rc = RECT::default();
+        // SAFETY: `info.hwndCaret` was validated by `IsWindow`; `GetWindowRect` populates `win_rc`.
+        let control_phys = unsafe { GetWindowRect(info.hwndCaret, &mut win_rc).is_ok() }
+            .then_some((win_rc.left, win_rc.top, win_rc.right, win_rc.bottom));
+        let dpi = query_window_dpi(info.hwndCaret);
+        Some(super::merge_win32_caret_and_control_rect_phys(
+            caret_phys,
+            control_phys,
+            dpi,
         ))
     }
 
@@ -1266,5 +1323,36 @@ mod tests {
                 assert_eq!(token.0, hwnd_raw as isize);
             }
         }
+    }
+
+    #[test]
+    fn win32_caret_merges_compact_edit_box_and_preserves_full_window_editor() {
+        // Compact Edit box at 100% DPI (600x120).
+        assert_eq!(
+            merge_win32_caret_and_control_rect_phys(
+                (220, 520, 222, 540),
+                Some((200, 500, 800, 620)),
+                96,
+            ),
+            (200, 500, 800, 620)
+        );
+        // Compact Edit box at 200% DPI (1200x240 physical == 600x120 logical).
+        assert_eq!(
+            merge_win32_caret_and_control_rect_phys(
+                (440, 1040, 444, 1080),
+                Some((400, 1000, 1600, 1240)),
+                192,
+            ),
+            (400, 1000, 1600, 1240)
+        );
+        // Full-window editor at 100% DPI (1200x800) preserves exact caret rect.
+        assert_eq!(
+            merge_win32_caret_and_control_rect_phys(
+                (300, 240, 302, 260),
+                Some((0, 0, 1200, 800)),
+                96,
+            ),
+            (300, 240, 302, 260)
+        );
     }
 }

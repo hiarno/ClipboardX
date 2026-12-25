@@ -997,7 +997,7 @@ mod tests {
             fallback_work_area: work,
             all_work_areas: &monitors,
         });
-        assert_eq!(caret_above, Some((420, 820 - 6 - 420)));
+        assert_eq!(caret_above, Some((420, 820 - 10 - 12 - 420)));
 
         let scale = estimate_display_scale_factor((0, 0, 2880, 1728), Some((1920.0, 1200.0)));
         assert!((scale - 1.5).abs() < 0.01);
