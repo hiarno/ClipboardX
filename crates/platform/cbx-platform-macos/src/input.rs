@@ -3,9 +3,9 @@
 //! and four-slot `global-hotkey` registration (`InputBackend`).
 
 #[cfg(target_os = "macos")]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
@@ -66,11 +66,26 @@ pub const MACOS_ACCESSIBILITY_PREFS_URL: &str =
 pub const ACCESSIBILITY_PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
+type MacosHotkeyWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
+#[cfg(target_os = "macos")]
+struct ActiveMacosHotkeySink {
+    generation: u64,
+    bindings: Vec<(u32, HotkeyEventKind)>,
+    tx: mpsc::SyncSender<HotkeyEventKind>,
+    wakeup: MacosHotkeyWakeupSlot,
+}
+
+#[cfg(target_os = "macos")]
 static HOTKEY_DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
 #[cfg(target_os = "macos")]
 static ACTIVE_HOTKEY_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static NEXT_HOTKEY_GEN: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "macos")]
+static ACTIVE_MACOS_HOTKEY_SINK: Mutex<Option<ActiveMacosHotkeySink>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+static HOTKEY_HANDLER_INSTALLED: OnceLock<()> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static LAST_AX_PROMPT_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -156,7 +171,8 @@ pub const fn check_macos_accessibility_for_input(trusted: bool) -> Result<(), Pl
 #[cfg(target_os = "macos")]
 struct MacosHotkeySubscription {
     manager: GlobalHotKeyManager,
-    bindings: Vec<(u32, HotkeyEventKind)>,
+    rx: mpsc::Receiver<HotkeyEventKind>,
+    wakeup: MacosHotkeyWakeupSlot,
     registered: Vec<HotKey>,
     guard: HotkeyDispatchGenerationGuard<'static>,
 }
@@ -167,23 +183,59 @@ impl HotkeySubscription for MacosHotkeySubscription {
         if !self.guard.is_current() {
             return None;
         }
-        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.state != HotKeyState::Pressed {
-                continue;
-            }
-            if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
-                return Some(kind);
-            }
+        self.rx.try_recv().ok()
+    }
+
+    fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+        if let Ok(mut slot) = self.wakeup.lock() {
+            *slot = Some(callback);
+            true
+        } else {
+            false
         }
-        None
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for MacosHotkeySubscription {
     fn drop(&mut self) {
+        if self.guard.is_current()
+            && let Ok(mut slot) = ACTIVE_MACOS_HOTKEY_SINK.lock()
+        {
+            *slot = None;
+        }
         let _ = self.manager.unregister_all(&self.registered);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_hotkey_handler_installed() {
+    HOTKEY_HANDLER_INSTALLED.get_or_init(|| {
+        GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+            if ev.state != HotKeyState::Pressed {
+                return;
+            }
+            let wakeup_cb = {
+                let Ok(guard) = ACTIVE_MACOS_HOTKEY_SINK.lock() else {
+                    return;
+                };
+                let Some(sink) = guard.as_ref() else {
+                    return;
+                };
+                if sink.generation != ACTIVE_HOTKEY_GEN.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(kind) = resolve_hotkey_event(&sink.bindings, ev.id) else {
+                    return;
+                };
+                let _ = sink.tx.try_send(kind);
+                sink.wakeup.lock().ok().and_then(|slot| slot.clone())
+            };
+            if let Some(cb) = wakeup_cb {
+                cb();
+            }
+        }));
+    });
 }
 
 /// Maps USB `ScrollLock` / `Pause` keys onto macOS Carbon `F14` (`0x6B`) / `F15` (`0x71`)
@@ -255,7 +307,18 @@ fn register_hotkey_slots(
         &ACTIVE_HOTKEY_GEN,
         &NEXT_HOTKEY_GEN,
     );
-    while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
+    ensure_macos_hotkey_handler_installed();
+    let (tx, rx) = mpsc::sync_channel::<HotkeyEventKind>(32);
+    let wakeup: MacosHotkeyWakeupSlot = Arc::new(Mutex::new(None));
+    let generation = ACTIVE_HOTKEY_GEN.load(Ordering::Acquire);
+    if let Ok(mut slot) = ACTIVE_MACOS_HOTKEY_SINK.lock() {
+        *slot = Some(ActiveMacosHotkeySink {
+            generation,
+            bindings,
+            tx,
+            wakeup: Arc::clone(&wakeup),
+        });
+    }
 
     tracing::debug!(
         registered_slots = actual_registered.len(),
@@ -263,7 +326,8 @@ fn register_hotkey_slots(
     );
     Ok(Box::new(MacosHotkeySubscription {
         manager,
-        bindings,
+        rx,
+        wakeup,
         registered: actual_registered,
         guard,
     }))

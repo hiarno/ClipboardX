@@ -17,7 +17,7 @@ use crate::annotation_text::primary_embedded_font;
 
 /// Maximum longest edge (physical pixels) for real-time interactive annotation previews.
 /// Full-resolution source buffers are always used for final export/OCR/save.
-pub const INTERACTIVE_PREVIEW_MAX_EDGE: u32 = 2048;
+pub const INTERACTIVE_PREVIEW_MAX_EDGE: u32 = 1280;
 
 fn scale_point(pt: AnnotationPoint, scale: f32) -> AnnotationPoint {
     AnnotationPoint::new(pt.x * scale, pt.y * scale)

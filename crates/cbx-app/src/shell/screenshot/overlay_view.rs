@@ -22,8 +22,9 @@ use cbx_ui_primitives::ThemePalette;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, Global, KeyBinding, MouseButton, MouseDownEvent,
-    ObjectFit, Render, Subscription, Window, div, img, px,
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, Global, KeyBinding, MouseButton,
+    MouseDownEvent, ObjectFit, Render, SharedString, Subscription, Window, WindowAppearance, div,
+    img, px,
 };
 
 use crate::focus_driver::{focus_raw_handle, focus_textarea};
@@ -34,6 +35,9 @@ use crate::shell::screenshot::actions::{
     resolve_screenshot_cursor, sample_loupe_grid_from_slice,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
+use crate::shell::screenshot::vector_canvas::{
+    render_vector_annotation_layer, split_raster_and_vector_layers,
+};
 
 gpui_kit::actions!(cbx_screenshot_overlay, [ToggleLoupeColorFormat]);
 
@@ -138,6 +142,11 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) fsm: ScreenshotFsm,
     pub(super) cursor_local: Option<(f32, f32)>,
     pub(super) rgb_mode: bool,
+    pub(super) loupe_hint: SharedString,
+    cached_palette: (WindowAppearance, ThemePalette),
+    pub(super) last_focus_request_at: Option<Instant>,
+    pub(super) last_loupe_visible: bool,
+    pub(super) last_cursor_style: CursorStyle,
     emitted: bool,
     pub(super) focus_handle: FocusHandle,
     on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
@@ -170,6 +179,7 @@ impl ScreenshotOverlayView {
             frame,
             gpu_image,
             window_rects,
+            None,
             on_outcome,
             window,
             cx,
@@ -179,11 +189,16 @@ impl ScreenshotOverlayView {
     /// Zero-copy constructor taking ownership of a pre-built [`CachedGpuImage`] whose internal
     /// BGRA buffer serves both GPU presentation and read-only loupe/crop queries without cloning
     /// the full-display framebuffer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor binds frame, cursor, and callbacks once"
+    )]
     pub(crate) fn new_with_gpu_image(
         runtime: Rc<AppRuntime>,
         frame: Arc<CapturedDisplayFrame>,
         gpu_image: Option<CachedGpuImage>,
         window_rects: Vec<ScreenWindowRect>,
+        initial_cursor_phys: Option<cbx_model::ScreenPoint>,
         on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -260,6 +275,28 @@ impl ScreenshotOverlayView {
             _ => MosaicSubTool::Brush,
         };
 
+        let appearance = window.appearance();
+        let initial_palette =
+            ThemePalette::resolve_for_config(&runtime.snapshot_config(), appearance);
+        let loupe_hint: SharedString = crate::t!("screenshot.loupe_copy_hint").into_owned().into();
+        let cursor_local = initial_cursor_phys.and_then(|pt| {
+            let b = frame.bounds;
+            if pt.0 >= b.0 && pt.0 < b.2 && pt.1 >= b.1 && pt.1 < b.3 {
+                let lx = (pt.0.saturating_sub(b.0)) as f32 / init_scale;
+                let ly = (pt.1.saturating_sub(b.1)) as f32 / init_scale;
+                let snapped =
+                    cbx_platform_shared::screenshot_ops::hit_test_snap_window(&window_rects, pt, b);
+                let _ = fsm.transition(ScreenshotInput::PointerMove {
+                    pos: pt,
+                    snapped_window: snapped,
+                    shift_held: false,
+                });
+                Some((lx, ly))
+            } else {
+                None
+            }
+        });
+
         Self {
             runtime,
             frame,
@@ -284,8 +321,13 @@ impl ScreenshotOverlayView {
             window_rects,
             snap_cycle_index: 0,
             fsm,
-            cursor_local: None,
+            cursor_local,
             rgb_mode: false,
+            loupe_hint,
+            cached_palette: (appearance, initial_palette),
+            last_focus_request_at: None,
+            last_loupe_visible: cursor_local.is_some(),
+            last_cursor_style: CursorStyle::Crosshair,
             emitted: false,
             focus_handle,
             on_outcome,
@@ -910,7 +952,7 @@ impl ScreenshotOverlayView {
         Some(AnnotationPoint::new((lx - sx) * scale, (ly - sy) * scale))
     }
 
-    fn screenshot_cursor_context(&self) -> ScreenshotCursorContext {
+    pub(super) fn screenshot_cursor_context(&self) -> ScreenshotCursorContext {
         let state = self.fsm.state();
         let (dragging_handle, dragging_move, dragging_new) = match state {
             ScreenshotState::Selected {
@@ -988,6 +1030,18 @@ impl ScreenshotOverlayView {
 
     #[cfg(test)]
     pub(crate) fn has_annotated_preview(&self) -> bool {
+        self.annotated_preview.is_some()
+            || split_raster_and_vector_layers(
+                &self.annotations.items,
+                self.annotations.draft.as_ref(),
+                self.annotations.active_moving_item_id(),
+                self.editing_text_id,
+            )
+            .has_vector_marks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_raster_annotated_preview(&self) -> bool {
         self.annotated_preview.is_some()
     }
 
@@ -1156,7 +1210,16 @@ impl ScreenshotOverlayView {
                 self.annotations
                     .translate_all_items((prev.x - next.x) as f32, (prev.y - next.y) as f32);
             }
-            if self.annotated_preview.is_some() || !self.annotations.items.is_empty() {
+            let split = split_raster_and_vector_layers(
+                &self.annotations.items,
+                self.annotations.draft.as_ref(),
+                self.annotations.active_moving_item_id(),
+                self.editing_text_id,
+            );
+            if self.annotated_preview.is_some()
+                || split.raster_prefix_len > 0
+                || split.raster_includes_draft
+            {
                 if drag.is_some() {
                     self.refresh_annotated_preview_throttled(window, cx);
                 } else {
@@ -1185,8 +1248,15 @@ impl ScreenshotOverlayView {
 
 impl Render for ScreenshotOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let cfg = self.runtime.snapshot_config();
-        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        let appearance = window.appearance();
+        if self.cached_palette.0 != appearance {
+            let cfg = self.runtime.snapshot_config();
+            self.cached_palette = (
+                appearance,
+                ThemePalette::resolve_for_config(&cfg, appearance),
+            );
+        }
+        let palette = self.cached_palette.1.clone();
         let scale = self.safe_scale();
         let disp_w =
             (self.frame.bounds.2.saturating_sub(self.frame.bounds.0) as f32 / scale).max(1.0);
@@ -1204,7 +1274,8 @@ impl Render for ScreenshotOverlayView {
         let cursor_ctx = self.screenshot_cursor_context();
         let hovering_inside_selection = cursor_ctx.hovering_inside_selection;
         let show_loupe = if is_selected {
-            hovering_inside_selection
+            self.annotations.tool == AnnotationTool::Select
+                && hovering_inside_selection
                 && !self.annotating_active
                 && self.editing_text_id.is_none()
                 && !self.ocr_panel.is_open()
@@ -1212,6 +1283,8 @@ impl Render for ScreenshotOverlayView {
             !matches!(state, ScreenshotState::Selected { .. })
         };
         let canvas_cursor = resolve_screenshot_cursor(cursor_ctx);
+        self.last_loupe_visible = show_loupe;
+        self.last_cursor_style = canvas_cursor;
 
         let mut root = div()
             .id("screenshot-overlay-root")
@@ -1251,22 +1324,36 @@ impl Render for ScreenshotOverlayView {
         }
 
         if matches!(state, ScreenshotState::Selected { .. })
-            && let (Some(sel), Some(preview)) = (active_rect, &self.annotated_preview)
+            && let Some(sel) = active_rect
         {
-            let (sx, sy, sw, sh) = self.selection_to_local(sel);
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(sx))
-                    .top(px(sy))
-                    .w(px(sw))
-                    .h(px(sh))
-                    .child(
-                        img(preview.clone().into_image_source())
-                            .size_full()
-                            .object_fit(ObjectFit::Fill),
-                    ),
-            );
+            let sel_local = self.selection_to_local(sel);
+            if let Some(preview) = &self.annotated_preview {
+                let (sx, sy, sw, sh) = sel_local;
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(sx))
+                        .top(px(sy))
+                        .w(px(sw))
+                        .h(px(sh))
+                        .child(
+                            img(preview.clone().into_image_source())
+                                .size_full()
+                                .object_fit(ObjectFit::Fill),
+                        ),
+                );
+            }
+            if let Some(vector_layer) = render_vector_annotation_layer(
+                sel_local,
+                scale,
+                &self.annotations.items,
+                self.annotations.draft.as_ref(),
+                self.annotations.active_moving_item_id(),
+                self.annotations.selected_id,
+                self.editing_text_id,
+            ) {
+                root = root.child(vector_layer);
+            }
         }
 
         for quad in self.render_dim_mask(disp_w, disp_h, active_rect) {

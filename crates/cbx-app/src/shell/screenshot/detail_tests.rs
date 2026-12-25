@@ -593,3 +593,216 @@ fn headless_screenshot_live_style_conversion_direct_drag_exact_size_and_per_tool
         window.remove_window();
     });
 }
+
+#[gpui_kit::test]
+fn headless_screenshot_gpu_vector_layer_avoids_raster_preview_until_pixel_mark(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_gpu_vector_split");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(960, 600, 1.0);
+    let win = cx.open_window(size(px(960.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new(
+            runtime,
+            frame,
+            vec![ScreenWindowRect {
+                bounds: (100, 80, 700, 480),
+                z_order: 0,
+                window_id: 1,
+                owner_app: Some("Demo".to_owned()),
+            }],
+            Rc::new(|_| {}),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+    vcx.simulate_mouse_move(point(px(200.0), px(150.0)), None, Modifiers::none());
+    vcx.simulate_click(point(px(200.0), px(150.0)), Modifiers::none());
+    vcx.run_until_parked();
+
+    click_selector(&mut vcx, "ss-tool-shape");
+    assert!(
+        vcx.debug_bounds("screenshot-loupe").is_none(),
+        "loupe must hide while a drawing tool is active inside selection"
+    );
+
+    vcx.simulate_mouse_down(
+        point(px(140.0), px(120.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(280.0), px(220.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(280.0), px(220.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+
+    assert!(vcx.read_entity(&view, |v, _| v.has_annotated_preview()));
+    assert!(
+        !vcx.read_entity(&view, |v, _| v.has_raster_annotated_preview()),
+        "pure vector Rect must stay on GPU vector canvas with zero CPU raster preview"
+    );
+
+    // Switch to Mosaic region tool and verify raster preview activates, then add an Arrow tail.
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| {
+            ov.select_mosaic_mode(
+                crate::shell::screenshot::overlay_view::MosaicSubTool::Mosaic,
+                window,
+                cx,
+            );
+        });
+    });
+    vcx.simulate_mouse_down(
+        point(px(320.0), px(140.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(420.0), px(220.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(420.0), px(220.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert!(vcx.read_entity(&view, |v, _| v.has_raster_annotated_preview()));
+
+    click_selector(&mut vcx, "ss-tool-arrow");
+    vcx.simulate_mouse_down(
+        point(px(450.0), px(250.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(560.0), px(310.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        point(px(560.0), px(310.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(&view, |v, _| v.annotation_items().len()), 3);
+    assert!(vcx.read_entity(&view, |v, _| v.has_raster_annotated_preview()));
+    assert!(vcx.read_entity(&view, |v, _| v.has_annotated_preview()));
+
+    // Deactivate drawing tool -> Select mode restores loupe inside the selection.
+    click_selector(&mut vcx, "ss-tool-arrow");
+    vcx.simulate_mouse_move(point(px(260.0), px(180.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("screenshot-loupe").is_some(),
+        "Select mode must show loupe inside the selection"
+    );
+
+    // Escape drops selection and releases both raster and vector layers.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.read_entity(&view, |v, _| v.has_raster_annotated_preview()));
+    assert!(!vcx.read_entity(&view, |v, _| v.has_annotated_preview()));
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}
+
+#[gpui_kit::test]
+fn headless_screenshot_initial_cursor_snaps_and_ax_enrichment_refines_first_frame(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("screenshot_initial_cursor_ax_enrich");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let frame = make_uniform_frame(800, 600, 1.0);
+    let bgra = frame.bgra_bytes.clone();
+    let gpu = crate::image_registry::CachedGpuImage::from_bgra_image(800, 600, bgra);
+    let fast_windows = vec![ScreenWindowRect {
+        bounds: (100, 100, 700, 500),
+        z_order: 0,
+        window_id: 1,
+        owner_app: Some("Browser".to_owned()),
+    }];
+    let win = cx.open_window(size(px(800.0), px(600.0)), move |window, cx| {
+        ScreenshotOverlayView::new_with_gpu_image(
+            runtime,
+            frame,
+            gpu,
+            fast_windows,
+            Some((240, 220)),
+            Rc::new(|_| {}),
+            window,
+            cx,
+        )
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    let Ok(view) = win.root(&mut vcx) else {
+        panic!("screenshot overlay root view should exist");
+    };
+    vcx.run_until_parked();
+
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_selection_rect()),
+        Some(cbx_model::SelectionRect::new(100, 100, 600, 400)),
+        "first frame must immediately highlight window under initial cursor"
+    );
+    assert!(
+        vcx.debug_bounds("screenshot-loupe").is_some(),
+        "first frame must show loupe without waiting for pointer movement"
+    );
+
+    // Simulate async AX enrichment returning a finer button rect under (240, 220).
+    let enriched = vec![
+        ScreenWindowRect {
+            bounds: (180, 180, 320, 260),
+            z_order: 0,
+            window_id: 1,
+            owner_app: Some("Browser".to_owned()),
+        },
+        ScreenWindowRect {
+            bounds: (100, 100, 700, 500),
+            z_order: 1,
+            window_id: 1,
+            owner_app: Some("Browser".to_owned()),
+        },
+    ];
+    let _ = vcx.update_window(win.into(), |_, _, cx| {
+        view.update(cx, |ov, cx| ov.update_window_rects(enriched, cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.active_selection_rect()),
+        Some(cbx_model::SelectionRect::new(180, 180, 140, 80)),
+        "async AX enrichment must refine the active HoverSnap rect"
+    );
+
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| ov.release_gpu_resources(window, cx));
+        window.remove_window();
+    });
+}

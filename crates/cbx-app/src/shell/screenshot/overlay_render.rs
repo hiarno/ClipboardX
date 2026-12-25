@@ -24,7 +24,7 @@ use crate::shell::screenshot::actions::{
     format_color_copy_text, render_dim_mask_quads, resize_handle_cursor,
 };
 use crate::shell::screenshot::overlay_view::ScreenshotOverlayView;
-use crate::t;
+use crate::shell::screenshot::vector_canvas::split_raster_and_vector_layers;
 
 const ANNOTATION_DRAG_PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
@@ -44,6 +44,35 @@ pub(super) const VIRTUAL_TEXT_BOX_PAD_Y: f32 = 4.0;
 pub(super) const VIRTUAL_TEXT_DRAG_HANDLE_H: f32 = 16.0;
 
 impl ScreenshotOverlayView {
+    /// Replaces snap targets with asynchronously enriched AX UI-element bounds while in `HoverSnap`.
+    pub(crate) fn update_window_rects(
+        &mut self,
+        rects: Vec<cbx_model::ScreenWindowRect>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.window_rects = rects;
+        if let cbx_shell_fsm::ScreenshotState::HoverSnap { snapped_rect } = self.fsm.state()
+            && let Some((lx, ly)) = self.cursor_local
+        {
+            let pos = self.local_to_physical(lx, ly);
+            let next = cbx_platform_shared::screenshot_ops::hit_test_snap_window(
+                &self.window_rects,
+                pos,
+                self.frame.bounds,
+            );
+            let next_sel = next
+                .and_then(SelectionRect::from_screen_rect)
+                .map(|r| r.clamp_to_bounds(self.frame.bounds))
+                .filter(|r| !r.is_empty());
+            if next_sel != snapped_rect {
+                let _ = self
+                    .fsm
+                    .transition(cbx_shell_fsm::ScreenshotInput::SetHoverSnapOverride(next));
+                cx.notify();
+            }
+        }
+    }
+
     /// Throttled preview update for high-frequency pointer drag (`~60fps` cap) while reusing the
     /// cached committed-annotation base layer so prior heavy marks (mosaic/blur) are not re-rasterized.
     pub(super) fn refresh_annotated_preview_throttled(
@@ -67,17 +96,13 @@ impl ScreenshotOverlayView {
         let Some(sel) = self.fsm.active_selection() else {
             return;
         };
-        let has_visible_marks = self
-            .annotations
-            .items
-            .iter()
-            .any(|it| self.editing_text_id != Some(it.id))
-            || self
-                .annotations
-                .draft
-                .as_ref()
-                .is_some_and(|d| self.editing_text_id != Some(d.id));
-        if !has_visible_marks {
+        let split = split_raster_and_vector_layers(
+            &self.annotations.items,
+            self.annotations.draft.as_ref(),
+            self.annotations.active_moving_item_id(),
+            self.editing_text_id,
+        );
+        if split.raster_prefix_len == 0 && !split.raster_includes_draft {
             self.annotation_compositor.invalidate();
             self.cached_crop = None;
             if let Some(old) = self.annotated_preview.take() {
@@ -114,10 +139,18 @@ impl ScreenshotOverlayView {
         let Some((_, cw, ch, pscale, ref cropped)) = self.cached_crop else {
             return;
         };
+        let raster_items = &self.annotations.items[..split.raster_prefix_len];
+        let raster_draft = split
+            .raster_includes_draft
+            .then_some(self.annotations.draft.as_ref())
+            .flatten();
+        let raster_moving_id = split
+            .raster_moving_active
+            .then(|| self.annotations.active_moving_item_id())
+            .flatten();
         let needs_scale = (pscale - 1.0).abs() > 0.001;
         let scaled_items: Vec<cbx_model::AnnotationItem> = if needs_scale {
-            self.annotations
-                .items
+            raster_items
                 .iter()
                 .map(|it| scale_annotation_item(it, pscale))
                 .collect()
@@ -125,22 +158,19 @@ impl ScreenshotOverlayView {
             Vec::new()
         };
         let scaled_draft = if needs_scale {
-            self.annotations
-                .draft
-                .as_ref()
-                .map(|d| scale_annotation_item(d, pscale))
+            raster_draft.map(|d| scale_annotation_item(d, pscale))
         } else {
             None
         };
         let items_slice = if needs_scale {
             &scaled_items[..]
         } else {
-            &self.annotations.items[..]
+            raster_items
         };
         let draft_ref = if needs_scale {
             scaled_draft.as_ref()
         } else {
-            self.annotations.draft.as_ref()
+            raster_draft
         };
         let handle_scale = self.safe_scale() * pscale;
         let Some(composited) = self
@@ -152,8 +182,8 @@ impl ScreenshotOverlayView {
                 raw_bgra: cropped,
                 items: items_slice,
                 draft: draft_ref,
-                moving_id: self.annotations.active_moving_item_id(),
-                selected_id: self.annotations.selected_id,
+                moving_id: raster_moving_id,
+                selected_id: None,
                 hidden_id: self.editing_text_id,
                 handle_scale,
             })
@@ -512,27 +542,51 @@ impl ScreenshotOverlayView {
 
     pub(super) fn render_loupe(&self, disp_w: f32, disp_h: f32) -> Option<AnyElement> {
         let (lx, ly) = self.cursor_local?;
-        let (grid, center) = self.sample_loupe_at(lx, ly, DEFAULT_COLOR_PICKER_GRID_RADIUS)?;
-        let side = grid.side_len as usize;
+        let radius = DEFAULT_COLOR_PICKER_GRID_RADIUS;
+        let side = (radius as usize).saturating_mul(2).saturating_add(1);
+        if side * side > 225 || self.frame.width_px == 0 || self.frame.height_px == 0 {
+            return None;
+        }
+        let bgra = self.frame_bgra_slice();
+        let fw = self.frame.width_px as usize;
+        let max_x = self.frame.width_px.saturating_sub(1) as i32;
+        let max_y = self.frame.height_px.saturating_sub(1) as i32;
+        let scale = self.safe_scale();
+        let center_x = (lx * scale).round() as i32;
+        let center_y = (ly * scale).round() as i32;
+        let r_i32 = radius as i32;
+        let mut packed_pixels = [0u32; 225];
+        let mut center = RgbColor::new(0, 0, 0);
+        for row in 0..side {
+            let py = center_y.saturating_add(row as i32 - r_i32).clamp(0, max_y) as usize;
+            let row_base = py.saturating_mul(fw);
+            for col in 0..side {
+                let px_x = center_x.saturating_add(col as i32 - r_i32).clamp(0, max_x) as usize;
+                let idx = row_base.saturating_add(px_x).saturating_mul(4);
+                let (r, g, b) = match bgra.get(idx..idx.saturating_add(3)) {
+                    Some([b, g, r]) => (*r, *g, *b),
+                    _ => (0, 0, 0),
+                };
+                if row == radius as usize && col == radius as usize {
+                    center = RgbColor::new(r, g, b);
+                }
+                packed_pixels[row * side + col] =
+                    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            }
+        }
         let center_idx = side / 2;
 
         let (card_x, card_y) =
             compute_loupe_card_origin(lx, ly, disp_w, disp_h, LOUPE_CARD_W, LOUPE_CARD_H);
 
         let grid_side_px = side as f32 * LOUPE_GRID_CELL_PX;
-        let pixels = grid.pixels;
         let grid_canvas = gpui_kit::canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let cell_sz = gpui_kit::size(px(LOUPE_GRID_CELL_PX), px(LOUPE_GRID_CELL_PX));
                 for row in 0..side {
                     for col in 0..side {
-                        let c = pixels
-                            .get(row.saturating_mul(side).saturating_add(col))
-                            .copied()
-                            .unwrap_or_else(|| RgbColor::new(0, 0, 0));
-                        let packed =
-                            (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+                        let packed = packed_pixels[row * side + col];
                         let cell_bounds = gpui_kit::Bounds::new(
                             gpui_kit::point(
                                 bounds.origin.x + px(col as f32 * LOUPE_GRID_CELL_PX),
@@ -622,7 +676,7 @@ impl ScreenshotOverlayView {
                         .text_size(px(9.0))
                         .whitespace_nowrap()
                         .text_color(hsla(0.0, 0.0, 0.82, 0.85))
-                        .child(t!("screenshot.loupe_copy_hint").into_owned()),
+                        .child(self.loupe_hint.clone()),
                 )
                 .debug_selector(|| "screenshot-loupe".to_owned())
                 .into_any_element(),

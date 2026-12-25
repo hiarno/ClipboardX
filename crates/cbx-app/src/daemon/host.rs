@@ -136,6 +136,7 @@ fn spawn_next_ui_worker(
     spawn_ctx: &WorkerSpawnContext<'_>,
     initial_settings_tab: Option<SettingsTab>,
     start_minimized: bool,
+    start_screenshot: bool,
 ) -> Option<ActiveUiWorker> {
     let wid = *next_worker_id;
     *next_worker_id = next_worker_id.wrapping_add(1);
@@ -149,6 +150,7 @@ fn spawn_next_ui_worker(
             data_dir_override: spawn_ctx.cli_data_dir,
             isolated_secret: false,
             start_minimized,
+            start_screenshot,
             initial_settings_tab,
             env_overrides: &env_overrides,
             desktop: Arc::clone(&spawn_ctx.platform.desktop),
@@ -189,6 +191,7 @@ fn dispatch_or_spawn_worker(
         msg,
         DaemonToWorkerMsg::ShowPanel | DaemonToWorkerMsg::TogglePanel
     );
+    let start_screenshot_on_spawn = matches!(msg, DaemonToWorkerMsg::StartScreenshot);
     let pending_on_spawn = matches!(
         msg,
         DaemonToWorkerMsg::StartScreenshot
@@ -198,6 +201,11 @@ fn dispatch_or_spawn_worker(
             | DaemonToWorkerMsg::ToggleAllStickersHidden
     )
     .then(|| msg.clone());
+    let pending_after_spawn = if start_screenshot_on_spawn {
+        None
+    } else {
+        pending_on_spawn.clone()
+    };
     let spawn_minimized = pending_on_spawn.is_some();
     match decide_worker_dispatch(slot_state, is_panel_show_or_toggle) {
         WorkerDispatchPlan::SuppressDuplicateWhileStarting => false,
@@ -221,9 +229,10 @@ fn dispatch_or_spawn_worker(
                     spawn_ctx,
                     initial_settings_tab,
                     spawn_minimized,
+                    start_screenshot_on_spawn,
                 );
                 if let Some(w) = spawned.as_mut() {
-                    w.pending_initial_msg = pending_on_spawn;
+                    w.pending_initial_msg = pending_after_spawn;
                 }
                 *active_worker = spawned;
             }
@@ -243,9 +252,10 @@ fn dispatch_or_spawn_worker(
                 spawn_ctx,
                 initial_settings_tab,
                 spawn_minimized,
+                start_screenshot_on_spawn,
             );
             if let Some(w) = spawned.as_mut() {
-                w.pending_initial_msg = pending_on_spawn;
+                w.pending_initial_msg = pending_after_spawn;
             }
             *active_worker = spawned;
             false
@@ -260,9 +270,10 @@ fn dispatch_or_spawn_worker(
                 spawn_ctx,
                 initial_settings_tab,
                 spawn_minimized,
+                start_screenshot_on_spawn,
             );
             if let Some(w) = spawned.as_mut() {
-                w.pending_initial_msg = pending_on_spawn;
+                w.pending_initial_msg = pending_after_spawn;
             }
             *active_worker = spawned;
             false
@@ -273,9 +284,10 @@ fn dispatch_or_spawn_worker(
                 spawn_ctx,
                 initial_settings_tab,
                 spawn_minimized,
+                start_screenshot_on_spawn,
             );
             if let Some(w) = spawned.as_mut() {
-                w.pending_initial_msg = pending_on_spawn;
+                w.pending_initial_msg = pending_after_spawn;
             }
             *active_worker = spawned;
             false
@@ -560,6 +572,7 @@ pub fn run_thin_daemon(
                 data_dir_override: Some(&paths.data_dir),
                 isolated_secret: true,
                 start_minimized: false,
+                start_screenshot: false,
                 initial_settings_tab: None,
                 env_overrides: &smoke_env_overrides,
                 desktop: Arc::clone(&platform.desktop),
@@ -641,7 +654,7 @@ pub fn run_thin_daemon(
             event_tx: &event_tx,
             gpu_affinity_disabled,
         };
-        active_worker = spawn_next_ui_worker(&mut next_worker_id, &spawn_ctx, None, false);
+        active_worker = spawn_next_ui_worker(&mut next_worker_id, &spawn_ctx, None, false, false);
     }
 
     let mut capsule_host =
@@ -847,6 +860,7 @@ pub fn run_thin_daemon(
                                 &mut next_worker_id,
                                 &spawn_ctx,
                                 retry_settings_tab,
+                                false,
                                 false,
                             );
                         } else {

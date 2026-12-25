@@ -13,6 +13,7 @@ mod tests;
 #[cfg(test)]
 mod text_tests;
 mod toolbar;
+mod vector_canvas;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -44,6 +45,7 @@ pub(crate) use self::overlay_view::{ScreenshotOutcome, ScreenshotOverlayView};
 #[derive(Clone)]
 struct OverlayLaunchContext {
     window_rects: Vec<cbx_model::ScreenWindowRect>,
+    initial_cursor_phys: Option<cbx_model::ScreenPoint>,
     compositor: &'static str,
     session_gen: u64,
     pending_count: Rc<Cell<usize>>,
@@ -123,13 +125,14 @@ impl ShellController {
         ensure_embedded_fonts_registered(cx);
         let compositor = cx.compositor_name();
         let display = Arc::clone(&self.runtime.platform.display);
+        let display_enrich = Arc::clone(&self.runtime.platform.display);
         let weak_ctrl = self.weak_self.clone();
         cx.spawn(async move |cx| {
             let (mut frames, window_rects, cursor_pos) = cx
                 .background_executor()
                 .spawn(async move {
                     let (captured, rects) = std::thread::scope(|scope| {
-                        let rects_handle = scope.spawn(|| display.visible_window_rects(true));
+                        let rects_handle = scope.spawn(|| display.fast_visible_window_rects(true));
                         let captured = display.capture_all_displays(true);
                         let rects = rects_handle.join().unwrap_or_default();
                         (captured, rects)
@@ -138,13 +141,13 @@ impl ShellController {
                     (captured, rects, cursor)
                 })
                 .await;
-            cx.update(|cx| {
+            let should_enrich = cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
-                    return;
+                    return false;
                 };
                 let mut shell = ctrl.borrow_mut();
                 if shell.screenshot_session_gen.get() != session_gen {
-                    return;
+                    return false;
                 }
                 if frames.is_empty() {
                     shell.screenshot_opening = false;
@@ -153,7 +156,7 @@ impl ShellController {
                     shell
                         .runtime
                         .push_toast(crate::t!("screenshot.capture_empty_toast").into_owned());
-                    return;
+                    return false;
                 }
 
                 let pending_count = Rc::new(Cell::new(frames.len()));
@@ -173,43 +176,39 @@ impl ShellController {
 
                 let launch = OverlayLaunchContext {
                     window_rects,
+                    initial_cursor_phys: cursor_pos,
                     compositor,
                     session_gen,
                     pending_count,
                 };
-                let mut frame_iter = frames.into_iter();
-                if let Some(primary_frame) = frame_iter.next() {
-                    shell.open_single_display_overlay(primary_frame, &launch, true, cx);
+                for (idx, raw_frame) in frames.into_iter().enumerate() {
+                    shell.open_single_display_overlay(raw_frame, &launch, idx == 0, cx);
                 }
-                let secondary_frames: Vec<CapturedDisplayFrame> = frame_iter.collect();
-                if !secondary_frames.is_empty() {
-                    let weak_inner = shell.weak_self.clone();
-                    let deferred_launch = launch.clone();
-                    cx.defer(move |cx| {
-                        let Some(ctrl) = weak_inner.upgrade() else {
-                            return;
-                        };
-                        let mut shell = ctrl.borrow_mut();
-                        if shell.screenshot_session_gen.get() != deferred_launch.session_gen {
-                            let remaining = deferred_launch
-                                .pending_count
-                                .get()
-                                .saturating_sub(secondary_frames.len());
-                            deferred_launch.pending_count.set(remaining);
-                            if remaining == 0 {
-                                shell.screenshot_opening = false;
-                            }
-                            return;
-                        }
-                        for raw_frame in secondary_frames {
-                            shell.open_single_display_overlay(
-                                raw_frame,
-                                &deferred_launch,
-                                false,
-                                cx,
-                            );
-                        }
-                    });
+                true
+            });
+            if !should_enrich {
+                return;
+            }
+            let enriched = cx
+                .background_executor()
+                .spawn(async move { display_enrich.enrich_window_rects_with_ui_elements(true) })
+                .await;
+            let Some(enriched_rects) = enriched else {
+                return;
+            };
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    return;
+                };
+                let shell = ctrl.borrow();
+                if shell.screenshot_session_gen.get() != session_gen {
+                    return;
+                }
+                for overlay in &shell.screenshot_overlays {
+                    let rects = enriched_rects.clone();
+                    overlay
+                        .view
+                        .update(cx, |ov, cx| ov.update_window_rects(rects, cx));
                 }
             });
         })
@@ -231,6 +230,7 @@ impl ShellController {
         };
         let frame = Arc::new(raw_frame);
         let window_rects = launch.window_rects.clone();
+        let initial_cursor_phys = launch.initial_cursor_phys;
         let compositor = launch.compositor;
         let session_gen = launch.session_gen;
         let pending_count = Rc::clone(&launch.pending_count);
@@ -292,6 +292,7 @@ impl ShellController {
                     frame,
                     gpu_image,
                     window_rects,
+                    initial_cursor_phys,
                     on_outcome,
                     window,
                     cx,
@@ -489,16 +490,18 @@ impl ShellController {
 
     /// Handles the terminal outcome from any per-display screenshot overlay.
     pub(crate) fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, cx: &mut App) {
-        self.close_all_screenshot_overlays(cx);
         match outcome {
             ScreenshotOutcome::Cancelled => {
+                self.close_all_screenshot_overlays(cx);
                 self.restore_focus_after_screenshot(cx);
             }
             ScreenshotOutcome::DelayRecapture { delay_secs } => {
+                self.close_all_screenshot_overlays(cx);
                 self.screenshot_prev_foreground = None;
                 self.start_delayed_screenshot_session(delay_secs, cx);
             }
             ScreenshotOutcome::ColorPicked { text } => {
+                self.close_all_screenshot_overlays(cx);
                 let payload = ClipboardPayload::Text {
                     plain: text.clone(),
                 };
@@ -521,14 +524,17 @@ impl ShellController {
                 annotations,
             } => match action {
                 ScreenshotAction::Copy => {
+                    self.close_all_screenshot_overlays(cx);
                     execute_copy_action(&self.runtime, frame, selection, annotations);
                     self.restore_focus_after_screenshot(cx);
                 }
                 ScreenshotAction::Ocr => {
+                    self.close_all_screenshot_overlays(cx);
                     execute_ocr_action(&self.runtime, frame, selection, annotations);
                     self.restore_focus_after_screenshot(cx);
                 }
                 ScreenshotAction::Save => {
+                    self.close_all_screenshot_overlays(cx);
                     let has_direct_dir = self
                         .runtime
                         .snapshot_config()
@@ -548,6 +554,7 @@ impl ShellController {
                     execute_pin_action(self, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Cancel => {
+                    self.close_all_screenshot_overlays(cx);
                     self.restore_focus_after_screenshot(cx);
                 }
             },
@@ -638,6 +645,7 @@ impl ShellController {
     pub(crate) fn open_pin_sticker_from_screenshot(
         &mut self,
         req: ScreenshotPinRequest,
+        on_settled: Option<crate::shell::pin_persistence::PinStickerSettledFn>,
         cx: &mut App,
     ) -> u64 {
         let ScreenshotPinRequest {
@@ -737,6 +745,7 @@ impl ShellController {
                     fallback_phys_y: selection.1.saturating_sub(margin_phys),
                 }),
                 on_registered: None,
+                on_settled,
             },
             cx,
         );

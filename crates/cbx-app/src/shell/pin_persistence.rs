@@ -260,6 +260,9 @@ pub(super) type PinStickerInitFn =
 pub(super) type PinStickerRegisteredFn =
     Box<dyn FnOnce(&mut ShellController, u64, &Entity<PinStickerView>, &mut App)>;
 
+/// Optional shell callback invoked after a sticker window opens and completes native placement.
+pub(super) type PinStickerSettledFn = Box<dyn FnOnce(&mut ShellController, &mut App)>;
+
 /// Shared launch specification for both clipboard-history and instant-screenshot pin stickers.
 pub(super) struct PinStickerSpawnSpec {
     pub(super) sticker_id: u64,
@@ -270,6 +273,7 @@ pub(super) struct PinStickerSpawnSpec {
     pub(super) init_view: Option<PinStickerInitFn>,
     pub(super) post_native_move: Option<NativeStickerPosition>,
     pub(super) on_registered: Option<PinStickerRegisteredFn>,
+    pub(super) on_settled: Option<PinStickerSettledFn>,
 }
 
 /// Transient gesture state for debounce scheduling and arrow-key nudging across async native moves.
@@ -494,6 +498,7 @@ impl ShellController {
             init_view,
             post_native_move,
             on_registered,
+            on_settled,
         } = spec;
 
         let compositor = cx.compositor_name();
@@ -628,6 +633,13 @@ impl ShellController {
                         pos.fallback_phys_y,
                     );
                 }
+            }
+            if let Some(settled) = on_settled {
+                cx.update(|cx| {
+                    if let Some(ctrl) = weak_ctrl.upgrade() {
+                        settled(&mut ctrl.borrow_mut(), cx);
+                    }
+                });
             }
         })
         .detach();

@@ -20,7 +20,7 @@ use cbx_engine::paths::cli_options;
 pub use cbx_model::{
     CHECK_UPDATE_ONCE_CLI_FLAG, DAEMON_SMOKE_CLI_FLAG, INSTALL_GNOME_EXTENSION_CLI_FLAG,
     ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
-    SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG,
+    START_SCREENSHOT_CLI_FLAG, SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG,
 };
 use cbx_model::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot, render_cli_help};
 
@@ -33,14 +33,16 @@ pub struct UiWorkerLaunchArgs {
     pub is_ui_worker: bool,
     pub isolated_local_secret: bool,
     pub start_minimized: bool,
+    pub start_screenshot: bool,
     pub initial_settings_tab: Option<SettingsTab>,
 }
 
-/// Parses `--ui-worker`, `--isolated-secret`, `--minimized`, and optional `--open-settings <tab>` arguments.
+/// Parses `--ui-worker`, `--isolated-secret`, `--minimized`, `--start-screenshot`, and optional `--open-settings <tab>` arguments.
 pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
     let mut is_ui_worker = false;
     let mut isolated_local_secret = false;
     let mut start_minimized = false;
+    let mut start_screenshot = false;
     let mut initial_settings_tab = None;
     for (arg, value) in cli_options(args) {
         if arg == UI_WORKER_CLI_FLAG {
@@ -49,6 +51,8 @@ pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
             isolated_local_secret = true;
         } else if arg == "--minimized" {
             start_minimized = true;
+        } else if arg == START_SCREENSHOT_CLI_FLAG {
+            start_screenshot = true;
         } else if arg == OPEN_SETTINGS_CLI_FLAG {
             initial_settings_tab = value
                 .and_then(parse_settings_tab_arg)
@@ -61,6 +65,7 @@ pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
         is_ui_worker,
         isolated_local_secret,
         start_minimized,
+        start_screenshot,
         initial_settings_tab,
     }
 }

@@ -205,15 +205,16 @@ impl ShellController {
     /// Launches the background adaptive event pump and opens the initial floating panel
     /// (or parks quietly in capsule/tray standby when `--minimized` is requested at OS login).
     pub fn start(runtime: Rc<AppRuntime>, start_minimized: bool, cx: &mut App) {
-        Self::start_with_initial_settings(runtime, start_minimized, None, cx);
+        Self::start_with_initial_settings(runtime, start_minimized, None, false, cx);
     }
 
     /// Launches the shell controller, optionally opening directly into a specific settings tab
-    /// (used by ephemeral `--ui-worker --open-settings <tab>` spawns from the thin daemon).
+    /// or screenshot capture session for ephemeral `--ui-worker` spawns from the thin daemon.
     pub fn start_with_initial_settings(
         runtime: Rc<AppRuntime>,
         start_minimized: bool,
         initial_settings_tab: Option<SettingsTab>,
+        start_screenshot: bool,
         cx: &mut App,
     ) {
         let (action_tx, action_rx) = mpsc::channel();
@@ -359,20 +360,26 @@ impl ShellController {
 
         if let Some(tab) = initial_settings_tab {
             controller.borrow_mut().show_settings_tab_inline(tab, cx);
+            controller.borrow_mut().restore_persisted_pin_stickers(cx);
+        } else if start_screenshot {
+            let mut shell = controller.borrow_mut();
+            shell.runtime.signal_worker_ready_once();
+            shell.start_screenshot_session(cx);
+            let weak = Rc::clone(&controller);
+            cx.defer(move |cx| weak.borrow_mut().restore_persisted_pin_stickers(cx));
         } else if start_minimized {
             if controller.borrow().runtime.host.is_remote_daemon() {
                 controller.borrow().runtime.signal_worker_ready_once();
-            } else {
-                let blur_mode =
-                    effective_blur_behavior(&controller.borrow().runtime.snapshot_config());
-                if blur_mode == WindowBlurBehavior::DockRightCapsule {
-                    controller.borrow_mut().park_initial_capsule_standby(cx);
-                }
+            } else if effective_blur_behavior(&controller.borrow().runtime.snapshot_config())
+                == WindowBlurBehavior::DockRightCapsule
+            {
+                controller.borrow_mut().park_initial_capsule_standby(cx);
             }
+            controller.borrow_mut().restore_persisted_pin_stickers(cx);
         } else {
             controller.borrow_mut().show_panel(cx);
+            controller.borrow_mut().restore_persisted_pin_stickers(cx);
         }
-        controller.borrow_mut().restore_persisted_pin_stickers(cx);
 
         let pump_ctrl = Rc::clone(&controller);
         cx.spawn(async move |cx| {

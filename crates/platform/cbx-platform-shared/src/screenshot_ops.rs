@@ -102,15 +102,35 @@ pub fn collect_snap_candidates_at(
 }
 
 /// Finds the topmost visible window or UI element (lowest `z_order`) under `cursor_phys` and clips
-/// its rectangle strictly to `display_bounds`.
+/// its rectangle strictly to `display_bounds` with zero heap allocations.
 pub fn hit_test_snap_window(
     windows: &[ScreenWindowRect],
     cursor_phys: ScreenPoint,
     display_bounds: ScreenRect,
 ) -> Option<ScreenRect> {
-    collect_snap_candidates_at(windows, cursor_phys, display_bounds)
-        .into_iter()
-        .next()
+    let (dl, dt, dr, db) = display_bounds;
+    if dr <= dl || db <= dt || !point_in_rect(display_bounds, cursor_phys.0, cursor_phys.1) {
+        return None;
+    }
+
+    let mut best: Option<(u32, ScreenRect)> = None;
+    for win in windows {
+        let (wl, wt, wr, wb) = win.bounds;
+        if wr <= wl || wb <= wt || !point_in_rect(win.bounds, cursor_phys.0, cursor_phys.1) {
+            continue;
+        }
+        let cl = wl.max(dl);
+        let ct = wt.max(dt);
+        let cr = wr.min(dr);
+        let cb = wb.min(db);
+        if cr <= cl || cb <= ct {
+            continue;
+        }
+        if best.is_none_or(|(best_z, _)| win.z_order < best_z) {
+            best = Some((win.z_order, (cl, ct, cr, cb)));
+        }
+    }
+    best.map(|(_, rect)| rect)
 }
 
 /// Encodes a tightly packed top-down 32-bit `BGRA` pixel buffer into lossless `RGBA8` PNG bytes.
@@ -327,5 +347,9 @@ mod tests {
         ];
         let candidates = collect_snap_candidates_at(&windows, (150, 140), (0, 0, 1000, 800));
         assert_eq!(candidates, vec![(120, 120, 220, 160), (100, 100, 900, 700)]);
+        assert_eq!(
+            hit_test_snap_window(&windows, (150, 140), (0, 0, 1000, 800)),
+            candidates.into_iter().next()
+        );
     }
 }

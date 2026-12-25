@@ -356,6 +356,17 @@ impl DisplayBackend for MacosDisplayBackend {
     fn visible_window_rects(&self, exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
         screen_capture::visible_window_rects(exclude_own_windows)
     }
+
+    fn fast_visible_window_rects(&self, exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        screen_capture::fast_visible_window_rects(exclude_own_windows)
+    }
+
+    fn enrich_window_rects_with_ui_elements(
+        &self,
+        exclude_own_windows: bool,
+    ) -> Option<Vec<ScreenWindowRect>> {
+        Some(screen_capture::visible_window_rects(exclude_own_windows))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -316,10 +316,11 @@ impl AppRuntime {
     }
 
     /// Initializes a fast-boot ephemeral `--ui-worker` runtime connected to the parent thin daemon
-    /// over anonymous stdio pipes, hydrating only the first 200 items before first paint.
+    /// over anonymous stdio pipes, hydrating only a compact initial slice before first paint.
     pub fn bootstrap_ui_worker(
         paths: AppPaths,
         isolated_local_secret: bool,
+        fast_screenshot_boot: bool,
     ) -> Result<Rc<Self>, ClipboardXError> {
         let platform =
             crate::platform_bridge::resolve_runtime_platform_bundle(isolated_local_secret);
@@ -330,7 +331,7 @@ impl AppRuntime {
                 isolated_local_secret,
                 start_background_workers: false,
                 sync_os_autostart: false,
-                initial_hot_soft_cap: 200,
+                initial_hot_soft_cap: if fast_screenshot_boot { 16 } else { 200 },
                 ephemeral_ui_worker: true,
             },
             || Ok(()),

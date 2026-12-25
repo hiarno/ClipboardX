@@ -249,7 +249,7 @@ mod native {
     const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
     const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
     const SCK_COMPLETION_TIMEOUT: Duration = Duration::from_secs(4);
-    const SCK_CONTENT_CACHE_TTL: Duration = Duration::from_secs(15);
+    const SCK_CONTENT_CACHE_TTL: Duration = Duration::from_secs(120);
 
     struct CachedSckContent {
         content: ObjcOwnedGuard,
@@ -1273,7 +1273,13 @@ mod native {
         }
     }
 
-    pub(super) fn visible_window_rects(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+    fn collect_fast_cg_windows(
+        exclude_own_windows: bool,
+    ) -> (
+        super::CocoaMultiDisplaySpace,
+        Vec<ScreenWindowRect>,
+        Vec<i32>,
+    ) {
         let (_, space) = appkit::snapshot_display_space();
         let (
             Some(key_number),
@@ -1289,7 +1295,7 @@ mod native {
             cf_str("kCGWindowOwnerName"),
         )
         else {
-            return Vec::new();
+            return (space, Vec::new(), Vec::new());
         };
 
         let opts =
@@ -1301,7 +1307,7 @@ mod native {
         unsafe {
             let raw_list = CGWindowListCopyWindowInfo(opts, K_CG_NULL_WINDOW_ID);
             let Some(list_guard) = CfGuard::from_owned(raw_list) else {
-                return Vec::new();
+                return (space, Vec::new(), Vec::new());
             };
             let count = CFArrayGetCount(list_guard.as_ptr());
             for idx in 0..count {
@@ -1365,6 +1371,15 @@ mod native {
                     })
             })
             .collect();
+        (space, windows, window_pids)
+    }
+
+    pub(super) fn fast_visible_window_rects(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        collect_fast_cg_windows(exclude_own_windows).1
+    }
+
+    pub(super) fn visible_window_rects(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        let (space, windows, window_pids) = collect_fast_cg_windows(exclude_own_windows);
         let elements_by_window = crate::ffi::ax_ui_snap::collect_ax_ui_element_rects_for_windows(
             &windows,
             &window_pids,
@@ -1389,6 +1404,11 @@ pub(crate) fn capture_all_displays(
     exclude_own_windows: bool,
 ) -> Vec<cbx_model::CapturedDisplayFrame> {
     native::capture_all_displays(exclude_own_windows)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn fast_visible_window_rects(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+    native::fast_visible_window_rects(exclude_own_windows)
 }
 
 #[cfg(target_os = "macos")]

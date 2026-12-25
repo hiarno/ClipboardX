@@ -1330,6 +1330,7 @@ impl ShellController {
                         }
                     }
                 })),
+                on_settled: None,
             },
             cx,
         );

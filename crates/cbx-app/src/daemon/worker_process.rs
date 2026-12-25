@@ -11,8 +11,8 @@ use super::ipc::{
     DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, encode_ipc_frame, read_next_ipc_frame,
 };
 use super::{
-    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG,
-    resolve_sibling_ui_binary, settings_tab_cli_token,
+    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, START_SCREENSHOT_CLI_FLAG,
+    UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary, settings_tab_cli_token,
 };
 use cbx_model::SettingsTab;
 
@@ -57,6 +57,7 @@ pub(crate) struct UiWorkerSpawnRequest<'a> {
     pub(crate) data_dir_override: Option<&'a Path>,
     pub(crate) isolated_secret: bool,
     pub(crate) start_minimized: bool,
+    pub(crate) start_screenshot: bool,
     pub(crate) initial_settings_tab: Option<SettingsTab>,
     pub(crate) env_overrides: &'a [(String, String)],
     pub(crate) desktop: Arc<dyn cbx_platform::DesktopBackend>,
@@ -77,6 +78,7 @@ where
         data_dir_override,
         isolated_secret,
         start_minimized,
+        start_screenshot,
         initial_settings_tab,
         env_overrides,
         desktop,
@@ -95,6 +97,9 @@ where
     }
     if start_minimized {
         cmd.arg("--minimized");
+    }
+    if start_screenshot {
+        cmd.arg(START_SCREENSHOT_CLI_FLAG);
     }
     if let Some(dir) = data_dir_override {
         cmd.arg("--data-dir").arg(dir);

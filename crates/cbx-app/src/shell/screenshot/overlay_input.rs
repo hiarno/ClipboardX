@@ -12,10 +12,12 @@ use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::shell::screenshot::actions::{
     accumulate_wheel_steps, format_color_copy_text, hit_test_resize_handle,
+    resolve_screenshot_cursor,
 };
 use crate::shell::screenshot::overlay_view::{
     HANDLE_HIT_RADIUS_LOGICAL, ScreenshotOutcome, ScreenshotOverlayView,
 };
+use crate::shell::screenshot::vector_canvas::split_raster_and_vector_layers;
 
 impl ScreenshotOverlayView {
     pub(crate) fn set_on_selection_started(&mut self, cb: std::rc::Rc<dyn Fn(u32)>) {
@@ -43,9 +45,14 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) {
         if self.editing_text_id.is_none() && !self.ocr_panel.is_open() {
-            if !window.is_window_active()
+            if window.is_window_active() {
+                self.last_focus_request_at = None;
+            } else if self
+                .last_focus_request_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50))
                 && let Some(native) = crate::platform_bridge::extract_native_window_handle(window)
             {
+                self.last_focus_request_at = Some(std::time::Instant::now());
                 self.runtime
                     .platform
                     .window_frame
@@ -65,13 +72,41 @@ impl ScreenshotOverlayView {
             && let Some(pt) = self.local_to_annotation_point(lx, ly)
         {
             self.annotations.pointer_move(pt);
-            self.refresh_annotated_preview_throttled(window, cx);
+            let split = split_raster_and_vector_layers(
+                &self.annotations.items,
+                self.annotations.draft.as_ref(),
+                self.annotations.active_moving_item_id(),
+                self.editing_text_id,
+            );
+            if split.raster_includes_draft || split.raster_moving_active {
+                self.refresh_annotated_preview_throttled(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let state = self.fsm.state();
+        if matches!(state, ScreenshotState::Selected { drag: None, .. }) {
+            let cursor_ctx = self.screenshot_cursor_context();
+            let show_loupe_now = self.annotations.tool == AnnotationTool::Select
+                && cursor_ctx.hovering_inside_selection
+                && self.editing_text_id.is_none()
+                && !self.ocr_panel.is_open();
+            let cursor_now = resolve_screenshot_cursor(cursor_ctx);
+            if !show_loupe_now && !self.last_loupe_visible && cursor_now == self.last_cursor_style {
+                return;
+            }
+            self.last_loupe_visible = show_loupe_now;
+            self.last_cursor_style = cursor_now;
             cx.notify();
             return;
         }
         let pos = self.local_to_physical(lx, ly);
-        self.snap_cycle_index = 0;
-        let snapped_window = hit_test_snap_window(&self.window_rects, pos, self.frame.bounds);
+        let snapped_window = if matches!(state, ScreenshotState::HoverSnap { .. }) {
+            self.snap_cycle_index = 0;
+            hit_test_snap_window(&self.window_rects, pos, self.frame.bounds)
+        } else {
+            None
+        };
         self.apply_fsm_input(
             ScreenshotInput::PointerMove {
                 pos,

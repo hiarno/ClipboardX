@@ -476,6 +476,7 @@ fn should_preinit_logging_for_cli(args: &[String]) -> bool {
                 | "--smoke-test"
                 | daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG
                 | daemon::UI_WORKER_CLI_FLAG
+                | daemon::START_SCREENSHOT_CLI_FLAG
                 | daemon::DAEMON_SMOKE_CLI_FLAG
                 | daemon::ISOLATED_SECRET_CLI_FLAG
                 | daemon::OPEN_SETTINGS_CLI_FLAG
@@ -508,7 +509,11 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
     };
     let log_guard =
         logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::UiWorker);
-    let runtime = match AppRuntime::bootstrap_ui_worker(paths, worker_args.isolated_local_secret) {
+    let runtime = match AppRuntime::bootstrap_ui_worker(
+        paths,
+        worker_args.isolated_local_secret,
+        worker_args.start_screenshot,
+    ) {
         Ok(rt) => rt,
         Err(err) => {
             tracing::error!(error = %err, "ClipboardX ephemeral UI worker bootstrap failed");
@@ -522,6 +527,7 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
 
     let initial_settings = worker_args.initial_settings_tab;
     let start_minimized = worker_args.start_minimized;
+    let start_screenshot = worker_args.start_screenshot;
     build_gpui_application().run(move |cx| {
         init_gpui_kit_with_fonts(cx);
         runtime.emit_startup_migration_toast_if_any();
@@ -529,6 +535,7 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
             runtime,
             start_minimized,
             initial_settings,
+            start_screenshot,
             cx,
         );
     });

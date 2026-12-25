@@ -82,6 +82,19 @@ pub trait DisplayBackend: Send + Sync {
     fn visible_window_rects(&self, _exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
         Vec::new()
     }
+
+    /// Fast top-level visible window enumeration skipping deep Accessibility UI-element IPC.
+    fn fast_visible_window_rects(&self, exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
+        self.visible_window_rects(exclude_own_windows)
+    }
+
+    /// Optional off-critical-path Accessibility UI-element enrichment merged with top-level windows.
+    fn enrich_window_rects_with_ui_elements(
+        &self,
+        _exclude_own_windows: bool,
+    ) -> Option<Vec<ScreenWindowRect>> {
+        None
+    }
 }
 
 /// Headless / unsupported fallback implementation of [`DisplayBackend`].

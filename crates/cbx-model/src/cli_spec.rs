@@ -39,6 +39,7 @@ pub const INSTALL_GNOME_EXTENSION_CLI_FLAG: &str = "--install-gnome-extension";
 pub const DATA_DIR_CLI_FLAG: &str = "--data-dir";
 
 pub const UI_WORKER_CLI_FLAG: &str = "--ui-worker";
+pub const START_SCREENSHOT_CLI_FLAG: &str = "--start-screenshot";
 pub const ISOLATED_SECRET_CLI_FLAG: &str = "--isolated-secret";
 pub const SMOKE_TEST_CLI_FLAG: &str = "--smoke-test";
 pub const DAEMON_SMOKE_CLI_FLAG: &str = "--daemon-smoke-test";
@@ -156,6 +157,15 @@ pub const ALL_CLI_OPTION_SPECS: &[CliOptionSpec] = &[
         public_in_help_and_docs: false,
         help_summary_en: "Spawned ephemeral GPUI UI worker mode",
         help_summary_zh: "双进程按需 GPUI 界面子进程模式",
+    },
+    CliOptionSpec {
+        primary_flag: START_SCREENSHOT_CLI_FLAG,
+        aliases: &[],
+        value_hint: None,
+        arity: CliValueArity::None,
+        public_in_help_and_docs: false,
+        help_summary_en: "Launch the ephemeral UI worker straight into screenshot capture",
+        help_summary_zh: "启动按需 UI 子进程后立即进入截图遮罩",
     },
     CliOptionSpec {
         primary_flag: ISOLATED_SECRET_CLI_FLAG,
