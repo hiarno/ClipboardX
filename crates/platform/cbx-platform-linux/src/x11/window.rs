@@ -8,7 +8,7 @@
 use cbx_model::{
     BASE_DPI, NativeWindowHandle, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
 };
-use cbx_platform_shared::WindowFrameBackend;
+use cbx_platform_shared::{ScreenshotOverlayLayout, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, x11_moveresize_direction};
 
@@ -293,6 +293,92 @@ mod imp {
 }
 
 impl WindowFrameBackend for LinuxX11WindowFrameBackend {
+    fn screenshot_overlay_layout(&self) -> ScreenshotOverlayLayout {
+        ScreenshotOverlayLayout::NativePixelBounds
+    }
+
+    fn defers_screenshot_overlay_show(&self) -> bool {
+        true
+    }
+
+    fn configure_screenshot_overlay_window(&self, handle: NativeWindowHandle, bounds: ScreenRect) {
+        #[cfg(target_os = "linux")]
+        if let NativeWindowHandle::X11Window(raw) = handle {
+            let (l, t, r, b) = bounds;
+            if r <= l || b <= t {
+                return;
+            }
+            let _ = crate::ffi::x11::with_x11(|conn| {
+                let win = crate::ffi::x11::usize_to_ulong(raw.get() as usize);
+                conn.window_rect(win)?;
+                global_window_roles().register(WindowRole::ScreenshotOverlay, raw.get() as usize);
+                conn.move_resize_window(win, l, t, r.saturating_sub(l), b.saturating_sub(t));
+                conn.map_raised(win);
+                if let Some((x, y)) = conn.query_pointer_root()
+                    && cbx_model::point_in_rect(bounds, x, y)
+                {
+                    conn.activate_window(win);
+                }
+                Some(())
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (handle, bounds);
+    }
+
+    fn focus_screenshot_overlay_window(&self, handle: NativeWindowHandle) {
+        #[cfg(target_os = "linux")]
+        if let NativeWindowHandle::X11Window(raw) = handle
+            && global_window_roles().role_of(raw.get() as usize)
+                == Some(WindowRole::ScreenshotOverlay)
+        {
+            let _ = crate::ffi::x11::with_x11(|conn| {
+                let win = crate::ffi::x11::usize_to_ulong(raw.get() as usize);
+                if conn.input_focus_window() != Some(win) {
+                    conn.activate_window(win);
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = handle;
+    }
+
+    fn set_window_visible(&self, handle: NativeWindowHandle, visible: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        if let NativeWindowHandle::X11Window(raw) = handle {
+            return crate::ffi::x11::with_x11(|conn| {
+                let win = crate::ffi::x11::usize_to_ulong(raw.get() as usize);
+                conn.window_rect(win)?;
+                if visible {
+                    conn.map_raised(win);
+                } else {
+                    conn.unmap_window(win);
+                }
+                Some(())
+            })
+            .flatten()
+            .is_some();
+        }
+        let _ = (handle, visible);
+        false
+    }
+
+    fn move_window_visual_to(&self, handle: NativeWindowHandle, x: i32, y: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        if let NativeWindowHandle::X11Window(raw) = handle {
+            return crate::ffi::x11::with_x11(|conn| {
+                let win = crate::ffi::x11::usize_to_ulong(raw.get() as usize);
+                conn.window_rect(win)?;
+                conn.move_window(win, x, y);
+                Some(())
+            })
+            .flatten()
+            .is_some();
+        }
+        let _ = (handle, x, y);
+        false
+    }
+
     fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
         let NativeWindowHandle::X11Window(nz) = handle else {
             return;

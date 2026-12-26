@@ -8,7 +8,7 @@
 //! panicking or reporting false success.
 
 use cbx_model::{ActiveWindowInfo, BASE_DPI, NativeWindowHandle, WindowRole};
-use cbx_platform_shared::{WindowFocusBackend, WindowFrameBackend};
+use cbx_platform_shared::{ScreenshotOverlayLayout, WindowFocusBackend, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
 /// Isolated pure-safe Linux native Wayland window framing backend.
@@ -32,6 +32,10 @@ impl LinuxWaylandWindowFocusBackend {
 }
 
 impl WindowFrameBackend for LinuxWaylandWindowFrameBackend {
+    fn screenshot_overlay_layout(&self) -> ScreenshotOverlayLayout {
+        ScreenshotOverlayLayout::FitDisplay
+    }
+
     fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
         if let NativeWindowHandle::WaylandSurface(nz) = handle
             && matches!(role, WindowRole::Main | WindowRole::PinSticker)

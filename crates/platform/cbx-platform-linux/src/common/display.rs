@@ -42,6 +42,9 @@ mod imp {
     };
 
     pub(super) fn cursor_screen_pos() -> Option<ScreenPoint> {
+        if cbx_platform_shared::should_use_linux_wayland_backends_from_process() {
+            return None;
+        }
         with_x11(|conn| conn.query_pointer_root()).flatten()
     }
 
@@ -175,7 +178,10 @@ impl DisplayBackend for LinuxDisplayBackend {
     fn capture_all_displays(&self, _exclude_own_windows: bool) -> Vec<CapturedDisplayFrame> {
         #[cfg(target_os = "linux")]
         {
-            imp::capture_all_displays().unwrap_or_default()
+            imp::capture_all_displays().unwrap_or_else(|err| {
+                tracing::debug!(error = %err, "Linux screenshot capture did not return an image");
+                Vec::new()
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {

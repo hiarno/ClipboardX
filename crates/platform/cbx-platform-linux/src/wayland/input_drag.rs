@@ -208,18 +208,8 @@ impl InputBackend for LinuxWaylandInputBackend {
         // `1..=9` quick-paste slots so compositors never bombard the user with 9 extra prompts.
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
-            let compact_spec = slots.compact.as_deref().unwrap_or("");
-            let pause_spec = slots.pause.as_deref().unwrap_or("");
-            let queue_trimmed = slots
-                .queue_paste
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match crate::ffi::portal::try_register_portal_hotkeys_with_queue(
-                &slots.toggle,
-                compact_spec,
-                pause_spec,
-                queue_trimmed,
+            match crate::ffi::portal::try_register_portal_hotkeys(
+                slots,
                 required_slot,
                 Arc::clone(&self.toggle_held),
                 Arc::clone(&on_issue),

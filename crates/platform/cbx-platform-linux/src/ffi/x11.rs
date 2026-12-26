@@ -498,14 +498,14 @@ pub(crate) struct XImage {
     pub(crate) height: c_int,
     _xoffset: c_int,
     _format: c_int,
-    _data: *mut c_char,
-    _byte_order: c_int,
+    pub(super) data: *mut c_char,
+    pub(super) byte_order: c_int,
     _bitmap_unit: c_int,
     _bitmap_bit_order: c_int,
     _bitmap_pad: c_int,
     _depth: c_int,
-    _bytes_per_line: c_int,
-    _bits_per_pixel: c_int,
+    pub(super) bytes_per_line: c_int,
+    pub(super) bits_per_pixel: c_int,
     pub(crate) red_mask: c_ulong,
     pub(crate) green_mask: c_ulong,
     pub(crate) blue_mask: c_ulong,
@@ -1312,6 +1312,51 @@ impl X11PixelSampler {
 /// (returning `false` in pure-Wayland sessions without an X11 display connection).
 pub(crate) fn supports_x11_screen_color_picker() -> bool {
     with_pixel_sampler(|sampler| sampler.api.get_image.is_some()).unwrap_or(false)
+}
+
+/// Captures a root-window rectangle as packed BGRA, using XImage's masks on other visuals.
+pub(crate) fn capture_x11_root_bgra(x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+    with_pixel_sampler(|sampler| {
+        let get_image = sampler.api.get_image?;
+        // SAFETY: The pixel sampler exclusively owns this live X11 connection.
+        let root = unsafe { (sampler.api.default_root_window)(sampler.dpy) };
+        let (root_width, root_height) = sampler.root_dimensions(root)?;
+        let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+        if x < 0
+            || y < 0
+            || w == 0
+            || h == 0
+            || x.checked_add(w)? > root_width
+            || y.checked_add(h)? > root_height
+        {
+            return None;
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if len > 256 * 1024 * 1024 {
+            return None;
+        }
+        // SAFETY: The requested rectangle lies within the current root drawable.
+        let raw =
+            unsafe { get_image(sampler.dpy, root, x, y, width, height, ALL_PLANES, Z_PIXMAP) };
+        if raw.is_null() {
+            return None;
+        }
+        let guard = XImageGuard {
+            api: sampler.api,
+            img: raw,
+        };
+        // SAFETY: The non-null XImage and its pixel buffer remain live until the guard drops.
+        let image = unsafe { &*guard.img };
+        if image.width != w || image.height != h || image.data.is_null() {
+            return None;
+        }
+        let get_pixel = sampler.api.get_pixel.or(image.f.get_pixel);
+        // SAFETY: The owned XImage has the requested dimensions and still holds its pixel buffer.
+        unsafe { super::x11_capture::linux_impl::decode_image(raw, get_pixel, len) }
+    })
+    .flatten()
 }
 
 /// Samples a `(2 * radius + 1)^2` pixel grid around `(center_x, center_y)` from the X11 root

@@ -5,6 +5,16 @@ use std::sync::Arc;
 
 use cbx_model::{NativeWindowHandle, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotOverlayLayout {
+    /// The capture's logical coordinates already match the toolkit.
+    CaptureBounds,
+    /// The backend positions the window in physical pixels and the toolkit supplies its scale.
+    NativePixelBounds,
+    /// The capture is a portal image without global placement metadata.
+    FitDisplay,
+}
+
 /// Optional extension for zero-tear atomic window reposition/resize transitions
 /// (for example Windows DWM cloaking and macOS/X11 freeze curtains).
 pub trait AtomicCurtainOps: Send + Sync {
@@ -178,6 +188,11 @@ pub trait WindowFrameBackend: Send + Sync {
         if let Some(ops) = self.atomic_curtain_ops() {
             ops.finish_transition(wait_vsync);
         }
+    }
+
+    /// Whether the overlay needs a different size or coordinate space than the captured frame.
+    fn screenshot_overlay_layout(&self) -> ScreenshotOverlayLayout {
+        ScreenshotOverlayLayout::CaptureBounds
     }
 
     /// Returns `true` when screenshot overlay windows should open hidden (`show: false`) and be

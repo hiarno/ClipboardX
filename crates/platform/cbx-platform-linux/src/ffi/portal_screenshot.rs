@@ -4,9 +4,11 @@
 //! or `XGetImage`, preserving Wayland compositor isolation and surfacing
 //! `CapabilityState::Degraded { RequiresPortalPermission }`.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use cbx_model::CapturedDisplayFrame;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 pub const PORTAL_SCREENSHOT_IFACE: &str = "org.freedesktop.portal.Screenshot";
 
@@ -26,30 +28,42 @@ pub fn parse_portal_file_uri(uri: &str) -> Option<PathBuf> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            decoded.push(val);
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
             continue;
         }
         decoded.push(bytes[i]);
         i += 1;
     }
+    if decoded.contains(&0) || decoded.starts_with(b"//") {
+        return None;
+    }
     String::from_utf8(decoded).ok().map(PathBuf::from)
 }
 
-/// Decodes portal screenshot PNG bytes into a [`CapturedDisplayFrame`] (BGRA8).
-pub fn decode_portal_png_to_frame(png_bytes: &[u8]) -> Result<CapturedDisplayFrame, String> {
-    let rgba = image::load_from_memory(png_bytes)
-        .map_err(|err| format!("portal screenshot PNG decode failed: {err}"))?
-        .into_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return Err("portal screenshot returned empty image".to_owned());
+/// Decodes the portal's image without exceeding the capture buffer budget.
+pub fn decode_portal_image(bytes: &[u8]) -> Result<CapturedDisplayFrame, String> {
+    const MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("portal screenshot format probe failed: {err}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(MAX_FRAME_BYTES);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|err| format!("portal screenshot header failed: {err}"))?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) * 4 > MAX_FRAME_BYTES {
+        return Err("portal screenshot dimensions exceed the capture budget".to_owned());
     }
+    let rgba = DynamicImage::from_decoder(decoder)
+        .map_err(|err| format!("portal screenshot decode failed: {err}"))?
+        .into_rgba8();
     let mut bgra_bytes = rgba.into_raw();
     let (pixels, _) = bgra_bytes.as_chunks_mut::<4>();
     for px in pixels {
@@ -72,28 +86,37 @@ pub fn decode_portal_png_to_frame(png_bytes: &[u8]) -> Result<CapturedDisplayFra
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_impl {
     use std::collections::HashMap;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::fs::File;
+    use std::io::Read;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     use cbx_model::CapturedDisplayFrame;
-    use zbus::blocking::{Connection, MessageIterator, Proxy};
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::blocking::{Proxy, connection::Builder};
+    use zbus::zvariant::{OwnedObjectPath, Value};
 
     use super::{
-        PORTAL_SCREENSHOT_IFACE, decode_portal_png_to_frame, is_portal_screenshot_supported,
+        PORTAL_SCREENSHOT_IFACE, decode_portal_image, is_portal_screenshot_supported,
         parse_portal_file_uri,
     };
+    use crate::ffi::portal::{
+        PORTAL_DEST, PORTAL_OBJECT_PATH, PORTAL_REQUEST_IFACE, next_portal_token,
+        subscribe_portal_signals, wait_for_portal_response,
+    };
 
-    const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
-    const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+    const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(45);
+    const MAX_PORTAL_FILE_BYTES: u64 = 96 * 1024 * 1024;
 
     /// Probes `org.freedesktop.portal.Screenshot.version` over the session D-Bus.
     pub(crate) fn probe_portal_screenshot() -> bool {
-        let Ok(conn) = Connection::session() else {
+        let Ok(conn) = Builder::session()
+            .and_then(|builder| builder.method_timeout(Duration::from_secs(2)).build())
+        else {
             return false;
         };
         let Ok(proxy) = Proxy::new(
             &conn,
-            PORTAL_BUS_NAME,
+            PORTAL_DEST,
             PORTAL_OBJECT_PATH,
             PORTAL_SCREENSHOT_IFACE,
         ) else {
@@ -105,71 +128,60 @@ pub(crate) mod linux_impl {
 
     /// Captures the Wayland desktop exclusively via `org.freedesktop.portal.Screenshot`.
     pub(crate) fn capture_via_xdg_portal_screenshot() -> Result<Vec<CapturedDisplayFrame>, String> {
-        let conn = Connection::session()
-            .map_err(|err| String::from(format!("Wayland portal D-Bus session failed: {err}")))?;
+        let conn = Builder::session()
+            .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
+            .map_err(|err| format!("Wayland portal D-Bus session failed: {err}"))?;
         let proxy = Proxy::new(
             &conn,
-            PORTAL_BUS_NAME,
+            PORTAL_DEST,
             PORTAL_OBJECT_PATH,
             PORTAL_SCREENSHOT_IFACE,
         )
-        .map_err(|err| String::from(format!("Wayland Screenshot portal proxy failed: {err}")))?;
+        .map_err(|err| format!("Wayland Screenshot portal proxy failed: {err}"))?;
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let token = format!("cbx_ss_{nonce}");
-        let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-        options.insert("handle_token", Value::from(token.as_str()));
-        options.insert("interactive", Value::from(false));
+        let token = next_portal_token("screenshot");
+        let options: HashMap<&str, Value<'_>> = HashMap::from([
+            ("handle_token", Value::from(token.as_str())),
+            ("interactive", Value::from(false)),
+        ]);
+        // Subscribe before the method call. Some portals respond before the method reply is read.
+        let mut responses = subscribe_portal_signals(&conn, PORTAL_REQUEST_IFACE)
+            .map_err(|err| format!("Wayland Screenshot portal subscription failed: {err}"))?;
 
         let req_path: OwnedObjectPath = proxy
             .call("Screenshot", &("", options))
-            .map_err(|err| String::from(format!("Wayland portal Screenshot RPC failed: {err}")))?;
-
-        let stream = MessageIterator::from(&conn);
-        for msg in stream {
-            let Ok(msg) = msg else {
-                continue;
-            };
-            let hdr = msg.header();
-            if hdr.path().map(|p| p.as_str()) != Some(req_path.as_str()) {
-                continue;
-            }
-            if hdr.member().map(|m| m.as_str()) != Some("Response") {
-                continue;
-            }
-            let (code, results): (u32, HashMap<String, OwnedValue>) =
-                msg.body().deserialize().map_err(|err| {
-                    String::from(format!(
-                        "Wayland portal Screenshot response decode failed: {err}"
-                    ))
-                })?;
-            if code != 0 {
-                return Err(String::from(format!(
-                    "Wayland portal Screenshot declined or cancelled (code {code})"
-                )));
-            }
-            let uri_val = results.get("uri").ok_or_else(|| {
-                String::from("Wayland portal Screenshot response missing uri".to_owned())
-            })?;
-            let uri_str: String = uri_val.clone().try_into().map_err(|err| {
-                String::from(format!("Wayland portal Screenshot uri invalid: {err}"))
-            })?;
-            let path = parse_portal_file_uri(&uri_str)
-                .ok_or_else(|| String::from(format!("invalid portal screenshot URI: {uri_str}")))?;
-            let png_bytes = std::fs::read(&path).map_err(|err| {
-                String::from(format!("failed to read portal screenshot file: {err}"))
-            })?;
-            let _ = std::fs::remove_file(&path);
-            let frame = decode_portal_png_to_frame(&png_bytes)?;
-            return Ok(vec![frame]);
+            .map_err(|err| format!("Wayland portal Screenshot RPC failed: {err}"))?;
+        let (code, results) = wait_for_portal_response(
+            &conn,
+            &mut responses,
+            req_path.as_str(),
+            &AtomicBool::new(false),
+            SCREENSHOT_TIMEOUT,
+        )?;
+        if code != 0 {
+            return Err(format!(
+                "Wayland portal Screenshot declined or cancelled (code {code})"
+            ));
         }
-
-        Err(String::from(
-            "Wayland portal Screenshot closed before Response signal".to_owned(),
-        ))
+        let uri = results
+            .get("uri")
+            .and_then(|value| <&str>::try_from(value).ok())
+            .ok_or_else(|| "Wayland portal Screenshot response missing its image URI".to_owned())?;
+        let path = parse_portal_file_uri(uri)
+            .ok_or_else(|| "Invalid portal screenshot file URI".to_owned())?;
+        if !path.is_file() {
+            return Err("Portal screenshot URI does not refer to a regular file".to_owned());
+        }
+        let file =
+            File::open(&path).map_err(|err| format!("Failed to open portal screenshot: {err}"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PORTAL_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("Failed to read portal screenshot: {err}"))?;
+        if bytes.len() as u64 > MAX_PORTAL_FILE_BYTES {
+            return Err("Portal screenshot file exceeds the capture budget".to_owned());
+        }
+        Ok(vec![decode_portal_image(&bytes)?])
     }
 }
 
@@ -184,6 +196,9 @@ mod tests {
             Some(PathBuf::from("/tmp/ClipboardX Shot.png"))
         );
         assert_eq!(parse_portal_file_uri("https://example.com/a.png"), None);
+        assert_eq!(parse_portal_file_uri("file://elsewhere/tmp/shot.png"), None);
+        assert_eq!(parse_portal_file_uri("file:///tmp/%zz.png"), None);
+        assert_eq!(parse_portal_file_uri("file:///tmp/%00.png"), None);
     }
 
     #[test]
@@ -195,9 +210,79 @@ mod tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let frame = decode_portal_png_to_frame(&png).unwrap();
+        let frame = decode_portal_image(&png).unwrap();
         assert_eq!((frame.width_px, frame.height_px), (2, 1));
         assert_eq!(&frame.bgra_bytes[0..4], &[30, 120, 250, 255]);
         assert_eq!(&frame.bgra_bytes[4..8], &[200, 20, 10, 255]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated dbus-run-session"]
+    fn receives_portal_screenshot_response_emitted_before_method_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::ffi::portal::{
+            PORTAL_DEST, PORTAL_OBJECT_PATH, PORTAL_REQUEST_IFACE, sanitize_dbus_sender_token,
+        };
+        use std::collections::HashMap;
+        use zbus::{
+            Connection, fdo,
+            message::Header,
+            zvariant::{OwnedObjectPath, OwnedValue, Value},
+        };
+
+        struct ScreenshotService(String);
+
+        #[zbus::interface(name = "org.freedesktop.portal.Screenshot")]
+        impl ScreenshotService {
+            async fn screenshot(
+                &self,
+                _parent: &str,
+                options: HashMap<String, OwnedValue>,
+                #[zbus(header)] header: Header<'_>,
+                #[zbus(connection)] conn: &Connection,
+            ) -> fdo::Result<OwnedObjectPath> {
+                let invalid =
+                    || fdo::Error::InvalidArgs("missing sender or request token".to_owned());
+                let sender = header.sender().ok_or_else(invalid)?;
+                let token = options
+                    .get("handle_token")
+                    .and_then(|value| <&str>::try_from(value).ok())
+                    .ok_or_else(invalid)?;
+                let sender_token = sanitize_dbus_sender_token(sender.as_str());
+                let request = format!("{PORTAL_OBJECT_PATH}/request/{sender_token}/{token}");
+                let results = HashMap::from([("uri", Value::from(self.0.as_str()))]);
+                conn.emit_signal(
+                    Some(sender.as_str()),
+                    request.as_str(),
+                    PORTAL_REQUEST_IFACE,
+                    "Response",
+                    &(0_u32, results),
+                )
+                .await?;
+                OwnedObjectPath::try_from(request)
+                    .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("cbx-portal-test-{}.png", std::process::id()));
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]));
+        image.save(&path)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let _portal = zbus::blocking::connection::Builder::session()?
+                .name(PORTAL_DEST)?
+                .serve_at(
+                    PORTAL_OBJECT_PATH,
+                    ScreenshotService(format!("file://{}", path.display())),
+                )?
+                .build()?;
+            let frames = linux_impl::capture_via_xdg_portal_screenshot()?;
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].bgra_bytes, [3, 2, 1, 255, 3, 2, 1, 255]);
+            assert!(path.is_file());
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(path);
+        result
     }
 }

@@ -21,6 +21,16 @@ use crate::shell::screenshot::actions::execute_copy_action;
 use crate::shell::screenshot::toolbar::ORDERED_TOOLBAR_SELECTORS;
 use crate::shell::screenshot::{ScreenshotOutcome, ScreenshotOverlayView};
 
+#[test]
+fn portal_canvas_fits_wide_capture_without_resampling_pixels() {
+    let mut frame = (*make_synthetic_frame(384, 108)).clone();
+    super::fit_capture_to_display(&mut frame, 128.0, 80.0);
+    assert_eq!((frame.logical_width, frame.logical_height), (128.0, 36.0));
+    assert_eq!(frame.scale_factor, 3.0);
+    assert_eq!(frame.bounds, (0, 0, 384, 108));
+    assert_eq!(frame.bgra_bytes.len(), 384 * 108 * 4);
+}
+
 fn make_synthetic_frame(width: u32, height: u32) -> Arc<CapturedDisplayFrame> {
     let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
     for y in 0..height as usize {

@@ -58,7 +58,7 @@
 | macOS 托盘（左键切换面板 + 零 GPU 原生 `NSMenu` 右键菜单）、零 GPU 常驻主线程 `NSApplication` Accessory 事件泵、纯原生零 Metal `NSPanel + NSVisualEffectView + CAGradientLayer` 侧边小胶囊、双进程热分离（20s 热驻留后无闪烁原地交接退出 `ClipboardX-ui`），以及默认零 Metal 纯 2D `IOSurface + CALayer` 软件光栅呈现（`gpui-pre-apple`/`gpui-pre-macos` 共享 `gpui-pre-swrast` 内核，空闲 100ms/2s 与遮挡期自动 `IOSurfaceSetPurgeable` 回收，支持 `GPUI_MACOS_RENDERER=metal` 回退） | `crates/platform/cbx-platform-macos/src/desktop.rs` + `src/ffi/{daemon_host,capsule}.rs` + `GXSZone/gpui-pre-patches` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 / 统一系统分配器内存回收（全进程使用 `std::alloc::System` 共享 Apple `libsystem_malloc` 避免 `IOAccelerator` 内存池滞留，经 Darwin `RTLD_DEFAULT = -2` 动态解析调用 `malloc_zone_pressure_relief(NULL, 0)` 立即归还空闲杂志页） | `crates/platform/cbx-platform-macos/src/system.rs` + `src/ffi/memory.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
-| Linux X11 `XShmGetImage`（`dlopen` `libXext.so.6` + RAII SysV SHM 守卫）自动回退 `XGetImage` 多屏抓帧、EWMH `_NET_CLIENT_LIST_STACKING` 窗口吸附枚举、屏幕放大镜像素采样，以及纯 Wayland 仅经 `zbus` `org.freedesktop.portal.Screenshot` 抓帧（能力态 `Degraded { RequiresPortalPermission }`，严禁在 Wayland 下调用 `XGetImage`） | `crates/platform/cbx-platform-linux/src/common/display.rs` + `src/ffi/{x11_capture,portal_screenshot}.rs` |
+| Linux X11 `XGetImage` 全屏多显示器抓帧、EWMH 当前桌面窗口吸附、取色采样与物理坐标遮罩定位。Wayland 由 `zbus` Screenshot Portal 授权和抓帧，并把整张合成图适配到编辑窗口 | [Linux 显示后端](../../crates/platform/cbx-platform-linux/src/common/display.rs) + [X11 截图](../../crates/platform/cbx-platform-linux/src/ffi/x11_capture.rs) + [Wayland 截图](../../crates/platform/cbx-platform-linux/src/ffi/portal_screenshot.rs) |
 | Linux X11 自有 `Display*` 错误隔离（外部连接与 `BadLength` 原样透传）、`bytes_after` 有界多块窗口属性读取、剪贴板读写与 `INCR` 增量分片（写侧引用计数退订外部 `PropertyChangeMask`、同槽位非 `INCR` 复用取消与零窗口拦截；读侧 600ms 块间刷新 + 5s 总上限、`bytes_after` 显式删属性、按目标隔离属性、非文本超限 Fail-Closed 与读后 owner 防撕裂） | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `src/ffi/{x11,x11_conn,x11_clipboard,x11_incr}.rs` |
 | Linux X11 粘贴注入或 XDND 拖拽（原生 X11 与强制 XWayland 启动） | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
 | Linux Wayland 原生零子进程 Data-Control 协议（纯 Rust 直连 `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`、事务式 `SCM_RIGHTS` `MSG_CTRUNC` 零泄漏回滚与确定性 FIFO `BoundedOfferRing`）、GNOME Shell 45–50 伴生桥接扩展（Mutter 内核侧 `transferCap` 限流、UTF-8 码点边界安全裁剪与常驻复用连接 D-Bus 工作线程）、按需 XDG `org.freedesktop.portal.Clipboard`（`Start()` 前预订阅信号 + `EINTR` 抗中断管道 I/O）与极端受限回退 | `crates/platform/cbx-platform-linux/src/wayland/{clipboard,window}.rs` + `src/ffi/{wayland_wire,wayland_data_control,unix_ancillary,gnome_extension,gnome_bridge,portal_clipboard,wl_cli}.rs` |
@@ -76,9 +76,15 @@
 - 窗口吸附先使用 DWM 外框。后台 UI Automation 补充可读控件边界，优先查询光标所在窗口。控件不可读或超时时保留窗口级吸附，同一窗口内可用 `Tab` 切换候选。
 - Windows OCR 子进程在结构化模式下返回识别文本及归一化行框，供选区和贴图原地选字。二维码与条码在同一子进程离线解码。直接调用原有纯文本模式时仍输出文本。[Windows OCR 后端](../../crates/platform/cbx-platform-win/src/system.rs) · [条码解码](../../crates/platform/cbx-platform-win/src/ffi/barcode.rs)
 
+## 4. Linux 截图与贴图
+
+- Linux 新配置默认 `F1` 截图、`F3` 贴剪贴板内容。X11 注册系统热键，Wayland 在合成器支持时通过 GlobalShortcuts Portal 注册截图和贴图，提示用户授予快捷键。[Wayland 热键后端](../../crates/platform/cbx-platform-linux/src/ffi/portal.rs)
+- X11 按 RandR 显示器完整物理范围抓取根窗口，保留任务栏在画面中的位置。遮罩按物理坐标覆盖输出，GPUI 窗口缩放率用于选区坐标换算。窗口吸附使用当前 EWMH 桌面的可见窗口和装饰范围。[X11 窗口后端](../../crates/platform/cbx-platform-linux/src/x11/window.rs)
+- Wayland 由 Screenshot Portal 处理授权。先订阅响应再请求截图，超时后结束等待，解码时限制文件和像素大小。截图选区始终按原图像素导出。Wayland 下的窗口与贴图位置由合成器决定。[Wayland 截图](../../crates/platform/cbx-platform-linux/src/ffi/portal_screenshot.rs)
+
 ---
 
-## 4. 三端各模块实机验收证据分级表
+## 5. 三端各模块实机验收证据分级表
 
 | 验证等级 | 证据形态与环境边界 | 覆盖子系统与自动化测试锚点 |
 | :--- | :--- | :--- |
@@ -89,6 +95,6 @@
 
 ---
 
-## 5. 自动化架构公理门禁
+## 6. 自动化架构公理门禁
 
 由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene,design_system,docs_sync}.rs`）结合作用域感知词法状态机剥离注释、字符串字面量与仅限 `#[cfg(test)]` 的测试条目，自动校验全部 31 项架构与文档同步不变量（涵盖 14-Crate DAG、全节路径 TOML 依赖与包别名审计、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、三端 PE/GLIBC 打包校验门禁、1,500 行高内聚上限，以及 `CHANGELOG.md` / Markdown 相对链接 / `LESSONS.md` 公理锚点 / 声明式 `CliSpec` 与官网双语 CLI 文档 100% 同步）。此外，`cbx-platform-shared` 通过可选扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）与诚实默认实现隔离单平台专有能力，避免 Wayland 等受限后端重复空壳样板。

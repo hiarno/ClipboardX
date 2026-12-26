@@ -1,8 +1,4 @@
-//! Linux X11 multi-monitor capture (`XShmGetImage` via `dlopen` `libXext.so.6` with automatic
-//! `XGetImage` fallback) and EWMH `_NET_CLIENT_LIST_STACKING` visible window enumeration.
-//!
-//! Never invoked on Wayland sessions — Wayland capture routes exclusively through
-//! `ffi::portal_screenshot` (`org.freedesktop.portal.Screenshot`).
+//! Full-monitor X11 capture and EWMH window snapping, using physical root coordinates.
 
 use cbx_model::{ScreenRect, ScreenWindowRect};
 
@@ -17,7 +13,7 @@ pub fn reverse_ewmh_stacking_to_z_order(
         if own_window_ids.contains(&win_id) {
             continue;
         }
-        if bounds.2 - bounds.0 < 24 || bounds.3 - bounds.1 < 24 {
+        if bounds.2.saturating_sub(bounds.0) < 24 || bounds.3.saturating_sub(bounds.1) < 24 {
             continue;
         }
         let z = out.len() as u32;
@@ -31,330 +27,176 @@ pub fn reverse_ewmh_stacking_to_z_order(
     out
 }
 
-/// Converts 32-bit XImage pixel words into packed BGRA8 with opaque alpha.
-pub fn ximage_pixels_to_bgra(
-    width: u32,
-    height: u32,
-    bytes_per_line: usize,
-    bits_per_pixel: u32,
-    data: &[u8],
-) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let mut bgra = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
-    let bpp_bytes = (bits_per_pixel / 8).max(3) as usize;
-    for y in 0..h {
-        let row_off = y.saturating_mul(bytes_per_line);
-        for x in 0..w {
-            let src = row_off.saturating_add(x.saturating_mul(bpp_bytes));
-            let dst = (y * w + x) * 4;
-            if let Some(px) = data.get(src..src + 3) {
-                bgra[dst] = px[0];
-                bgra[dst + 1] = px[1];
-                bgra[dst + 2] = px[2];
-                bgra[dst + 3] = 255;
-            }
+/// Clips RandR outputs to the current root and collapses mirrored outputs.
+#[cfg(any(target_os = "linux", test))]
+fn capture_rects(root: ScreenRect, outputs: &[ScreenRect]) -> Vec<ScreenRect> {
+    let mut rects = Vec::new();
+    for &(l, t, r, b) in outputs {
+        let clipped = (l.max(root.0), t.max(root.1), r.min(root.2), b.min(root.3));
+        if clipped.0 < clipped.2 && clipped.1 < clipped.3 && !rects.contains(&clipped) {
+            rects.push(clipped);
         }
     }
-    bgra
+    if rects.is_empty() && root.0 < root.2 && root.1 < root.3 {
+        rects.push(root);
+    }
+    rects
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_impl {
-    use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    use std::ptr::{null, null_mut};
-    use std::sync::OnceLock;
+    use std::ffi::{c_int, c_ulong};
 
-    use cbx_model::{CapturedDisplayFrame, ScreenRect, ScreenWindowRect};
+    use cbx_model::{CapturedDisplayFrame, ScreenWindowRect, WindowRole};
+    use cbx_platform_shared::{extract_masked_pixel_rgb, global_window_roles};
 
-    use super::{reverse_ewmh_stacking_to_z_order, ximage_pixels_to_bgra};
-    use crate::ffi::x11::{X11_ZPIXMAP, XImage, with_x11};
+    use super::{capture_rects, reverse_ewmh_stacking_to_z_order};
+    use crate::ffi::x11::{
+        XA_CARDINAL, XA_WINDOW, XImage, capture_x11_root_bgra, u64_to_ulong, ulong_to_u64,
+        ulong_to_usize, with_x11,
+    };
 
-    const IPC_PRIVATE: c_int = 0;
-    const IPC_CREAT: c_int = 0o1000;
-    const IPC_RMID: c_int = 0;
-
-    #[repr(C)]
-    struct XShmSegmentInfo {
-        shmseg: c_ulong,
-        shmid: c_int,
-        shmaddr: *mut c_char,
-        read_only: c_int,
-    }
-
-    type FnXShmQueryExtension = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type FnXShmCreateImage = unsafe extern "C" fn(
-        *mut c_void,
-        *mut c_void,
-        c_uint,
-        c_int,
-        *mut c_char,
-        *mut XShmSegmentInfo,
-        c_uint,
-        c_uint,
-    ) -> *mut XImage;
-    type FnXShmAttach = unsafe extern "C" fn(*mut c_void, *mut XShmSegmentInfo) -> c_int;
-    type FnXShmDetach = unsafe extern "C" fn(*mut c_void, *mut XShmSegmentInfo) -> c_int;
-    type FnXShmGetImage =
-        unsafe extern "C" fn(*mut c_void, c_ulong, *mut XImage, c_int, c_int, c_ulong) -> c_int;
-
-    struct XShmLib {
-        query_extension: FnXShmQueryExtension,
-        create_image: FnXShmCreateImage,
-        attach: FnXShmAttach,
-        detach: FnXShmDetach,
-        get_image: FnXShmGetImage,
-    }
-
-    // SAFETY: `XShmLib` holds immutable function pointers resolved once via `dlopen(RTLD_NOW)`.
-    unsafe impl Send for XShmLib {}
-    // SAFETY: Function pointers are stateless and safe to invoke across threads.
-    unsafe impl Sync for XShmLib {}
-
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn shmget(key: c_int, size: usize, shmflg: c_int) -> c_int;
-        fn shmat(shmid: c_int, shmaddr: *const c_void, shmflg: c_int) -> *mut c_void;
-        fn shmdt(shmaddr: *const c_void) -> c_int;
-        fn shmctl(shmid: c_int, cmd: c_int, buf: *mut c_void) -> c_int;
-    }
-
-    fn load_xshm_lib() -> Option<&'static XShmLib> {
-        static LIB: OnceLock<Option<XShmLib>> = OnceLock::new();
-        LIB.get_or_init(|| {
-            const RTLD_NOW: c_int = 2;
-            // SAFETY: Static NUL-terminated library name passed to `dlopen`.
-            let handle = unsafe { dlopen(c"libXext.so.6".as_ptr(), RTLD_NOW) };
-            if handle.is_null() {
-                return None;
-            }
-            // SAFETY: Resolves standard MIT-SHM symbols from the loaded `libXext.so.6`.
-            unsafe {
-                let q = dlsym(handle, c"XShmQueryExtension".as_ptr());
-                let c = dlsym(handle, c"XShmCreateImage".as_ptr());
-                let a = dlsym(handle, c"XShmAttach".as_ptr());
-                let d = dlsym(handle, c"XShmDetach".as_ptr());
-                let g = dlsym(handle, c"XShmGetImage".as_ptr());
-                if q.is_null() || c.is_null() || a.is_null() || d.is_null() || g.is_null() {
-                    return None;
-                }
-                Some(XShmLib {
-                    query_extension: std::mem::transmute::<*mut c_void, FnXShmQueryExtension>(q),
-                    create_image: std::mem::transmute::<*mut c_void, FnXShmCreateImage>(c),
-                    attach: std::mem::transmute::<*mut c_void, FnXShmAttach>(a),
-                    detach: std::mem::transmute::<*mut c_void, FnXShmDetach>(d),
-                    get_image: std::mem::transmute::<*mut c_void, FnXShmGetImage>(g),
-                })
-            }
-        })
-        .as_ref()
-    }
-
-    struct ShmGuard {
-        shmid: c_int,
-        addr: *mut c_void,
-    }
-
-    impl Drop for ShmGuard {
-        fn drop(&mut self) {
-            if !self.addr.is_null() && (self.addr as isize) != -1 {
-                // SAFETY: Detaches the SysV shared memory segment acquired via `shmat`.
-                unsafe {
-                    let _ = shmdt(self.addr);
-                }
-            }
-            if self.shmid >= 0 {
-                // SAFETY: Marks the SysV shared memory segment for removal once detached.
-                unsafe {
-                    let _ = shmctl(self.shmid, IPC_RMID, null_mut());
-                }
-            }
-        }
-    }
-
-    fn try_capture_rect_xshm(
-        display: *mut c_void,
-        root: c_ulong,
-        visual: *mut c_void,
-        depth: c_uint,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        destroy_image: unsafe extern "C" fn(*mut XImage) -> c_int,
+    /// Converts a live XImage with its stride, byte order and color masks intact.
+    pub(in crate::ffi) unsafe fn decode_image(
+        raw: *mut XImage,
+        pixel_reader: Option<unsafe extern "C" fn(*mut XImage, c_int, c_int) -> c_ulong>,
+        len: usize,
     ) -> Option<Vec<u8>> {
-        let shm = load_xshm_lib()?;
-        // SAFETY: Queries MIT-SHM availability on the open X11 display connection.
-        if unsafe { (shm.query_extension)(display) } == 0 {
-            return None;
-        }
-        let mut info = XShmSegmentInfo {
-            shmseg: 0,
-            shmid: -1,
-            shmaddr: null_mut(),
-            read_only: 0,
-        };
-        // SAFETY: Creates an XShm image header for the target monitor dimensions.
-        let ximg = unsafe {
-            (shm.create_image)(
-                display,
-                visual,
-                depth,
-                X11_ZPIXMAP,
-                null_mut(),
-                &mut info,
-                w,
-                h,
-            )
-        };
-        if ximg.is_null() {
-            return None;
-        }
-        // SAFETY: `ximg` is non-null and initialized by `XShmCreateImage`.
-        let (bytes_per_line, bpp) = unsafe { ((*ximg).bytes_per_line, (*ximg).bits_per_pixel) };
-        let byte_len = (bytes_per_line.max(0) as usize).checked_mul(h as usize)?;
-        if byte_len == 0 {
-            // SAFETY: Destroys `ximg` created above.
-            unsafe {
-                let _ = destroy_image(ximg);
+        // SAFETY: The caller holds the XImage guard and has validated the image and its geometry.
+        let image = unsafe { &*raw };
+        let (w, h) = (image.width, image.height);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        let stride = usize::try_from(image.bytes_per_line).ok()?;
+        let row_bytes = w as usize * 4;
+        if image.bits_per_pixel == 32
+            && image.byte_order == 0
+            && stride >= row_bytes
+            && (image.red_mask, image.green_mask, image.blue_mask) == (0xff0000, 0xff00, 0xff)
+        {
+            // SAFETY: XGetImage allocated one stride per row and the layout was checked above.
+            let rows = unsafe {
+                std::slice::from_raw_parts(image.data.cast::<u8>(), stride.checked_mul(h as usize)?)
+            };
+            for row in rows.chunks(stride) {
+                bytes.extend_from_slice(&row[..row_bytes]);
             }
-            return None;
-        }
-        // SAFETY: Allocates private SysV shared memory segment for MIT-SHM capture.
-        let shmid = unsafe { shmget(IPC_PRIVATE, byte_len, IPC_CREAT | 0o600) };
-        if shmid < 0 {
-            // SAFETY: Destroys `ximg` created above.
-            unsafe {
-                let _ = destroy_image(ximg);
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
             }
-            return None;
-        }
-        // SAFETY: Attaches the newly allocated shared memory segment.
-        let addr = unsafe { shmat(shmid, null(), 0) };
-        let _guard = ShmGuard { shmid, addr };
-        if addr.is_null() || (addr as isize) == -1 {
-            // SAFETY: Destroys `ximg` created above.
-            unsafe {
-                let _ = destroy_image(ximg);
-            }
-            return None;
-        }
-        info.shmid = shmid;
-        info.shmaddr = addr.cast::<c_char>();
-        // SAFETY: Assigns backing shared memory pointer into `ximg` before `XShmAttach`.
-        unsafe {
-            (*ximg).data = info.shmaddr;
-        }
-        // SAFETY: Attaches `info` to the X server.
-        let attached = unsafe { (shm.attach)(display, &mut info) } != 0;
-        if !attached {
-            // SAFETY: Destroys `ximg` created above.
-            unsafe {
-                let _ = destroy_image(ximg);
-            }
-            return None;
-        }
-        // SAFETY: Captures root window region into shared memory via `XShmGetImage`.
-        let ok = unsafe { (shm.get_image)(display, root, ximg, x, y, !0u64 as c_ulong) } != 0;
-        let out = if ok {
-            // SAFETY: `addr` spans `byte_len` readable bytes filled by `XShmGetImage`.
-            let slice = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), byte_len) };
-            Some(ximage_pixels_to_bgra(
-                w,
-                h,
-                bytes_per_line as usize,
-                bpp as u32,
-                slice,
-            ))
         } else {
-            None
-        };
-        // SAFETY: Detaches shared memory segment from the X server and frees `ximg`.
-        unsafe {
-            let _ = (shm.detach)(display, &mut info);
-            let _ = destroy_image(ximg);
+            let get_pixel = pixel_reader?;
+            for row in 0..h {
+                for col in 0..w {
+                    // SAFETY: The coordinates are within this live XImage.
+                    let raw_pixel = unsafe { get_pixel(raw, col, row) };
+                    let color = extract_masked_pixel_rgb(
+                        ulong_to_u64(raw_pixel),
+                        ulong_to_u64(image.red_mask),
+                        ulong_to_u64(image.green_mask),
+                        ulong_to_u64(image.blue_mask),
+                    );
+                    bytes.extend_from_slice(&[color.b, color.g, color.r, 255]);
+                }
+            }
         }
-        out
+        Some(bytes)
     }
 
-    /// Captures all X11 monitors using `XShmGetImage` with automatic `XGetImage` fallback.
     pub(crate) fn capture_all_x11_displays() -> Result<Vec<CapturedDisplayFrame>, String> {
-        let frames = with_x11(|conn| {
-            let monitors = conn.query_all_monitor_work_areas();
-            let rects: Vec<ScreenRect> = if monitors.is_empty() {
-                conn.default_screen_size()
-                    .map(|(w, h)| vec![(0, 0, w, h)])
-                    .unwrap_or_default()
-            } else {
-                monitors
-            };
-            let mut out = Vec::with_capacity(rects.len());
-            for (idx, bounds) in rects.into_iter().enumerate() {
-                let w = (bounds.2 - bounds.0).max(0) as u32;
-                let h = (bounds.3 - bounds.1).max(0) as u32;
-                if w == 0 || h == 0 {
-                    continue;
-                }
-                let bgra = conn
-                    .capture_root_region_xshm_or_fallback(
-                        bounds.0,
-                        bounds.1,
-                        w,
-                        h,
-                        try_capture_rect_xshm,
-                    )
-                    .or_else(|| {
-                        conn.capture_root_region_xgetimage(bounds.0, bounds.1, w, h)
-                            .map(|(bpl, bpp, raw)| ximage_pixels_to_bgra(w, h, bpl, bpp, &raw))
-                    });
-                if let Some(bgra_bytes) = bgra {
-                    out.push(CapturedDisplayFrame {
-                        display_id: idx as u32 + 1,
-                        bounds,
-                        scale_factor: 1.0,
-                        logical_x: bounds.0 as f32,
-                        logical_y: bounds.1 as f32,
-                        logical_width: w as f32,
-                        logical_height: h as f32,
-                        width_px: w,
-                        height_px: h,
-                        bgra_bytes,
-                    });
-                }
-            }
-            out
+        let rects = with_x11(|conn| {
+            let root = conn
+                .window_rect(conn.root())
+                .or_else(|| conn.default_screen_dimensions().map(|(w, h)| (0, 0, w, h)))?;
+            let outputs = conn.query_xrandr_displays().unwrap_or_default();
+            Some(capture_rects(root, &outputs))
         })
-        .unwrap_or_default();
+        .flatten()
+        .ok_or_else(|| "X11 capture could not read root window geometry".to_owned())?;
+
+        let frames: Vec<_> = rects
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, bounds)| {
+                let w = bounds.2.checked_sub(bounds.0)? as u32;
+                let h = bounds.3.checked_sub(bounds.1)? as u32;
+                let bgra_bytes = capture_x11_root_bgra(bounds.0, bounds.1, w, h)?;
+                Some(CapturedDisplayFrame {
+                    display_id: idx as u32 + 1,
+                    bounds,
+                    scale_factor: 1.0,
+                    logical_x: bounds.0 as f32,
+                    logical_y: bounds.1 as f32,
+                    logical_width: w as f32,
+                    logical_height: h as f32,
+                    width_px: w,
+                    height_px: h,
+                    bgra_bytes,
+                })
+            })
+            .collect();
 
         if frames.is_empty() {
-            Err("X11 capture (XShmGetImage / XGetImage) produced zero display frames".to_owned())
+            Err("XGetImage returned no display frames".to_owned())
         } else {
             Ok(frames)
         }
     }
 
-    /// Enumerates visible X11 top-level windows from EWMH `_NET_CLIENT_LIST_STACKING`.
+    /// Enumerates windows visible on the current EWMH desktop in front-to-back order.
     pub(crate) fn list_x11_visible_windows(exclude_own_windows: bool) -> Vec<ScreenWindowRect> {
-        let _ = CStr::from_bytes_with_nul(b"_NET_CLIENT_LIST_STACKING\0");
         with_x11(|conn| {
-            let stacking = conn.query_net_client_list_stacking();
-            let own: Vec<u64> = if exclude_own_windows {
-                cbx_platform_shared::global_window_roles()
-                    .all_registered_raw_handles()
-                    .into_iter()
-                    .map(|raw| raw as u64)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let mut pairs = Vec::with_capacity(stacking.len());
-            for win_id in stacking {
-                if let Some(rect) = conn.window_rect(win_id as c_ulong) {
-                    pairs.push((win_id, rect));
-                }
-            }
-            reverse_ewmh_stacking_to_z_order(&pairs, &own)
+            let root = conn.root();
+            let clients = conn.atom("_NET_CLIENT_LIST_STACKING");
+            let stacking = conn.read_u64_prop(root, clients, XA_WINDOW);
+            let current_desktop = conn.atom("_NET_CURRENT_DESKTOP");
+            let desktop = conn
+                .read_u64_prop(root, current_desktop, XA_CARDINAL)
+                .first()
+                .copied();
+            let window_desktop = conn.atom("_NET_WM_DESKTOP");
+            let extents = conn.atom("_NET_FRAME_EXTENTS");
+            let roles = global_window_roles();
+            let candidates: Vec<_> = stacking
+                .into_iter()
+                .filter_map(|id| {
+                    let window = u64_to_ulong(id);
+                    let role = roles.role_of(ulong_to_usize(window));
+                    if exclude_own_windows
+                        && role != Some(WindowRole::PinSticker)
+                        && (role.is_some() || conn.window_pid(window) == Some(std::process::id()))
+                    {
+                        return None;
+                    }
+                    if conn.window_has_net_wm_state(window, "_NET_WM_STATE_HIDDEN")
+                        || desktop
+                            .zip(
+                                conn.read_u64_prop(window, window_desktop, XA_CARDINAL)
+                                    .first()
+                                    .copied(),
+                            )
+                            .is_some_and(|(active, assigned)| {
+                                assigned != active && assigned != u64::from(u32::MAX)
+                            })
+                    {
+                        return None;
+                    }
+
+                    let (l, t, r, b) = conn.window_rect(window)?;
+                    let decorations = conn.read_u64_prop(window, extents, XA_CARDINAL);
+                    let bounds = match decorations.as_slice() {
+                        &[left, right, top, bottom] => (
+                            l.saturating_sub(i32::try_from(left).unwrap_or(0)),
+                            t.saturating_sub(i32::try_from(top).unwrap_or(0)),
+                            r.saturating_add(i32::try_from(right).unwrap_or(0)),
+                            b.saturating_add(i32::try_from(bottom).unwrap_or(0)),
+                        ),
+                        _ => (l, t, r, b),
+                    };
+                    Some((id, bounds))
+                })
+                .collect();
+            reverse_ewmh_stacking_to_z_order(&candidates, &[])
         })
         .unwrap_or_default()
     }
@@ -381,9 +223,42 @@ mod tests {
     }
 
     #[test]
-    fn ximage_pixels_to_bgra_sets_opaque_alpha() {
-        let raw = vec![10, 20, 30, 0, 40, 50, 60, 0];
-        let bgra = ximage_pixels_to_bgra(2, 1, 8, 32, &raw);
-        assert_eq!(bgra, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    fn screenshot_uses_full_monitor_bounds_and_deduplicates_mirrors() {
+        let root = (0, 0, 3840, 1080);
+        let outputs = [
+            (0, 0, 1920, 1080),
+            (1920, -40, 4000, 1080),
+            (0, 0, 1920, 1080),
+        ];
+        assert_eq!(
+            capture_rects(root, &outputs),
+            [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)]
+        );
+        assert_eq!(capture_rects(root, &[]), [root]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private X11 display such as Xvfb"]
+    fn captures_full_x11_root_with_opaque_pixels() {
+        let frames = linux_impl::capture_all_x11_displays().expect("capture from isolated X11");
+        let root = crate::ffi::x11::with_x11(|conn| conn.window_rect(conn.root()))
+            .flatten()
+            .expect("root bounds");
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.bounds, root);
+        assert_eq!(
+            frame.bgra_bytes.len(),
+            (frame.width_px * frame.height_px * 4) as usize
+        );
+        assert!(
+            frame
+                .bgra_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
     }
 }

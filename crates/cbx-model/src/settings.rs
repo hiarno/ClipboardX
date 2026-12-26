@@ -794,7 +794,7 @@ impl PortablePreferences {
         } else {
             default_queue_paste_hotkey()
         };
-        let (screenshot_hotkey, pin_clipboard_hotkey) = if os.is_windows() {
+        let (screenshot_hotkey, pin_clipboard_hotkey) = if os.is_windows() || os.is_linux() {
             ("F1".to_owned(), "F3".to_owned())
         } else {
             (default_screenshot_hotkey(), String::new())

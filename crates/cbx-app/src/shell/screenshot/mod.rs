@@ -21,9 +21,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_model::{
-    CapabilityBlockReason, CapabilityState, CapturedDisplayFrame, ClipboardPayload,
-    NativeWindowHandle, ScreenshotAction, WindowRole,
+    CapabilityBlockReason, CapabilityDegradeReason, CapabilityState, CapturedDisplayFrame,
+    ClipboardPayload, NativeWindowHandle, ScreenshotAction, WindowRole,
 };
+use cbx_platform_shared::ScreenshotOverlayLayout;
 use cbx_ui_primitives::ensure_embedded_fonts_registered;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
@@ -71,6 +72,28 @@ pub(crate) struct OpenScreenshotOverlay {
     pub(crate) view: Entity<ScreenshotOverlayView>,
 }
 
+fn set_capture_scale(frame: &mut CapturedDisplayFrame, scale: f32) {
+    if !scale.is_finite() || scale <= 0.25 {
+        return;
+    }
+    frame.scale_factor = scale;
+    frame.logical_x = frame.bounds.0 as f32 / scale;
+    frame.logical_y = frame.bounds.1 as f32 / scale;
+    frame.logical_width = frame.width_px as f32 / scale;
+    frame.logical_height = frame.height_px as f32 / scale;
+}
+
+fn fit_capture_to_display(frame: &mut CapturedDisplayFrame, width: f32, height: f32) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let scale = frame
+        .scale_factor
+        .max(frame.width_px as f32 / width)
+        .max(frame.height_px as f32 / height);
+    set_capture_scale(frame, scale);
+}
+
 impl ShellController {
     /// Starts a multi-display screenshot session:
     /// 1. Checks [`cbx_model::PlatformCapabilities::screen_capture_state()`] — when blocked,
@@ -86,7 +109,10 @@ impl ShellController {
 
         let caps = live_capabilities();
         match caps.screen_capture_state() {
-            CapabilityState::Supported => {}
+            CapabilityState::Supported
+            | CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission,
+            } => {}
             CapabilityState::Degraded { reason } => {
                 if !self.ensure_screen_recording_permission(reason.locale_key()) {
                     return;
@@ -229,13 +255,28 @@ impl ShellController {
         focus_this_display: bool,
         cx: &mut App,
     ) {
+        let placement = self
+            .runtime
+            .platform
+            .window_frame
+            .screenshot_overlay_layout();
+        if placement == ScreenshotOverlayLayout::FitDisplay
+            && let Some(display) = cx.primary_display()
+        {
+            let size = display.visible_bounds().size;
+            fit_capture_to_display(
+                &mut raw_frame,
+                f32::from(size.width),
+                f32::from(size.height),
+            );
+        }
+
         let bgra = std::mem::take(&mut raw_frame.bgra_bytes);
         let gpu_image = if bgra.is_empty() {
             None
         } else {
             CachedGpuImage::from_bgra_image(raw_frame.width_px, raw_frame.height_px, bgra)
         };
-        let frame = Arc::new(raw_frame);
         let window_rects = launch.window_rects.clone();
         let initial_cursor_phys = launch.initial_cursor_phys;
         let compositor = launch.compositor;
@@ -248,10 +289,10 @@ impl ShellController {
             .window_frame
             .defers_screenshot_overlay_show();
         let logical_bounds = Bounds::new(
-            point(px(frame.logical_x), px(frame.logical_y)),
+            point(px(raw_frame.logical_x), px(raw_frame.logical_y)),
             size(
-                px(frame.logical_width.max(1.0)),
-                px(frame.logical_height.max(1.0)),
+                px(raw_frame.logical_width.max(1.0)),
+                px(raw_frame.logical_height.max(1.0)),
             ),
         );
 
@@ -276,7 +317,7 @@ impl ShellController {
         let action_tx_sel = self.action_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         let wake_sel = Rc::clone(&self.wake_drain);
-        let frame_bounds = frame.bounds;
+        let frame_bounds = raw_frame.bounds;
         let built_view_slot: Rc<RefCell<Option<Entity<ScreenshotOverlayView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_writer = Rc::clone(&built_view_slot);
@@ -284,6 +325,10 @@ impl ShellController {
         let native_writer = Rc::clone(&native_slot);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            if placement == ScreenshotOverlayLayout::NativePixelBounds {
+                set_capture_scale(&mut raw_frame, window.scale_factor());
+            }
+            let frame = Arc::new(raw_frame);
             let native = extract_native_window_handle(window);
             native_writer.set(native);
             let on_outcome: Rc<dyn Fn(ScreenshotOutcome)> = Rc::new(move |outcome| {
