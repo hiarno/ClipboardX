@@ -794,6 +794,11 @@ impl PortablePreferences {
         } else {
             default_queue_paste_hotkey()
         };
+        let (screenshot_hotkey, pin_clipboard_hotkey) = if os.is_windows() {
+            ("F1".to_owned(), "F3".to_owned())
+        } else {
+            (default_screenshot_hotkey(), String::new())
+        };
 
         Self {
             locale: Locale::ZhCn,
@@ -801,8 +806,8 @@ impl PortablePreferences {
             compact_hotkey: default_compact_hotkey(),
             pause_hotkey: default_pause_hotkey(),
             queue_paste_hotkey,
-            screenshot_hotkey: default_screenshot_hotkey(),
-            pin_clipboard_hotkey: String::new(),
+            screenshot_hotkey,
+            pin_clipboard_hotkey,
             screenshot_save_dir: None,
             quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix::Disabled,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,

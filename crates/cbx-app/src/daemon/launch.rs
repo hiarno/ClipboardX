@@ -187,11 +187,17 @@ fn run_native_ocr_worker_and_exit() -> ! {
     let provider = PlatformBundle::detect().system.native_ocr_provider();
     let exit_code = match std::io::stdin().read_to_end(&mut png_bytes) {
         Ok(_) => match provider.recognize_png(&png_bytes, lang_hint.as_deref()) {
-            Ok(output) => {
-                let _ = std::io::stdout().write_all(output.full_text.as_bytes());
-                let _ = std::io::stdout().flush();
-                0
-            }
+            Ok(output) => match write_native_ocr_result(
+                std::io::stdout().lock(),
+                &output,
+                args.iter().any(|arg| arg == "--structured"),
+            ) {
+                Ok(()) => 0,
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr(), "write OCR result failed: {err}");
+                    1
+                }
+            },
             Err(err) => {
                 let _ = writeln!(std::io::stderr(), "{err}");
                 1
@@ -203,6 +209,19 @@ fn run_native_ocr_worker_and_exit() -> ! {
         }
     };
     std::process::exit(exit_code);
+}
+
+fn write_native_ocr_result(
+    mut writer: impl Write,
+    output: &cbx_model::OcrOutput,
+    structured: bool,
+) -> std::io::Result<()> {
+    if structured {
+        serde_json::to_writer(&mut writer, output)?;
+    } else {
+        writer.write_all(output.full_text.as_bytes())?;
+    }
+    writer.flush()
 }
 
 pub(crate) fn confirm_startup(
@@ -447,12 +466,35 @@ pub(crate) fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitC
 }
 
 #[cfg(test)]
-mod relaunch_tests {
+mod tests {
     use std::path::PathBuf;
 
     use cbx_platform::PlatformBundle;
 
     use super::*;
+
+    #[test]
+    fn native_ocr_stdout_preserves_clickable_blocks_in_structured_mode() -> std::io::Result<()> {
+        let output = cbx_model::OcrOutput {
+            full_text: "示例\nSecond line".to_owned(),
+            provider_id: "native.windows.winrt".to_owned(),
+            blocks: vec![cbx_model::OcrTextBlock {
+                text: "Second line".to_owned(),
+                bounds: cbx_model::OcrNormalizedRect::clamped(0.125, 0.5, 0.5, 0.125),
+                confidence: 1.0,
+            }],
+        };
+        let mut stdout = Vec::new();
+        write_native_ocr_result(&mut stdout, &output, true)?;
+        assert_eq!(
+            serde_json::from_slice::<cbx_model::OcrOutput>(&stdout)?,
+            output
+        );
+        stdout.clear();
+        write_native_ocr_result(&mut stdout, &output, false)?;
+        assert_eq!(stdout, output.full_text.as_bytes());
+        Ok(())
+    }
 
     #[test]
     fn counterexample_relaunch_missing_executable_returns_error() {

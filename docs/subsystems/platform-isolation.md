@@ -43,11 +43,11 @@
 
 | 故障现象 | 唯一落刀文件 |
 | :--- | :--- |
-| Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐、全屏截图 `WS_EX_TOPMOST` 浮窗、贴图 `WS_EX_TRANSPARENT` 幽灵鼠标穿透与按句柄定位/显隐 | `crates/platform/cbx-platform-win/src/window.rs` |
+| Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐、截图遮罩按物理坐标定位后置顶显示、跨屏焦点接力、贴图鼠标穿透与按句柄定位/异步显隐 | [Windows 窗口后端](../../crates/platform/cbx-platform-win/src/window.rs) |
 | Windows 系统路径定位（`explorer.exe /select,"<path>"` 剥离 `\\?\` / `\\?\UNC\`、解码 `file://` URI 与相对路径绝对化）、确认弹窗、默认编辑器、WinMM `waveOut` 15s 租约音效与 WinRT OCR | `crates/platform/cbx-platform-win/src/system.rs` + `src/ffi/audio.rs` |
 | Windows `Win+V` 无锁环形缓冲钩子（15s 静默卸钩自愈看门狗）或 `SendInput` 粘贴 | `crates/platform/cbx-platform-win/src/input.rs` + `src/ffi/kbd_hook.rs` |
 | Windows 剪贴板非空 `HWND_MESSAGE` 监听、90ms 突发合并、锁外 `CF_HDROP` 本地卷探盘、挂起延迟渲染 owner 防死锁、双格式图片写入与单锁原子 4 项隐私标记发射 | `crates/platform/cbx-platform-win/src/clipboard.rs` |
-| Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护）、全屏多显示器 `BitBlt`（复用 `ScreenDcGuard` / `MemoryDcGuard` / `DibSectionGuard` / `SelectedObjectGuard`）与 `EnumWindows` + DWM `DWMWA_EXTENDED_FRAME_BOUNDS` 窗口吸附枚举 | `crates/platform/cbx-platform-win/src/display.rs` |
+| Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样、多显示器 `BitBlt` 冻结（含负坐标和 RAII 句柄保护）、`EnumWindows` + DWM 窗口吸附、后台 UI Automation 控件吸附 | [Windows 显示后端](../../crates/platform/cbx-platform-win/src/display.rs) + [UI Automation](../../crates/platform/cbx-platform-win/src/ffi/ui_automation.rs) |
 | Windows 拖出文本/图片/文件及 `28×28` 浮动圆角徽章到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
 | macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略、盲拖仅走原生门禁（`performWindowDragWithEvent:` 校验 `LeftMouseDown` 与 `windowNumber` + `NSEventTrackingRunLoopMode` 回退），以及全屏截图透明无阴影浮窗（`NSScreenSaverWindowLevel` 跨所有 Space 无动画覆盖）、`setIgnoresMouseEvents:` 鼠标穿透与按 `NativeWindowHandle` 定位/显隐 | `crates/platform/cbx-platform-macos/src/window.rs` + `src/ffi/overlay_window.rs` |
@@ -69,7 +69,16 @@
 
 ---
 
-## 3. 三端各模块实机验收证据分级表
+## 3. Windows 截图与贴图
+
+- Windows 新配置默认 `F1` 截图、`F3` 贴剪贴板内容。已有用户设置及显式禁用值继续生效。截图内按 `T` 将选区贴回桌面，`Ctrl+C` 或 `Enter` 复制，`Ctrl+S` 保存，`O` 识别选区。
+- 抓屏沿用 `BitBlt` 的桌面合成结果与系统录屏保护。每块显示器使用独立遮罩，按物理坐标定位后显示。跨屏键盘焦点通过窗口消息切换。
+- 窗口吸附先使用 DWM 外框。后台 UI Automation 补充可读控件边界，优先查询光标所在窗口。控件不可读或超时时保留窗口级吸附，同一窗口内可用 `Tab` 切换候选。
+- Windows OCR 子进程在结构化模式下返回识别文本及归一化行框，供选区和贴图原地选字。二维码与条码在同一子进程离线解码。直接调用原有纯文本模式时仍输出文本。[Windows OCR 后端](../../crates/platform/cbx-platform-win/src/system.rs) · [条码解码](../../crates/platform/cbx-platform-win/src/ffi/barcode.rs)
+
+---
+
+## 4. 三端各模块实机验收证据分级表
 
 | 验证等级 | 证据形态与环境边界 | 覆盖子系统与自动化测试锚点 |
 | :--- | :--- | :--- |
@@ -80,6 +89,6 @@
 
 ---
 
-## 4. 自动化架构公理门禁
+## 5. 自动化架构公理门禁
 
 由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene,design_system,docs_sync}.rs`）结合作用域感知词法状态机剥离注释、字符串字面量与仅限 `#[cfg(test)]` 的测试条目，自动校验全部 31 项架构与文档同步不变量（涵盖 14-Crate DAG、全节路径 TOML 依赖与包别名审计、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、三端 PE/GLIBC 打包校验门禁、1,500 行高内聚上限，以及 `CHANGELOG.md` / Markdown 相对链接 / `LESSONS.md` 公理锚点 / 声明式 `CliSpec` 与官网双语 CLI 文档 100% 同步）。此外，`cbx-platform-shared` 通过可选扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）与诚实默认实现隔离单平台专有能力，避免 Wayland 等受限后端重复空壳样板。

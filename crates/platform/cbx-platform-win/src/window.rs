@@ -111,30 +111,34 @@ mod frame {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
-        HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
-        HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
-        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE,
-        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
+        LWA_ALPHA, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE,
+        SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, ShowWindowAsync, WM_APP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+        WM_SETICON, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
     use windows::core::PCWSTR;
 
     use crate::ffi::layered_curtain;
     use crate::ffi::win32_hwnd::{
-        apply_capture_protection_to_hwnd, bind_main_hwnd, compute_visual_rect_for_main_hwnd,
-        corner_radius_for_hwnd, forward_to_original_wndproc, install_wndproc_subclass,
-        is_hwnd_live, is_no_activate_click_mode, monitor_work_area_at_point,
-        monitor_work_area_for_window, non_client_size_delta, query_window_dpi,
-        resize_hit_slop_for_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
+        ThreadInputAttachGuard, apply_capture_protection_to_hwnd, bind_main_hwnd,
+        compute_visual_rect_for_main_hwnd, corner_radius_for_hwnd, forward_to_original_wndproc,
+        install_wndproc_subclass, is_hwnd_live, is_no_activate_click_mode,
+        monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
+        query_window_dpi, resize_hit_slop_for_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
         shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
+
+    const WM_FOCUS_SCREENSHOT_OVERLAY: u32 = WM_APP + 0x54;
 
     pub(super) fn set_main_window_capture_protection(enabled: bool) -> bool {
         apply_capture_protection(
@@ -274,25 +278,6 @@ mod frame {
                     raw,
                     is_hwnd_live,
                 );
-                if is_hwnd_live(raw) {
-                    let hwnd = HWND(raw as *mut core::ffi::c_void);
-                    // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
-                    unsafe {
-                        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                        let next_ex =
-                            ex | (WS_EX_TOPMOST.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
-                        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(HWND_TOPMOST),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                        );
-                    }
-                }
             }
             _ => {}
         }
@@ -313,12 +298,18 @@ mod frame {
             return;
         }
         let hwnd = HWND(raw as *mut core::ffi::c_void);
-        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)` and `(x, y, w, h)` are strictly positive dimensions.
+        bind_window_role(WindowRole::ScreenshotOverlay, handle);
+        let wrapper = screenshot_overlay_wndproc as *const () as isize;
+        global_subclass_chain_table().register_wrapper_proc(wrapper);
+        // SAFETY: `hwnd` is a live GPUI window. This runs outside the GPUI borrow so the initial
+        // hidden move can deliver `WM_DPICHANGED` before the exact physical bounds are shown.
         unsafe {
+            install_wndproc_subclass(hwnd, wrapper);
+            suppress_dwm_frame_and_shadow(hwnd);
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next_ex = ex | (WS_EX_TOPMOST.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-            let _ = SetWindowPos(
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW.0 as isize);
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+            if let Err(err) = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
                 x,
@@ -326,7 +317,67 @@ mod frame {
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
+            ) {
+                tracing::warn!(error = %err, "failed to show Windows screenshot overlay");
+                return;
+            }
+            activate_overlay_under_cursor(hwnd);
+        }
+    }
+
+    pub(super) fn focus_screenshot_overlay_window(handle: NativeWindowHandle) {
+        if let NativeWindowHandle::Win32Hwnd(raw) = handle {
+            let hwnd = HWND(raw.get() as *mut core::ffi::c_void);
+            // SAFETY: A posted message defers activation until the GPUI callback has returned.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_FOCUS_SCREENSHOT_OVERLAY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    unsafe extern "system" fn screenshot_overlay_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_FOCUS_SCREENSHOT_OVERLAY {
+            if global_window_roles().role_of(hwnd.0 as usize) == Some(WindowRole::ScreenshotOverlay)
+            {
+                // SAFETY: The registered HWND is dispatching this message on its owner thread.
+                unsafe { activate_overlay_under_cursor(hwnd) };
+            }
+            return LRESULT(0);
+        }
+        // SAFETY: Preserves the GPUI WNDPROC, including its WM_NCDESTROY cleanup.
+        unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe fn activate_overlay_under_cursor(hwnd: HWND) {
+        let mut cursor = POINT::default();
+        let mut rect = RECT::default();
+        // SAFETY: The caller owns this live window and both output pointers refer to stack values.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || GetCursorPos(&mut cursor).is_err()
+                || GetWindowRect(hwnd, &mut rect).is_err()
+                || !(rect.left..rect.right).contains(&cursor.x)
+                || !(rect.top..rect.bottom).contains(&cursor.y)
+            {
+                return;
+            }
+            let foreground = GetForegroundWindow();
+            if foreground != hwnd && !SetForegroundWindow(hwnd).as_bool() && !foreground.0.is_null()
+            {
+                let tid = GetWindowThreadProcessId(foreground, None);
+                let _attached = ThreadInputAttachGuard::try_attach(GetCurrentThreadId(), tid);
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
     }
 
@@ -339,26 +390,22 @@ mod frame {
             return false;
         }
         let hwnd = HWND(raw as *mut core::ffi::c_void);
-        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+        // SAFETY: `hwnd` is a live sticker window. GPUI creates these without WS_EX_LAYERED.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let flags = (WS_EX_TRANSPARENT.0 as isize) | (WS_EX_LAYERED.0 as isize);
-            let next_ex = if enabled {
-                ex | flags
-            } else {
-                ex & !(WS_EX_TRANSPARENT.0 as isize)
-            };
+            let next_ex = if enabled { ex | flags } else { ex & !flags };
+            if next_ex == ex {
+                return true;
+            }
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-            SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
-            .is_ok()
+            if enabled
+                && SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA).is_err()
+            {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                return false;
+            }
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & flags == next_ex & flags
         }
     }
 
@@ -371,11 +418,10 @@ mod frame {
             return false;
         }
         let hwnd = HWND(raw as *mut core::ffi::c_void);
-        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+        // SAFETY: Posts the visibility change to the live window without reentering GPUI.
         unsafe {
-            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            ShowWindowAsync(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }).as_bool()
         }
-        true
     }
 
     pub(super) fn move_window_visual_to(
@@ -391,19 +437,27 @@ mod frame {
             return false;
         }
         let hwnd = HWND(raw as *mut core::ffi::c_void);
-        // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                phys_x,
-                phys_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
+        let initial_dpi = query_window_dpi(hwnd);
+        let place = || {
+            // SAFETY: `hwnd` is a live sticker window and this move does not activate or resize it.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    phys_x,
+                    phys_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
             .is_ok()
-        }
+        };
+        // GPUI follows the DPI-change suggested rectangle while crossing displays. Reapply the
+        // requested origin after it adopts the new DPI, retaining the newly scaled dimensions.
+        place()
+            && (!super::should_realign_win32_mixed_dpi(initial_dpi, query_window_dpi(hwnd))
+                || place())
     }
 
     pub(super) fn unbind_window_role(role: WindowRole, expected: Option<NativeWindowHandle>) {
@@ -1189,12 +1243,20 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         crate::ffi::layered_curtain::finish_atomic_window_transition(wait_vsync);
     }
 
+    fn defers_screenshot_overlay_show(&self) -> bool {
+        true
+    }
+
     fn configure_screenshot_overlay_window(
         &self,
         handle: NativeWindowHandle,
         phys_bounds: ScreenRect,
     ) {
         frame::configure_screenshot_overlay_window(handle, phys_bounds);
+    }
+
+    fn focus_screenshot_overlay_window(&self, handle: NativeWindowHandle) {
+        frame::focus_screenshot_overlay_window(handle);
     }
 
     fn set_window_click_through(&self, handle: NativeWindowHandle, enabled: bool) -> bool {

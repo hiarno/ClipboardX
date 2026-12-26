@@ -6,10 +6,9 @@
 //! so mixed Retina (2x) and external (1x) monitors map without overlap or coordinate drift.
 
 use crate::ffi::cocoa_display::CocoaMultiDisplaySpace;
-use cbx_model::{
-    CapturedDisplayFrame, ScreenPixelGrid, ScreenPoint, ScreenRect, ScreenWindowRect,
-    select_work_area_for_point,
-};
+#[cfg(target_os = "macos")]
+use cbx_model::{CapturedDisplayFrame, ScreenWindowRect};
+use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
 use cbx_platform_shared::{DisplayBackend, clamp_color_picker_grid_radius};
 
 #[cfg(target_os = "macos")]

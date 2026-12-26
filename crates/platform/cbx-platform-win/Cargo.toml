@@ -19,6 +19,8 @@ cbx-platform-shared.workspace = true
 global-hotkey.workspace = true
 image.workspace = true
 mimalloc = { workspace = true, optional = true }
+rxing = { version = "0.9.4", default-features = false, features = ["encoding_rs", "full_barcode_format_support", "multi_barcode_readers"] }
+serde_json.workspace = true
 tracing.workspace = true
 tray-icon.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Accessibility"] }

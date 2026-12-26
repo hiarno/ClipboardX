@@ -1,6 +1,8 @@
 //! Windows multi-monitor HiDPI display work-area discovery, physical pointer geometry queries,
 //! and RAII-guarded GDI 32-bit DIB screen pixel-grid sampling for the color picker magnifier.
 
+#[cfg(any(target_os = "windows", test))]
+use cbx_model::ScreenWindowRect;
 use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect};
 use cbx_platform_shared::DisplayBackend;
 
@@ -14,6 +16,38 @@ impl WinDisplayBackend {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn append_snap_rects(
+    out: &mut Vec<ScreenWindowRect>,
+    window: ScreenWindowRect,
+    children: Vec<ScreenRect>,
+) {
+    let (left, top, right, bottom) = window.bounds;
+    let mut children: Vec<_> = children
+        .into_iter()
+        .filter_map(|(l, t, r, b)| {
+            let rect = (l.max(left), t.max(top), r.min(right), b.min(bottom));
+            let width = i64::from(rect.2) - i64::from(rect.0);
+            let height = i64::from(rect.3) - i64::from(rect.1);
+            (width >= 16 && height >= 16 && rect != window.bounds)
+                .then(|| (width.saturating_mul(height), rect))
+        })
+        .collect();
+    children.sort_unstable();
+    children.dedup();
+    for (_, bounds) in children {
+        out.push(ScreenWindowRect {
+            bounds,
+            z_order: out.len() as u32,
+            ..window.clone()
+        });
+    }
+    out.push(ScreenWindowRect {
+        z_order: out.len() as u32,
+        ..window
+    });
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::ffi::c_void;
@@ -22,7 +56,7 @@ mod win_impl {
     use cbx_model::{CapturedDisplayFrame, ScreenPixelGrid, ScreenRect, ScreenWindowRect};
     use cbx_platform_shared::{
         clamp_color_picker_grid_radius, compute_virtual_desktop_clipped_grid_region,
-        decode_bgra32_grid_to_rgb,
+        decode_bgra32_grid_to_rgb, global_window_roles,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
@@ -461,17 +495,13 @@ mod win_impl {
             )
         };
         if monitors.is_empty() {
-            return Err(String::from(
-                "no active Win32 displays found for BitBlt capture".to_owned(),
-            ));
+            return Err("no active Win32 displays found for BitBlt capture".to_owned());
         }
 
-        let screen_dc = ScreenDcGuard::acquire().ok_or_else(|| {
-            String::from("GetDC(None) failed for BitBlt screen capture".to_owned())
-        })?;
-        let mem_dc = MemoryDcGuard::create_compatible(Some(screen_dc.raw())).ok_or_else(|| {
-            String::from("CreateCompatibleDC failed for BitBlt screen capture".to_owned())
-        })?;
+        let screen_dc = ScreenDcGuard::acquire()
+            .ok_or_else(|| "GetDC(None) failed for BitBlt screen capture".to_owned())?;
+        let mem_dc = MemoryDcGuard::create_compatible(Some(screen_dc.raw()))
+            .ok_or_else(|| "CreateCompatibleDC failed for BitBlt screen capture".to_owned())?;
 
         let mut frames = Vec::with_capacity(monitors.len());
         for (idx, (display_id, bounds)) in monitors.into_iter().enumerate() {
@@ -481,11 +511,10 @@ mod win_impl {
                 continue;
             }
             let dib =
-                DibSectionGuard::create(mem_dc.raw(), w as i32, h as i32).ok_or_else(|| {
-                    String::from("CreateDIBSection failed for BitBlt capture".to_owned())
-                })?;
+                DibSectionGuard::create_top_down_32bpp(Some(screen_dc.raw()), w as i32, h as i32)
+                    .ok_or_else(|| "CreateDIBSection failed for BitBlt capture".to_owned())?;
             let _selected = SelectedObjectGuard::select(mem_dc.raw(), dib.raw_gdi_obj())
-                .ok_or_else(|| String::from("SelectObject failed for BitBlt capture".to_owned()))?;
+                .ok_or_else(|| "SelectObject failed for BitBlt capture".to_owned())?;
             // SAFETY: Both `screen_dc` and `mem_dc` with `dib` selected are valid for the call.
             let blitted = unsafe {
                 BitBlt(
@@ -543,6 +572,7 @@ mod win_impl {
         struct EnumCtx {
             exclude_own_windows: bool,
             own_pid: u32,
+            stickers: Vec<usize>,
             out: Vec<ScreenWindowRect>,
         }
 
@@ -559,7 +589,10 @@ mod win_impl {
             unsafe {
                 let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
-            if ctx.exclude_own_windows && pid == ctx.own_pid {
+            if ctx.exclude_own_windows
+                && pid == ctx.own_pid
+                && !ctx.stickers.contains(&(hwnd.0 as usize))
+            {
                 return BOOL(1);
             }
             let mut cloaked = 0u32;
@@ -604,6 +637,7 @@ mod win_impl {
         let mut ctx = EnumCtx {
             exclude_own_windows,
             own_pid: std::process::id(),
+            stickers: global_window_roles().pin_stickers(),
             out: Vec::new(),
         };
         // SAFETY: `enum_windows_cb` runs synchronously while `ctx` stays pinned on stack.
@@ -656,11 +690,51 @@ impl DisplayBackend for WinDisplayBackend {
         &self,
         _exclude_own_windows: bool,
     ) -> Vec<cbx_model::CapturedDisplayFrame> {
-        win_impl::capture_all_displays().unwrap_or_default()
+        win_impl::capture_all_displays().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Windows screenshot capture failed");
+            Vec::new()
+        })
     }
 
     fn visible_window_rects(&self, exclude_own_windows: bool) -> Vec<cbx_model::ScreenWindowRect> {
         win_impl::list_visible_windows(exclude_own_windows)
+    }
+
+    fn enrich_window_rects_with_ui_elements(
+        &self,
+        exclude_own_windows: bool,
+    ) -> Option<Vec<ScreenWindowRect>> {
+        use cbx_model::point_in_rect;
+        use cbx_platform_shared::global_window_roles;
+
+        let windows = win_impl::list_visible_windows(exclude_own_windows);
+        let stickers = global_window_roles().pin_stickers();
+        let mut targets: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| !stickers.contains(&(window.window_id as usize)))
+            .collect();
+        if let Some((x, y)) = self.cursor_screen_pos()
+            && let Some(index) = targets
+                .iter()
+                .position(|(_, window)| point_in_rect(window.bounds, x, y))
+        {
+            targets[..=index].rotate_right(1);
+        }
+        let handles: Vec<usize> = targets
+            .iter()
+            .map(|(_, window)| window.window_id as usize)
+            .collect();
+        let rects = crate::ffi::ui_automation::element_rects_for_windows(&handles)?;
+        let mut by_window = vec![Vec::new(); windows.len()];
+        for ((index, _), children) in targets.into_iter().zip(rects) {
+            by_window[index] = children;
+        }
+        let mut out = Vec::with_capacity(windows.len());
+        for (window, children) in windows.into_iter().zip(by_window) {
+            append_snap_rects(&mut out, window, children);
+        }
+        Some(out)
     }
 }
 
@@ -693,6 +767,52 @@ impl DisplayBackend for WinDisplayBackend {
         _radius: u32,
     ) -> Option<ScreenPixelGrid> {
         None
+    }
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+    use cbx_platform_shared::screenshot_ops::collect_snap_candidates_at;
+
+    #[test]
+    fn windows_snap_preserves_occlusion_and_cycles_from_control_to_window() {
+        let mut windows = Vec::new();
+        append_snap_rects(
+            &mut windows,
+            ScreenWindowRect {
+                window_id: 1,
+                bounds: (-800, -300, -300, 400),
+                z_order: 0,
+                owner_app: None,
+            },
+            vec![
+                (-900, -100, -500, 400),
+                (-780, -90, -730, -30),
+                (-780, -90, -730, -30),
+            ],
+        );
+        append_snap_rects(
+            &mut windows,
+            ScreenWindowRect {
+                window_id: 2,
+                bounds: (-1000, -300, -200, 400),
+                z_order: 1,
+                owner_app: None,
+            },
+            vec![(-760, -65, -740, -45)],
+        );
+        assert_eq!(windows.len(), 5);
+        assert_eq!(
+            collect_snap_candidates_at(&windows, (-750, -55), (-850, -300, 0, 500)),
+            [
+                (-780, -90, -730, -30),
+                (-800, -100, -500, 400),
+                (-800, -300, -300, 400),
+                (-760, -65, -740, -45),
+                (-850, -300, -200, 400)
+            ],
+        );
     }
 }
 

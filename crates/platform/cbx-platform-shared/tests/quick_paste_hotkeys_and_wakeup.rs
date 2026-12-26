@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use cbx_model::{
-    AppConfig, HotkeyEventKind, PlatformError, QuickPasteHotkeyPrefix, SingleInstanceWakeup,
+    AppConfig, HotkeyEventKind, OsKind, PlatformError, QuickPasteHotkeyPrefix, SingleInstanceWakeup,
 };
 use cbx_platform_shared::{
     GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
@@ -34,19 +34,24 @@ fn recording_issue_cb() -> (
 fn property_global_hotkey_table_expands_and_resolves_every_prefix_bijectively()
 -> Result<(), PlatformError> {
     for &prefix in QuickPasteHotkeyPrefix::ALL {
-        let mut cfg = AppConfig::default();
+        let mut cfg = AppConfig::default_for_os(OsKind::Windows);
         cfg.portable.quick_paste_hotkey_prefix = prefix;
         let slots = GlobalHotkeySlots::from_config(&cfg);
         validate_global_hotkey_slots(&slots)?;
 
-        let expected_count = if prefix.is_enabled() { 5 + 9 } else { 5 };
-        assert_eq!(slots.core_entries().len(), 5);
+        let expected_count = if prefix.is_enabled() { 6 + 9 } else { 6 };
+        assert_eq!(slots.core_entries().len(), 6);
         assert_eq!(slots.configured_entries().len(), expected_count);
         assert!(
             slots
                 .core_entries()
                 .iter()
-                .any(|&(kind, spec)| kind == HotkeyEventKind::ScreenshotPressed && spec == "F13")
+                .any(|&(kind, spec)| kind == HotkeyEventKind::ScreenshotPressed && spec == "F1")
+        );
+        assert!(
+            slots
+                .core_entries()
+                .contains(&(HotkeyEventKind::PinClipboardPressed, "F3"))
         );
 
         let plan = plan_and_register_global_hotkeys(

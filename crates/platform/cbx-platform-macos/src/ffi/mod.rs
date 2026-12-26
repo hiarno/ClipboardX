@@ -6,6 +6,7 @@
 pub(crate) mod appkit;
 #[cfg(target_os = "macos")]
 pub(crate) mod ax_cg;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) mod ax_ui_snap;
 #[cfg(target_os = "macos")]
 pub(crate) mod capsule;
@@ -17,10 +18,13 @@ pub(crate) mod memory;
 #[cfg(target_os = "macos")]
 pub(crate) mod objc;
 pub(crate) mod objc_abi;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) mod overlay_window;
 #[cfg(target_os = "macos")]
 pub(crate) mod pasteboard;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) mod screen_capture;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) mod vision_ocr;
 #[cfg(target_os = "macos")]
 pub(crate) mod vision_sec;

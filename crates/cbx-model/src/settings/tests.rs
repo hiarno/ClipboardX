@@ -22,8 +22,11 @@ fn default_config_is_valid_and_capability_aware() {
             .toggle_hotkey,
         "Alt+V"
     );
-    assert_eq!(cfg.portable.screenshot_hotkey, "F13");
-    assert!(cfg.portable.pin_clipboard_hotkey.is_empty());
+    assert_eq!(cfg.portable.screenshot_hotkey, "F1");
+    assert_eq!(cfg.portable.pin_clipboard_hotkey, "F3");
+    let mac = AppConfig::default_for_os(OsKind::MacOs);
+    assert_eq!(mac.portable.screenshot_hotkey, "F13");
+    assert!(mac.portable.pin_clipboard_hotkey.is_empty());
     assert!(cfg.local.launch_at_startup);
     assert!(!cfg.local.background_auto_update);
     assert_eq!(cfg.portable.retention.max_days, 30);

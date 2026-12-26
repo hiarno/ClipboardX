@@ -189,6 +189,49 @@ fn join_ocr_words(words: &[String]) -> String {
     out
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn normalize_word_union(
+    rects: &[(f32, f32, f32, f32)],
+    width: f32,
+    height: f32,
+    angle_deg: f32,
+) -> Option<cbx_model::OcrNormalizedRect> {
+    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    let (cx, cy) = (width * 0.5, height * 0.5);
+    let mut bounds = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &(x, y, w, h) in rects {
+        if w <= 0.0 || h <= 0.0 || ![x, y, w, h].into_iter().all(f32::is_finite) {
+            continue;
+        }
+        // WinRT reports the words in deskewed image space and the clockwise rotation about center.
+        for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+            let dx = px - cx;
+            let dy = py - cy;
+            let rx = cx + dx * cos - dy * sin;
+            let ry = cy + dx * sin + dy * cos;
+            bounds.0 = bounds.0.min(rx);
+            bounds.1 = bounds.1.min(ry);
+            bounds.2 = bounds.2.max(rx);
+            bounds.3 = bounds.3.max(ry);
+        }
+    }
+    if bounds.2 <= bounds.0 || bounds.3 <= bounds.1 {
+        return None;
+    }
+    let rect = cbx_model::OcrNormalizedRect::clamped(
+        bounds.0 / width,
+        bounds.1 / height,
+        (bounds.2 - bounds.0) / width,
+        (bounds.3 - bounds.1) / height,
+    );
+    (!rect.is_empty()).then_some(rect)
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::ffi::c_void;
@@ -445,7 +488,7 @@ mod winrt_ocr {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use cbx_model::{OcrError, OcrOutput};
+    use cbx_model::{OcrError, OcrOutput, OcrTextBlock};
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{
         BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
@@ -493,6 +536,7 @@ mod winrt_ocr {
     ) -> Option<Result<OcrOutput, OcrError>> {
         let mut cmd = Command::new(exe);
         cmd.arg("--native-ocr-worker")
+            .arg("--structured")
             .env(ISOLATED_WORKER_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -576,8 +620,14 @@ mod winrt_ocr {
                 err_msg
             })));
         }
-        let text = String::from_utf8_lossy(&stdout).trim().to_owned();
-        Some(Ok(OcrOutput::plain(text, provider_id.to_owned())))
+        Some(
+            serde_json::from_slice::<OcrOutput>(&stdout)
+                .map(|mut output| {
+                    output.provider_id = provider_id.to_owned();
+                    output
+                })
+                .map_err(|_| OcrError::Inference("invalid Windows OCR worker response".to_owned())),
+        )
     }
 
     fn create_ocr_engine(lang_hint: Option<&str>) -> Result<OcrEngine, OcrError> {
@@ -593,6 +643,31 @@ mod winrt_ocr {
     }
 
     fn recognize_png_in_process(
+        provider_id: &str,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
+    ) -> Result<OcrOutput, OcrError> {
+        let text_result = recognize_text(provider_id, png_bytes, lang_hint);
+        let barcodes = crate::ffi::barcode::recognize(png_bytes);
+        let mut output = match text_result {
+            Ok(output) => output,
+            Err(err) if barcodes.is_empty() => return Err(err),
+            Err(_) => OcrOutput::plain(String::new(), provider_id.to_owned()),
+        };
+        for barcode in barcodes {
+            if output.full_text.lines().any(|text| text == barcode.text) {
+                continue;
+            }
+            if !output.full_text.is_empty() {
+                output.full_text.push('\n');
+            }
+            output.full_text.push_str(&barcode.text);
+            output.blocks.push(barcode);
+        }
+        Ok(output)
+    }
+
+    fn recognize_text(
         provider_id: &str,
         png_bytes: &[u8],
         lang_hint: Option<&str>,
@@ -651,25 +726,42 @@ mod winrt_ocr {
             .join()
             .map_err(|err| OcrError::Inference(format!("await RecognizeAsync failed: {err}")))?;
 
-        let text = extract_structured_ocr_lines(&result)?;
-
-        Ok(OcrOutput::plain(text, provider_id.to_owned()))
+        let width = bitmap.PixelWidth().unwrap_or(0).max(1) as f32;
+        let height = bitmap.PixelHeight().unwrap_or(0).max(1) as f32;
+        let (full_text, blocks) = extract_structured_ocr_lines(&result, width, height)?;
+        Ok(OcrOutput {
+            full_text,
+            blocks,
+            provider_id: provider_id.to_owned(),
+        })
     }
 
-    fn extract_structured_ocr_lines(result: &OcrResult) -> Result<String, OcrError> {
+    fn extract_structured_ocr_lines(
+        result: &OcrResult,
+        width: f32,
+        height: f32,
+    ) -> Result<(String, Vec<OcrTextBlock>), OcrError> {
         let Ok(lines) = result.Lines() else {
             let fallback = result
                 .Text()
                 .map_err(|err| OcrError::Inference(format!("extract OCR text failed: {err}")))?;
-            return Ok(fallback.to_string_lossy().trim().to_owned());
+            return Ok((fallback.to_string_lossy().trim().to_owned(), Vec::new()));
         };
 
         let count = lines.Size().unwrap_or(0);
+        let angle_deg = result
+            .TextAngle()
+            .ok()
+            .and_then(|angle| angle.Value().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0) as f32;
         let mut formatted_lines = Vec::with_capacity(count as usize);
+        let mut blocks = Vec::with_capacity(count as usize);
         for idx in 0..count {
             let Ok(line) = lines.GetAt(idx) else {
                 continue;
             };
+            let mut rects = Vec::new();
             let line_str = if let Ok(words) = line.Words() {
                 let wcount = words.Size().unwrap_or(0);
                 let mut tokens = Vec::with_capacity(wcount as usize);
@@ -681,6 +773,9 @@ mod winrt_ocr {
                         let trimmed = s.trim();
                         if !trimmed.is_empty() {
                             tokens.push(trimmed.to_owned());
+                            if let Ok(rect) = word.BoundingRect() {
+                                rects.push((rect.X, rect.Y, rect.Width, rect.Height));
+                            }
                         }
                     }
                 }
@@ -691,11 +786,19 @@ mod winrt_ocr {
                 String::new()
             };
             if !line_str.is_empty() {
+                if let Some(bounds) = super::normalize_word_union(&rects, width, height, angle_deg)
+                {
+                    blocks.push(OcrTextBlock {
+                        text: line_str.clone(),
+                        bounds,
+                        confidence: 1.0,
+                    });
+                }
                 formatted_lines.push(line_str);
             }
         }
 
-        Ok(formatted_lines.join("\n"))
+        Ok((formatted_lines.join("\n"), blocks))
     }
 }
 
@@ -993,6 +1096,17 @@ mod tests {
         assert_eq!(scaled, Some((600, 2600)));
         let wide = compute_ocr_scaled_dimensions(3840, 2160, 2600);
         assert_eq!(wide, Some((2600, 1462)));
+    }
+
+    #[test]
+    fn winrt_ocr_bounds_map_deskewed_words_to_the_original_image() {
+        let words = [(60.0, 40.0, 10.0, 10.0), (74.0, 40.0, 6.0, 10.0)];
+        assert_eq!(normalize_word_union(&[], 200.0, 100.0, 0.0), None);
+        let bounds = normalize_word_union(&words, 200.0, 100.0, 90.0).expect("rotated line");
+        assert!((bounds.x - 0.5).abs() < 1e-6);
+        assert!((bounds.y - 0.1).abs() < 1e-6);
+        assert!((bounds.width - 0.05).abs() < 1e-6);
+        assert!((bounds.height - 0.2).abs() < 1e-6);
     }
 
     #[test]

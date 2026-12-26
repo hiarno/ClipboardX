@@ -120,7 +120,7 @@ pub struct DiskReclaimOutcome {
 }
 
 /// Normalized top-left-origin bounding rectangle in `[0.0, 1.0]` image space.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OcrNormalizedRect {
     pub x: f32,
     pub y: f32,
@@ -176,7 +176,7 @@ impl OcrNormalizedRect {
 }
 
 /// Single recognized text block with normalized top-left bounding box and confidence score.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OcrTextBlock {
     pub text: String,
     pub bounds: OcrNormalizedRect,
@@ -201,7 +201,7 @@ pub struct OcrRecognitionOptions {
 }
 
 /// Recognized text payload returned by an OCR provider.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OcrOutput {
     pub full_text: String,
     pub provider_id: String,

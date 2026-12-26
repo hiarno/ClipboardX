@@ -425,6 +425,22 @@ mod tests {
     }
 
     #[test]
+    fn windows_screenshot_defaults_preserve_explicit_shortcuts() -> TestResult {
+        let partial = "locale = \"zh-CN\"\n";
+        let mut defaults: AppConfig = toml::from_str(partial)?;
+        apply_os_hotkey_defaults_for_missing_keys(&mut defaults, partial, OsKind::Windows);
+        assert_eq!(defaults.portable.screenshot_hotkey, "F1");
+        assert_eq!(defaults.portable.pin_clipboard_hotkey, "F3");
+
+        let explicit = "screenshot_hotkey = \"Ctrl+F8\"\npin_clipboard_hotkey = \"\"\n";
+        let mut config: AppConfig = toml::from_str(explicit)?;
+        apply_os_hotkey_defaults_for_missing_keys(&mut config, explicit, OsKind::Windows);
+        assert_eq!(config.portable.screenshot_hotkey, "Ctrl+F8");
+        assert!(config.portable.pin_clipboard_hotkey.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn counterexample_legacy_ui_font_scale_migrates_once_without_overriding_custom_ui_scale()
     -> TestResult {
         let dir = std::env::temp_dir().join(format!(
