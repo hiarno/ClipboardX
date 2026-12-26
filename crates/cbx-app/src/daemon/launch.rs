@@ -389,6 +389,19 @@ pub(crate) fn relaunch_if_requested(
     let Some(exe) = resolve_relaunch_executable(explicit_target) else {
         return Err("could not resolve relaunch executable path".to_owned());
     };
+    // Some execution shims report a successful spawn before checking the executable path.
+    let metadata = std::fs::metadata(&exe).map_err(|err| {
+        format!(
+            "could not access relaunch target `{}`: {err}",
+            exe.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "relaunch target `{}` is not a regular file",
+            exe.display()
+        ));
+    }
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(build_relaunch_args(cli_args));
     system.configure_external_child_command(&mut cmd);
