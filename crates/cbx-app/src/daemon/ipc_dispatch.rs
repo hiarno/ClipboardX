@@ -128,9 +128,12 @@ fn execute_daemon_command<F: FnOnce()>(
             ctx.confidential_scrubber.disarm();
             Ok(CommandPostAckEffect::None)
         }
-        DaemonCommand::WriteClipboardPayload { payload } => {
+        DaemonCommand::WriteClipboardPayload {
+            payload,
+            expected_sequence,
+        } => {
             ctx.platform
-                .write_clipboard(&payload)
+                .write_clipboard_if_current(&payload, expected_sequence)
                 .map_err(|err| err.to_string())?;
             ctx.confidential_scrubber.disarm();
             Ok(CommandPostAckEffect::None)

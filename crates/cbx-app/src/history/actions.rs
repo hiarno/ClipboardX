@@ -169,7 +169,7 @@ impl HistoryPanel {
         let Some(row) = self.rows.get(idx).cloned() else {
             return;
         };
-        self.activate_row_entry(row, shift);
+        self.activate_row_entry(row, shift, cx);
     }
 
     /// Activates a specific clip locked by `ClipItemId` (never re-indexing into a shifting row list).
@@ -190,9 +190,10 @@ impl HistoryPanel {
             });
         if let Some((cur_idx, summary)) = matched {
             self.select_index(cur_idx, cx);
-            self.activate_row_entry(RowEntry::Clip(summary), shift);
+            self.activate_row_entry(RowEntry::Clip(summary), shift, cx);
             return;
         }
+        self.runtime.invalidate_history_paste();
         match self.runtime.execute_paste(clip_id, shift, false) {
             Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
             Err(err) => {
@@ -205,7 +206,13 @@ impl HistoryPanel {
         }
     }
 
-    pub(super) fn activate_row_entry(&self, row: RowEntry, shift: bool) {
+    pub(super) fn activate_row_entry(
+        &self,
+        row: RowEntry,
+        shift: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let request = self.runtime.invalidate_history_paste();
         match row {
             RowEntry::Clip(summary) => {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
@@ -225,6 +232,10 @@ impl HistoryPanel {
                             );
                         }
                     }
+                    return;
+                }
+                if summary.kind == ClipKind::Image {
+                    self.paste_history_image(summary.id, shift, request, cx);
                     return;
                 }
                 match self.runtime.execute_paste(summary.id, shift, false) {
@@ -250,6 +261,68 @@ impl HistoryPanel {
         }
     }
 
+    fn paste_history_image(
+        &self,
+        id: ClipItemId,
+        shift: bool,
+        request: u64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use std::sync::{Arc, atomic::Ordering};
+
+        let cfg = self.runtime.snapshot_config();
+        let effective_plain = self
+            .runtime
+            .resolve_effective_paste_plain(&cfg, shift, false);
+        let os = self.runtime.capabilities().os_kind();
+        let data_dir = self.runtime.data_dir().to_path_buf();
+        let dual_channel = cfg.portable.dual_channel_image_paste;
+        let engine = self.runtime.engine.clone();
+        let host = Arc::clone(&self.runtime.host);
+        let generation = Arc::clone(&self.runtime.history_paste_gen);
+        let target = self.runtime.current_foreground_target();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let batch = crate::runtime::paste_executor::prepare_history_paste(
+                        &engine,
+                        id,
+                        effective_plain,
+                        os,
+                        dual_channel,
+                        &data_dir,
+                    )?;
+                    if generation.load(Ordering::Acquire) == request {
+                        host.write_clipboard_batch(&batch)?;
+                    }
+                    Ok::<_, cbx_model::ClipboardXError>(())
+                })
+                .await;
+            let _ = weak.update(cx, |panel, _| {
+                if panel.runtime.history_paste_gen.load(Ordering::Acquire) != request
+                    || panel.runtime.current_foreground_target() != target
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        panel.runtime.finish_history_paste(id, &cfg, false);
+                        (panel.on_request)(PanelRequest::AfterPaste);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "image paste failed");
+                        panel.runtime.push_toast(
+                            crate::t!("preview.copy_failed_toast", error = error.to_string())
+                                .into_owned(),
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn activate_slot(&mut self, one_based_slot: usize, cx: &mut Context<'_, Self>) {
         self.flush_pending_search(cx);
         let Some(idx) = one_based_slot.checked_sub(1) else {
@@ -258,7 +331,7 @@ impl HistoryPanel {
         let Some(row) = self.rows.get(idx).cloned() else {
             return;
         };
-        self.activate_row_entry(row, false);
+        self.activate_row_entry(row, false, cx);
     }
 
     pub(super) fn execute_context_menu_action(

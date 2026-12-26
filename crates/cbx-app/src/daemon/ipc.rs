@@ -13,6 +13,9 @@ use cbx_platform::AutofillAction;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "clipboard_wire.rs"]
+mod clipboard_wire;
+
 /// Sensitive UTF-8 string wrapper that zeroes heap bytes on drop and redacts `Debug` formatting.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct ZeroizedString(Zeroizing<String>);
@@ -121,7 +124,7 @@ pub enum DaemonToWorkerMsg {
 
 /// Wire protocol version exchanged in [`DaemonNotice::Ready`] so the resident thin daemon
 /// can verify version/protocol parity with the UI worker before reclaiming `.old` update backups.
-pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 4;
+pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 5;
 
 /// Returns whether a worker's `Ready` handshake matches the running daemon's application version
 /// and IPC protocol version. Empty versions (legacy peers) or mismatched binaries return `false`
@@ -143,10 +146,13 @@ pub fn worker_ready_matches_daemon(
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonCommand {
     WriteClipboardBatch {
+        #[serde(with = "clipboard_wire::batch")]
         batch: ClipboardWriteBatch,
     },
     WriteClipboardPayload {
+        #[serde(with = "clipboard_wire::payload")]
         payload: ClipboardPayload,
+        expected_sequence: Option<u64>,
     },
     WriteConfidentialText {
         secret: ZeroizedString,
@@ -237,9 +243,9 @@ pub enum WorkerToDaemonMsg {
     Notice { notice: DaemonNotice },
 }
 
-/// Hard ceiling (32 MiB) for a single newline-delimited IPC frame so malformed or newline-free
+/// Hard ceiling (128 MiB, including clipboard encoding) for a single newline-delimited IPC frame so malformed or newline-free
 /// streams can never trigger unbounded memory growth in the resident thin daemon.
-pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 /// Outcome of reading a single newline-delimited record from a dual-process IPC byte stream.
 #[derive(Debug, PartialEq, Eq)]
@@ -354,9 +360,13 @@ where
 /// Encodes an IPC message into a single newline-terminated magic-prefixed zeroizing frame.
 pub fn encode_ipc_frame<T: Serialize>(msg: &T) -> Result<Zeroizing<String>, serde_json::Error> {
     let json = Zeroizing::new(serde_json::to_string(msg)?);
-    let mut frame = Zeroizing::new(String::with_capacity(
-        IPC_FRAME_PREFIX.len() + json.len() + 1,
-    ));
+    let frame_len = IPC_FRAME_PREFIX.len() + json.len();
+    if frame_len > MAX_IPC_FRAME_BYTES {
+        return Err(<serde_json::Error as serde::ser::Error>::custom(
+            "IPC message exceeds the clipboard transfer limit",
+        ));
+    }
+    let mut frame = Zeroizing::new(String::with_capacity(frame_len + 1));
     frame.push_str(IPC_FRAME_PREFIX);
     frame.push_str(&json);
     frame.push('\n');
@@ -560,6 +570,38 @@ mod tests {
     }
 
     #[test]
+    fn large_clipboard_image_and_native_formats_roundtrip_compactly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let batch = ClipboardWriteBatch::with_native_formats(
+            ClipboardPayload::Image {
+                png_bytes: vec![220; 12 * 1024 * 1024],
+                width: 2560,
+                height: 1600,
+            },
+            vec![cbx_model::CapturedNativeFormat {
+                os_kind: cbx_model::OsKind::MacOs,
+                format_name: "public.tiff".to_owned(),
+                bytes: vec![0, 1, 200, 255],
+            }],
+        );
+        let msg = WorkerToDaemonMsg::Command {
+            req_id: 42,
+            command: DaemonCommand::WriteClipboardBatch { batch },
+        };
+        let frame = encode_ipc_frame(&msg)?;
+        assert!(
+            frame.len() < 17 * 1024 * 1024,
+            "12 MiB image should stay below 17 MiB on the wire"
+        );
+        let mut reader = std::io::Cursor::new(frame.as_bytes());
+        assert_eq!(
+            read_next_ipc_frame(&mut reader, &mut Vec::new())?,
+            IpcFrameRead::Frame(msg),
+        );
+        Ok(())
+    }
+
+    #[test]
     fn counterexample_byte_frame_reader_survives_non_utf8_c_driver_noise_and_unterminated_prefix() {
         let ready_msg = WorkerToDaemonMsg::Notice {
             notice: DaemonNotice::Ready {
@@ -642,8 +684,8 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_and_sticker_daemon_messages_roundtrip_on_protocol_v4() {
-        assert_eq!(WORKER_IPC_PROTOCOL_VERSION, 4);
+    fn screenshot_and_sticker_daemon_messages_roundtrip_on_protocol_v5() {
+        assert_eq!(WORKER_IPC_PROTOCOL_VERSION, 5);
         for msg in [
             DaemonToWorkerMsg::StartScreenshot,
             DaemonToWorkerMsg::StartDelayedScreenshot { delay_secs: 3 },

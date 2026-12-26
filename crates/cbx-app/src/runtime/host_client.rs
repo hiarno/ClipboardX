@@ -40,7 +40,15 @@ pub(crate) trait HostClient: Send + Sync {
     fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError>;
 
     /// Writes a single canonical clipboard payload with self-write loop suppression.
-    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError>;
+    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+        self.write_clipboard_payload_if_current(payload, None)
+    }
+
+    fn write_clipboard_payload_if_current(
+        &self,
+        payload: &ClipboardPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError>;
 
     /// Writes a confidential vault secret and arms delayed clipboard auto-clear scrubbing.
     fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError>;
@@ -140,8 +148,13 @@ impl HostClient for DirectHostClient {
         self.platform.write_clipboard_batch(batch)
     }
 
-    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        self.platform.write_clipboard(payload)
+    fn write_clipboard_payload_if_current(
+        &self,
+        payload: &ClipboardPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        self.platform
+            .write_clipboard_if_current(payload, expected_sequence)
     }
 
     fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
@@ -312,8 +325,12 @@ impl HostClient for PipeRpcHostClient {
         self.ipc.write_clipboard_batch(batch)
     }
 
-    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        self.ipc.write_clipboard_payload(payload)
+    fn write_clipboard_payload_if_current(
+        &self,
+        payload: &ClipboardPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        self.ipc.write_clipboard_payload(payload, expected_sequence)
     }
 
     fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {

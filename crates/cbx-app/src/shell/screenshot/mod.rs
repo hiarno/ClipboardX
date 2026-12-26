@@ -19,6 +19,7 @@ pub(crate) mod vector_canvas;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use cbx_model::{
     CapabilityBlockReason, CapabilityDegradeReason, CapabilityState, CapturedDisplayFrame,
@@ -104,6 +105,7 @@ impl ShellController {
     pub(crate) fn start_screenshot_session(&mut self, cx: &mut App) {
         if !self.screenshot_overlays.is_empty() || self.screenshot_opening {
             self.close_all_screenshot_overlays(cx);
+            self.restore_focus_after_screenshot(cx);
             return;
         }
 
@@ -148,8 +150,10 @@ impl ShellController {
             .window_focus
             .capture_foreground_window();
         self.screenshot_opening = true;
-        let session_gen = self.screenshot_session_gen.get().wrapping_add(1);
-        self.screenshot_session_gen.set(session_gen);
+        let session_gen = self
+            .screenshot_session_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         ensure_embedded_fonts_registered(cx);
         let compositor = cx.compositor_name();
         let display = Arc::clone(&self.runtime.platform.display);
@@ -177,7 +181,7 @@ impl ShellController {
                     return false;
                 };
                 let mut shell = ctrl.borrow_mut();
-                if shell.screenshot_session_gen.get() != session_gen {
+                if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
                     return false;
                 }
                 if frames.is_empty() {
@@ -233,7 +237,7 @@ impl ShellController {
                     return;
                 };
                 let shell = ctrl.borrow();
-                if shell.screenshot_session_gen.get() != session_gen {
+                if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
                     return;
                 }
                 *enriched_slot_for_apply.borrow_mut() = Some(enriched_rects.clone());
@@ -332,7 +336,7 @@ impl ShellController {
             let native = extract_native_window_handle(window);
             native_writer.set(native);
             let on_outcome: Rc<dyn Fn(ScreenshotOutcome)> = Rc::new(move |outcome| {
-                let _ = action_tx.send(ShellAction::ScreenshotFinished(outcome));
+                let _ = action_tx.send(ShellAction::ScreenshotFinished(session_gen, outcome));
                 wake();
             });
             let on_selection_started: Rc<dyn Fn(u32)> = Rc::new(move |display_id| {
@@ -379,10 +383,7 @@ impl ShellController {
                     return None;
                 };
                 let mut shell = ctrl.borrow_mut();
-                if remaining == 0 {
-                    shell.screenshot_opening = false;
-                }
-                if shell.screenshot_session_gen.get() != session_gen {
+                if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
                     if let Ok(handle) = opened {
                         let any: AnyWindowHandle = handle.into();
                         let _ = any.update(cx, |_, window, cx| {
@@ -400,6 +401,9 @@ impl ShellController {
                     return None;
                 }
 
+                if remaining == 0 {
+                    shell.screenshot_opening = false;
+                }
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
                         let view_for_enrich = view.clone();
@@ -463,8 +467,8 @@ impl ShellController {
     /// Closes every active screenshot overlay window and explicitly releases all frozen GPU
     /// textures via `release_gpu_image`.
     pub(crate) fn close_all_screenshot_overlays(&mut self, cx: &mut App) {
-        self.screenshot_session_gen
-            .set(self.screenshot_session_gen.get().wrapping_add(1));
+        self.screenshot_session_gen.fetch_add(1, Ordering::AcqRel);
+        self.screenshot_commit_pending = false;
         self.screenshot_opening = false;
         let overlays = std::mem::take(&mut self.screenshot_overlays);
         for overlay in overlays {
@@ -552,6 +556,9 @@ impl ShellController {
 
     /// Handles the terminal outcome from any per-display screenshot overlay.
     pub(crate) fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, cx: &mut App) {
+        if self.screenshot_commit_pending && !matches!(outcome, ScreenshotOutcome::Cancelled) {
+            return;
+        }
         match outcome {
             ScreenshotOutcome::Cancelled => {
                 self.close_all_screenshot_overlays(cx);
@@ -586,9 +593,8 @@ impl ShellController {
                 annotations,
             } => match action {
                 ScreenshotAction::Copy => {
-                    self.close_all_screenshot_overlays(cx);
-                    execute_copy_action(&self.runtime, frame, selection, annotations);
-                    self.restore_focus_after_screenshot(cx);
+                    self.screenshot_commit_pending = true;
+                    execute_copy_action(self, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Ocr => {
                     self.close_all_screenshot_overlays(cx);
@@ -612,7 +618,7 @@ impl ShellController {
                     }
                 }
                 ScreenshotAction::Pin => {
-                    self.screenshot_prev_foreground = None;
+                    self.screenshot_commit_pending = true;
                     execute_pin_action(self, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Cancel => {
@@ -707,7 +713,8 @@ impl ShellController {
     pub(crate) fn open_pin_sticker_from_screenshot(
         &mut self,
         req: ScreenshotPinRequest,
-        on_settled: Option<crate::shell::pin_persistence::PinStickerSettledFn>,
+        session_gen: u64,
+        on_settled: crate::shell::pin_persistence::PinStickerSettledFn,
         cx: &mut App,
     ) -> u64 {
         let ScreenshotPinRequest {
@@ -807,7 +814,8 @@ impl ShellController {
                     fallback_phys_y: selection.1.saturating_sub(margin_phys),
                 }),
                 on_registered: None,
-                on_settled,
+                screenshot_session: Some(session_gen),
+                on_settled: Some(on_settled),
             },
             cx,
         );

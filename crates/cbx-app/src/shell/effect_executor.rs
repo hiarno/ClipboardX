@@ -29,6 +29,7 @@ use gpui_kit::{
     WeakEntity, Window, point, px, size,
 };
 
+use super::focus_controller::is_panel_visible_on_target_monitor;
 use crate::history::DrawerTransitionVisual;
 use crate::platform_bridge::{
     PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, static_capabilities,
@@ -106,6 +107,24 @@ pub(super) fn bounds_to_logical_rect(bounds: Bounds<Pixels>) -> LogicalRect {
     )
 }
 
+pub(super) fn build_main_window_placement(
+    placement: cbx_shell_fsm::ResolvedPopupPlacement,
+    keep_topmost: bool,
+    restore_min_visual_size: Option<(f32, f32)>,
+) -> Option<MainWindowPlacement> {
+    placement
+        .visual_origin
+        .map(|(px_x, px_y)| MainWindowPlacement {
+            x: px_x,
+            y: px_y,
+            phys_w: placement.phys_w,
+            phys_h: placement.phys_h,
+            shadow_scale_and_radius: Some((placement.scale, LayoutSpec::WINDOW_RADIUS)),
+            keep_topmost,
+            restore_min_visual_size,
+        })
+}
+
 /// Pre-computes logical `Bounds<Pixels>` for opening the main floating panel directly at its
 /// target popup origin without first-frame centered flashing.
 pub(super) fn compute_initial_popup_window_bounds(
@@ -127,36 +146,6 @@ pub(super) fn compute_initial_popup_window_bounds(
     }))
 }
 
-/// Returns `true` when `follow_cursor_monitor` is enabled and the OS mouse pointer currently rests
-/// on a different monitor work area than the resident main panel or docked mini-capsule.
-pub(super) fn is_cross_monitor_cursor_summon(
-    platform: &PlatformBundle,
-    follow_cursor_monitor: bool,
-) -> bool {
-    if !follow_cursor_monitor {
-        return false;
-    }
-    let Some(cursor_work) = platform.display.cursor_monitor_work_area() else {
-        return false;
-    };
-    platform
-        .display
-        .main_window_monitor_work_area()
-        .is_some_and(|win_work| win_work != cursor_work)
-}
-
-/// Returns `true` when the full panel is visible on the target summon monitor, returning `false`
-/// when `follow_cursor_monitor` should relocate an already-visible panel to the cursor's display
-/// instead of toggling it hidden.
-pub(super) fn is_panel_visible_on_target_monitor(
-    shell: &ShellController,
-    follow_cursor_monitor: bool,
-    cx: &App,
-) -> bool {
-    shell.is_full_panel_visible(cx)
-        && !is_cross_monitor_cursor_summon(shell.runtime.platform.as_ref(), follow_cursor_monitor)
-}
-
 /// Builds a [`MainWindowPlacement`] from a converged [`ResolvedPopupPlacement`].
 /// Resolves target-monitor-first physical placement and migrates `view`'s capsule placement
 /// whenever the target monitor differs from the resident main window's current monitor.
@@ -173,6 +162,7 @@ pub(super) fn resolve_and_sync_panel_placement(
     desired_logical_w: f32,
     desired_logical_h: f32,
     cursor_override: Option<(i32, i32)>,
+    caret: Option<super::focus_controller::CaretContext>,
     fallback_scale: f32,
     primary_logical_size: Option<(f32, f32)>,
     cx: &mut App,
@@ -186,7 +176,7 @@ pub(super) fn resolve_and_sync_panel_placement(
         desired_logical_w,
         desired_logical_h,
         cursor_override,
-        None,
+        caret,
         fallback_scale,
         primary_logical_size,
     );
@@ -213,7 +203,7 @@ pub(super) fn resolve_panel_placement_with_platform(
     desired_logical_w: f32,
     desired_logical_h: f32,
     cursor_override: Option<(i32, i32)>,
-    pre_captured_caret: Option<(Option<cbx_model::ScreenRect>, Option<cbx_model::ScreenRect>)>,
+    pre_captured_caret: Option<super::focus_controller::CaretContext>,
     fallback_scale: f32,
     primary_logical_size: Option<(f32, f32)>,
 ) -> ResolvedPopupPlacement {
@@ -557,7 +547,10 @@ pub(super) fn effective_ephemeral_worker_warm_standby_secs() -> u64 {
 /// Returns `true` when an ephemeral `--ui-worker` may safely hand standby back to the resident
 /// thin daemon and exit to reclaim 100% of GPU/font/allocator RAM back to the OS kernel.
 pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) -> bool {
-    if !shell.screenshot_overlays.is_empty() || shell.screenshot_opening {
+    if !shell.screenshot_overlays.is_empty()
+        || shell.screenshot_opening
+        || shell.panel_caret_pending
+    {
         return false;
     }
     let warm_secs = effective_ephemeral_worker_warm_standby_secs();
@@ -690,11 +683,7 @@ pub(super) fn handle_worker_ui_events(
             }
             UiEvent::WorkerTogglePanel => {
                 let cfg = shell.runtime.snapshot_config();
-                let visible = is_panel_visible_on_target_monitor(
-                    shell,
-                    cfg.portable.follow_cursor_monitor,
-                    cx,
-                );
+                let visible = is_panel_visible_on_target_monitor(shell, &cfg, cx);
                 let outcome = shell
                     .runtime
                     .trigger_sm

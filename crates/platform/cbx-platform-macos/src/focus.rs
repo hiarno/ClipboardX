@@ -649,6 +649,10 @@ mod macos_impl {
             names.into_iter().collect()
         }
 
+        fn supports_background_caret_query(&self) -> bool {
+            true
+        }
+
         fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
             let (caret_pts, elem_pts, container_pts) = query_focused_ax_caret_and_input_rects_pts(
                 std::process::id() as i32,

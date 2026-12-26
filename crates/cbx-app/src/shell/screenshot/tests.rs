@@ -5,7 +5,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use cbx_model::{
     AnnotationKind, AnnotationTool, CapturedDisplayFrame, ClipboardPayload, ScreenWindowRect,
@@ -17,7 +16,7 @@ use gpui_kit::{AppContext, Modifiers, MouseButton, TestAppContext, point, px, si
 use crate::headless_ui_tests::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
 };
-use crate::shell::screenshot::actions::execute_copy_action;
+use crate::shell::screenshot::actions::encode_screenshot_payload;
 use crate::shell::screenshot::toolbar::ORDERED_TOOLBAR_SELECTORS;
 use crate::shell::screenshot::{ScreenshotOutcome, ScreenshotOverlayView};
 
@@ -215,17 +214,12 @@ fn headless_screenshot_overlay_start_snap_nudge_esc_release_and_enter_copy(
         window.remove_window();
     });
 
-    execute_copy_action(&runtime, committed_frame, selection, annotations);
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut copied_payload = None;
-    while Instant::now() < deadline {
-        if let Ok(Some(payload)) = runtime.platform.clipboard.read_snapshot() {
-            copied_payload = Some(payload);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    let payload = encode_screenshot_payload(&committed_frame, selection, &annotations)
+        .unwrap_or_else(|err| panic!("encode screenshot: {err}"));
+    runtime
+        .write_clipboard_payload_checked(&payload)
+        .unwrap_or_else(|err| panic!("write screenshot: {err}"));
+    let copied_payload = runtime.platform.clipboard.read_snapshot().ok().flatten();
 
     let Some(ClipboardPayload::Image {
         png_bytes,

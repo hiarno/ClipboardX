@@ -703,6 +703,7 @@ fn write_pasteboard_transaction(
     native_formats: &[CapturedNativeFormat],
     staged_file_paths: &[String],
     sensitivity: ClipboardSensitivity,
+    expected_sequence: Option<u64>,
 ) -> Result<(), PlatformError> {
     // Perform HTML normalization and native-format budget filtering before entering the main thread.
     let prepared = prepare_write_primary_off_main_thread(payload, staged_file_paths);
@@ -721,6 +722,13 @@ fn write_pasteboard_transaction(
             if pb.is_null() {
                 return Err(PlatformError::Clipboard(
                     "NSPasteboard.generalPasteboard unavailable".to_owned(),
+                ));
+            }
+            if let Some(expected) = expected_sequence
+                && u64::try_from(msg_isize0(pb, sel(c"changeCount"))).ok() != Some(expected)
+            {
+                return Err(PlatformError::Clipboard(
+                    "clipboard changed while preparing the screenshot".to_owned(),
                 ));
             }
             prepare_pasteboard_for_write(pb, write_plan.prepare_options);
@@ -896,7 +904,20 @@ fn write_pasteboard_transaction(
 }
 
 pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-    write_pasteboard_transaction(payload, &[], &[], ClipboardSensitivity::Standard)
+    write_pasteboard_payload_if_current(payload, None)
+}
+
+pub(crate) fn write_pasteboard_payload_if_current(
+    payload: &ClipboardPayload,
+    expected_sequence: Option<u64>,
+) -> Result<(), PlatformError> {
+    write_pasteboard_transaction(
+        payload,
+        &[],
+        &[],
+        ClipboardSensitivity::Standard,
+        expected_sequence,
+    )
 }
 
 pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
@@ -905,5 +926,6 @@ pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), 
         &batch.native_formats,
         &batch.staged_file_paths,
         batch.sensitivity,
+        None,
     )
 }

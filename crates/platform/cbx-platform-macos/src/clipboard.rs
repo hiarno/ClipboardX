@@ -320,6 +320,18 @@ impl ClipboardBackend for MacosClipboardBackend {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn write_payload_if_current(
+        &self,
+        payload: &ClipboardPayload,
+        suppressor: &SelfWriteSuppressor,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        execute_suppressed_write(self, payload, suppressor, || {
+            appkit::write_pasteboard_payload_if_current(payload, expected_sequence)
+        })
+    }
+
     fn write_batch(
         &self,
         batch: &ClipboardWriteBatch,

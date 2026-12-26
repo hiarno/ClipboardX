@@ -28,7 +28,7 @@ pub use workspace_view::AppWorkspaceView;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -58,15 +58,17 @@ use crate::platform_bridge::{
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
-    MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
-    compute_initial_popup_window_bounds, handle_worker_ui_events,
-    handoff_and_exit_ephemeral_ui_worker, is_cross_monitor_cursor_summon,
-    is_panel_visible_on_target_monitor, passive_panel_show_action,
+    MainWindowPlacement, MainWindowShowAction, build_main_window_placement, bump_effect_gen,
+    can_exit_ephemeral_ui_worker, compute_initial_popup_window_bounds, handle_worker_ui_events,
+    handoff_and_exit_ephemeral_ui_worker, passive_panel_show_action,
     resolve_and_sync_panel_placement, resolve_panel_placement_with_platform,
     schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
     sync_passive_overlay_for_summon,
 };
-use crate::shell::focus_controller::capture_caret_context;
+use crate::shell::focus_controller::{
+    capture_caret_context, is_cross_monitor_cursor_summon, is_panel_visible_on_target_monitor,
+    panel_toggle_follows_mouse,
+};
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::tray_menu::TrayMenuCommand;
@@ -96,7 +98,7 @@ pub(super) enum ShellAction {
     ContextPopupCardResized(cbx_shell_fsm::HoverCardRect),
     ContextPopupDismissed,
     ColorLoupeFinished(crate::shell::color_loupe::ColorLoupeOutcome),
-    ScreenshotFinished(crate::shell::screenshot::ScreenshotOutcome),
+    ScreenshotFinished(u64, crate::shell::screenshot::ScreenshotOutcome),
     ScreenshotSelectionStarted(u32),
 }
 
@@ -111,6 +113,8 @@ pub struct ShellController {
     pub(super) main_native_handle: Option<NativeWindowHandle>,
     pub(super) main_window_hidden: bool,
     pub(super) main_window_opening: bool,
+    panel_summon_gen: u64,
+    pub(super) panel_caret_pending: bool,
     pub(super) pending_open_settings: Option<SettingsOpenTarget>,
     pub(super) pending_open_standby: bool,
     pub(super) tray_menu_window: Option<(AnyWindowHandle, Instant)>,
@@ -130,7 +134,8 @@ pub struct ShellController {
     pub(super) color_loupe_gen: Rc<Cell<u64>>,
     pub(super) screenshot_overlays: Vec<crate::shell::screenshot::OpenScreenshotOverlay>,
     pub(super) screenshot_opening: bool,
-    pub(super) screenshot_session_gen: Rc<Cell<u64>>,
+    pub(super) screenshot_session_gen: Arc<AtomicU64>,
+    screenshot_commit_pending: bool,
     pub(super) delayed_screenshot_gen: Rc<Cell<u64>>,
     pub(super) screenshot_prev_foreground: Option<cbx_model::ForegroundWindowToken>,
     pub(super) stickers_hidden: bool,
@@ -230,6 +235,8 @@ impl ShellController {
             main_native_handle: None,
             main_window_hidden: false,
             main_window_opening: false,
+            panel_summon_gen: 0,
+            panel_caret_pending: false,
             pending_open_settings: None,
             pending_open_standby: false,
             tray_menu_window: None,
@@ -249,7 +256,8 @@ impl ShellController {
             color_loupe_gen: Rc::new(Cell::new(0)),
             screenshot_overlays: Vec::new(),
             screenshot_opening: false,
-            screenshot_session_gen: Rc::new(Cell::new(0)),
+            screenshot_session_gen: Arc::new(AtomicU64::new(0)),
+            screenshot_commit_pending: false,
             delayed_screenshot_gen: Rc::new(Cell::new(0)),
             screenshot_prev_foreground: None,
             stickers_hidden: false,
@@ -430,12 +438,14 @@ impl ShellController {
         estimate_display_scale_factor(work, logical_size)
     }
 
-    fn ensure_window(
+    pub(super) fn ensure_window_with_caret(
         &mut self,
         settings_target: Option<SettingsOpenTarget>,
         cursor_summon_override: Option<(i32, i32)>,
+        caret: Option<focus_controller::CaretContext>,
         cx: &mut App,
     ) {
+        self.runtime.invalidate_history_paste();
         let open_settings_immediately = settings_target.is_some();
         self.runtime.remember_foreground_window();
         self.transition_machine(ShellInput::PanelShown);
@@ -509,9 +519,9 @@ impl ShellController {
                         !was_hidden && !reposition_to_cursor && started_in_capsule;
                     if was_capsule_standby && let Some(target) = settings_target {
                         ws.prepare_settings_target_for_capsule_expand(target, window, cx);
-                        ws.restore_full_panel(true, false, window, cx);
+                        ws.restore_full_panel_with_caret(true, false, caret, window, cx);
                     } else {
-                        ws.restore_full_panel(true, false, window, cx);
+                        ws.restore_full_panel_with_caret(true, false, caret, window, cx);
                         if let Some(target) = settings_target {
                             ws.open_settings_target(target, window, cx);
                         } else {
@@ -578,7 +588,10 @@ impl ShellController {
                     && !reposition_to_cursor
                     && is_cross_monitor_cursor_summon(
                         platform.as_ref(),
-                        cfg.portable.follow_cursor_monitor,
+                        panel_toggle_follows_mouse(
+                            effective_popup_mode,
+                            cfg.portable.follow_cursor_monitor,
+                        ),
                     );
                 if was_hidden || reposition_to_cursor || relocate_to_cursor {
                     let placement = resolve_and_sync_panel_placement(
@@ -590,6 +603,7 @@ impl ShellController {
                         desired_visual_w,
                         cfg.effective_window_height(),
                         cursor_summon_override,
+                        caret,
                         live_scale,
                         primary_logical,
                         cx,
@@ -671,7 +685,8 @@ impl ShellController {
             let b = d.bounds();
             (f32::from(b.size.width), f32::from(b.size.height))
         });
-        let pre_open_caret = capture_caret_context(platform.as_ref(), effective_popup_mode);
+        let pre_open_caret =
+            caret.unwrap_or_else(|| capture_caret_context(platform.as_ref(), effective_popup_mode));
         let initial_placement = resolve_panel_placement_with_platform(
             platform.as_ref(),
             effective_popup_mode,
@@ -979,6 +994,8 @@ impl ShellController {
     /// so subsequent hotkey summons reuse the warm GPU surface and view state instantaneously,
     /// falling back to `remove_window()` only on compositors without client-driven remap support.
     pub(super) fn hide_panel(&mut self, cx: &mut App) {
+        self.runtime.invalidate_history_paste();
+        self.cancel_pending_panel_summon();
         if self.main_window_opening && self.active_window.is_none() {
             self.pending_open_standby = true;
             if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
@@ -1175,8 +1192,10 @@ impl ShellController {
                 ShellAction::ColorLoupeFinished(outcome) => {
                     self.handle_color_loupe_finished(outcome, cx);
                 }
-                ShellAction::ScreenshotFinished(outcome) => {
-                    self.handle_screenshot_outcome(outcome, cx);
+                ShellAction::ScreenshotFinished(generation, outcome) => {
+                    if self.screenshot_session_gen.load(Ordering::Acquire) == generation {
+                        self.handle_screenshot_outcome(outcome, cx);
+                    }
                 }
                 ShellAction::ScreenshotSelectionStarted(display_id) => {
                     self.clear_sibling_screenshot_selections(display_id, cx);
@@ -1225,13 +1244,9 @@ impl ShellController {
             self.runtime.remember_foreground_window();
         }
 
-        let (hk_event, toggle_outcome) =
-            self.runtime
-                .handle_hotkey_tick(is_panel_visible_on_target_monitor(
-                    self,
-                    cfg.portable.follow_cursor_monitor,
-                    cx,
-                ));
+        let (hk_event, toggle_outcome) = self
+            .runtime
+            .handle_hotkey_tick(is_panel_visible_on_target_monitor(self, &cfg, cx));
 
         if let Some(ev) = hk_event {
             match ev {
@@ -1358,8 +1373,7 @@ impl ShellController {
                 }
             }
             if updates.contains(&UiEvent::TogglePanelFromCli) {
-                if is_panel_visible_on_target_monitor(self, cfg.portable.follow_cursor_monitor, cx)
-                {
+                if is_panel_visible_on_target_monitor(self, &cfg, cx) {
                     self.dismiss_panel_explicitly(360, cx);
                 } else {
                     self.show_panel(cx);
@@ -1477,22 +1491,4 @@ impl ShellController {
             handoff_and_exit_ephemeral_ui_worker(self, cx);
         }
     }
-}
-
-fn build_main_window_placement(
-    placement: cbx_shell_fsm::ResolvedPopupPlacement,
-    keep_topmost: bool,
-    restore_min_visual_size: Option<(f32, f32)>,
-) -> Option<MainWindowPlacement> {
-    placement
-        .visual_origin
-        .map(|(px_x, px_y)| MainWindowPlacement {
-            x: px_x,
-            y: px_y,
-            phys_w: placement.phys_w,
-            phys_h: placement.phys_h,
-            shadow_scale_and_radius: Some((placement.scale, LayoutSpec::WINDOW_RADIUS)),
-            keep_topmost,
-            restore_min_visual_size,
-        })
 }

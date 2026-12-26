@@ -362,30 +362,41 @@ mod native {
         let _pool = AutoreleasePool::new();
         // SAFETY: `ctx` was allocated via `Box::into_raw` in `move_window_logical_origin_to`.
         let task = unsafe { Box::from_raw(ctx.cast::<MoveWindowLogicalTask>()) };
+        position_logical_window(task.handle, task.logical_x, task.logical_y, false);
+    }
+
+    fn position_logical_window(handle: NativeWindowHandle, x: f32, y: f32, reveal: bool) -> bool {
+        let _pool = AutoreleasePool::new();
         let (primary_h, _) = snapshot_display_space();
-        // SAFETY: Runs on the main GCD queue outside GPUI `App` borrows; validates live window.
+        // SAFETY: Runs on the main GCD queue outside GPUI App borrows and resolves a live window.
         unsafe {
-            let Some(win) = resolve_live_nswindow_from_handle(task.handle) else {
-                return;
+            let Some(win) = resolve_live_nswindow_from_handle(handle) else {
+                return false;
             };
             let frame = msg_rect0(win, sel(c"frame"));
-            let Some((cocoa_x, cocoa_y)) = compute_logical_cocoa_origin(
-                primary_h,
-                task.logical_x,
-                task.logical_y,
-                frame.size.height,
-            ) else {
-                return;
+            let Some((x, y)) = compute_logical_cocoa_origin(primary_h, x, y, frame.size.height)
+            else {
+                return false;
             };
-            msg_void1_point(
-                win,
-                sel(c"setFrameOrigin:"),
-                CgPoint {
-                    x: cocoa_x,
-                    y: cocoa_y,
-                },
-            );
+            msg_void1_point(win, sel(c"setFrameOrigin:"), CgPoint { x, y });
+            if reveal {
+                msg_void1_isize(
+                    win,
+                    sel(c"setAnimationBehavior:"),
+                    NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
+                );
+                display_window_content_layers_sync(win);
+                order_panel_front_and_make_key(win);
+                flush_ca_transaction();
+            }
         }
+        true
+    }
+
+    pub(super) fn show_positioned_sticker(handle: NativeWindowHandle, x: f32, y: f32) -> bool {
+        crate::ffi::appkit::run_on_main_thread_sync(move || {
+            position_logical_window(handle, x, y, true)
+        })
     }
 
     pub(super) fn move_window_logical_origin_to(
@@ -566,6 +577,15 @@ pub(crate) fn focus_screenshot_overlay_window(handle: cbx_model::NativeWindowHan
 #[cfg(target_os = "macos")]
 pub(crate) fn relinquish_screenshot_overlay_focus() {
     native::relinquish_screenshot_overlay_focus();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_positioned_sticker(
+    handle: cbx_model::NativeWindowHandle,
+    x: f32,
+    y: f32,
+) -> bool {
+    native::show_positioned_sticker(handle, x, y)
 }
 
 #[cfg(target_os = "macos")]

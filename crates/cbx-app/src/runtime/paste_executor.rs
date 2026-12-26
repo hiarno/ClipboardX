@@ -6,8 +6,8 @@ use std::sync::mpsc::Sender;
 
 use cbx_engine::CoreEngineActor;
 use cbx_model::{
-    AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardXError,
-    ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
+    AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
@@ -150,6 +150,24 @@ impl PasteExecutor {
     }
 }
 
+pub(crate) fn prepare_history_paste(
+    engine: &CoreEngineActor,
+    id: ClipItemId,
+    effective_plain: bool,
+    os: cbx_model::OsKind,
+    dual_channel: bool,
+    data_dir: &std::path::Path,
+) -> Result<ClipboardWriteBatch, ClipboardXError> {
+    let mut batch = engine.load_write_batch(id, effective_plain, Some(os))?;
+    attach_dual_channel_staged_image(
+        &mut batch,
+        dual_channel,
+        effective_plain,
+        &data_dir.join("paste_staging"),
+    );
+    Ok(batch)
+}
+
 impl AppRuntime {
     /// Synchronously hides any lingering hover preview popup, relinquishes ClipboardX's own
     /// key-window / passive-overlay focus, and restores OS foreground focus to the last captured
@@ -262,25 +280,30 @@ impl AppRuntime {
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
         let cfg = self.snapshot_config();
-        let mut batch = self.engine.load_write_batch(
+        let batch = prepare_history_paste(
+            &self.engine,
             id,
             effective_plain,
-            Some(self.cached_capabilities.os_kind()),
-        )?;
-        attach_dual_channel_staged_image(
-            &mut batch,
+            self.cached_capabilities.os_kind(),
             cfg.portable.dual_channel_image_paste,
-            effective_plain,
-            &self.data_dir.join("paste_staging"),
-        );
+            &self.data_dir,
+        )?;
         self.write_clipboard_batch_checked(&batch)?;
-
-        self.commit_clip_usage(id);
-
-        self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
-        self.handle_auto_paste_dispatch(copy_only, cfg.portable.paste_mode, "auto-paste");
+        self.finish_history_paste(id, &cfg, copy_only);
 
         Ok(())
+    }
+
+    pub(crate) fn invalidate_history_paste(&self) -> u64 {
+        self.history_paste_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn finish_history_paste(&self, id: ClipItemId, cfg: &AppConfig, copy_only: bool) {
+        self.commit_clip_usage(id);
+        self.emit_paste_or_copy_sound_cue(cfg, copy_only);
+        self.handle_auto_paste_dispatch(copy_only, cfg.portable.paste_mode, "auto-paste");
     }
 
     /// Writes an ad-hoc plain-text string (such as extracted image OCR text or merged multi-select

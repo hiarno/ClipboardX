@@ -18,12 +18,13 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::{App, Context, Window};
 
+use super::focus_controller::is_cross_monitor_cursor_summon;
 use crate::platform_bridge::{static_capabilities, window_shadow_margin};
 use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::shell::effect_executor::{
-    MainWindowPlacement, is_cross_monitor_cursor_summon, resize_visual_window,
-    resolve_panel_placement_with_platform, sync_native_shadow_region,
-    sync_native_shadow_region_scaled, sync_passive_overlay_for_summon, wait_for_render_advance,
+    MainWindowPlacement, resize_visual_window, resolve_panel_placement_with_platform,
+    sync_native_shadow_region, sync_native_shadow_region_scaled, sync_passive_overlay_for_summon,
+    wait_for_render_advance,
 };
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, MorphCompletion, ShellMorphAnim};
 use crate::shell::{
@@ -711,6 +712,17 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.restore_full_panel_with_caret(allow_expand, from_hover, None, window, cx);
+    }
+
+    pub(super) fn restore_full_panel_with_caret(
+        &mut self,
+        allow_expand: bool,
+        from_hover: bool,
+        caret: Option<super::focus_controller::CaretContext>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.runtime.engine.set_ui_visible(true);
         self.runtime.notify_panel_summoned_for_sync();
         let now = Instant::now();
@@ -871,7 +883,7 @@ impl AppWorkspaceView {
                 target_w,
                 self.base_height(),
                 None,
-                None,
+                caret,
                 capsule_scale,
                 primary_logical,
             );

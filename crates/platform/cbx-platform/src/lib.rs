@@ -367,6 +367,16 @@ impl PlatformBundle {
         self.clipboard.write_payload(payload, &self.suppressor)
     }
 
+    /// Writes a delayed clipboard payload only while the observed clipboard owner is current.
+    pub fn write_clipboard_if_current(
+        &self,
+        payload: &ClipboardPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        self.clipboard
+            .write_payload_if_current(payload, &self.suppressor, expected_sequence)
+    }
+
     /// Atomically writes a multi-format batch (canonical payload + same-OS native raw formats)
     /// under self-write suppression.
     pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {

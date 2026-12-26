@@ -312,9 +312,14 @@ impl WorkerIpcClient {
         })
     }
 
-    pub fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+    pub fn write_clipboard_payload(
+        &self,
+        payload: &ClipboardPayload,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
         self.send_command(DaemonCommand::WriteClipboardPayload {
             payload: payload.clone(),
+            expected_sequence,
         })
     }
 

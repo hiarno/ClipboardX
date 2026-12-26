@@ -6,7 +6,7 @@ use std::ptr::null;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cbx_model::PlatformError;
 use cbx_platform_shared::MACOS_VK_ANSI_V;
@@ -344,7 +344,8 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
     Option<(f64, f64, f64, f64)>,
     Option<(f64, f64, f64, f64)>,
 )> {
-    const AX_TIMEOUT_SECS: f32 = 0.15;
+    const QUERY_BUDGET: Duration = Duration::from_millis(50);
+    let deadline = Instant::now() + QUERY_BUDGET;
     const MAX_PARENT_HOPS: usize = 3;
 
     if !is_accessibility_trusted() {
@@ -363,7 +364,22 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
     let is_own_pid =
         |pid: i32| pid <= 0 || pid == self_pid || matches!(companion_pid, Some(cp) if cp == pid);
 
-    unsafe fn copy_ax_attr(element: *mut c_void, attr: *const c_void) -> Option<CfGuard> {
+    fn apply_remaining_budget(element: *mut c_void, deadline: Instant) -> Option<()> {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        // SAFETY: All callers hold the AX element for the duration of this query.
+        let status = unsafe { AXUIElementSetMessagingTimeout(element, remaining.as_secs_f32()) };
+        (status == 0).then_some(())
+    }
+
+    unsafe fn copy_ax_attr(
+        element: *mut c_void,
+        attr: *const c_void,
+        deadline: Instant,
+    ) -> Option<CfGuard> {
+        apply_remaining_budget(element, deadline)?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: Caller guarantees `element` and `attr` are valid AX/CF references.
         let err = unsafe { AXUIElementCopyAttributeValue(element, attr, &mut raw) };
@@ -376,9 +392,11 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
         element: *mut c_void,
         range_attr: *const c_void,
         bounds_attr: *const c_void,
+        deadline: Instant,
     ) -> Option<(f64, f64, f64, f64)> {
         // SAFETY: Caller guarantees `element`, `range_attr`, and `bounds_attr` are valid.
-        let range_guard = unsafe { copy_ax_attr(element, range_attr) }?;
+        let range_guard = unsafe { copy_ax_attr(element, range_attr, deadline) }?;
+        apply_remaining_budget(element, deadline)?;
         let mut bounds_raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: Parameterized query with owned `range_guard`.
         let err = unsafe {
@@ -431,10 +449,11 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
         element: *mut c_void,
         pos_attr: *const c_void,
         size_attr: *const c_void,
+        deadline: Instant,
     ) -> Option<(f64, f64, f64, f64)> {
         // SAFETY: Caller guarantees `element`, `pos_attr`, and `size_attr` are valid.
-        let pos_guard = unsafe { copy_ax_attr(element, pos_attr) }?;
-        let size_guard = unsafe { copy_ax_attr(element, size_attr) }?;
+        let pos_guard = unsafe { copy_ax_attr(element, pos_attr, deadline) }?;
+        let size_guard = unsafe { copy_ax_attr(element, size_attr, deadline) }?;
         let mut pos = CgPoint::default();
         let mut size = CgSize::default();
         // SAFETY: `pos` and `size` match `K_AX_VALUE_TYPE_CGPOINT` / `K_AX_VALUE_TYPE_CGSIZE`.
@@ -460,19 +479,24 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
     // CoreFoundation object in `CfGuard` immediately upon creation.
     unsafe {
         let sys_guard = CfGuard::from_owned(AXUIElementCreateSystemWide().cast_const())?;
-        let _ = AXUIElementSetMessagingTimeout(sys_guard.as_ptr().cast_mut(), AX_TIMEOUT_SECS);
 
-        let focused_guard = copy_ax_attr(sys_guard.as_ptr().cast_mut(), attr_focused.as_ptr())
-            .or_else(|| {
-                let fp = frontmost_pid?;
-                if is_own_pid(fp) {
-                    return None;
-                }
-                let app_guard = CfGuard::from_owned(AXUIElementCreateApplication(fp).cast_const())?;
-                let _ =
-                    AXUIElementSetMessagingTimeout(app_guard.as_ptr().cast_mut(), AX_TIMEOUT_SECS);
-                copy_ax_attr(app_guard.as_ptr().cast_mut(), attr_focused.as_ptr())
-            })?;
+        let focused_guard = copy_ax_attr(
+            sys_guard.as_ptr().cast_mut(),
+            attr_focused.as_ptr(),
+            deadline,
+        )
+        .or_else(|| {
+            let fp = frontmost_pid?;
+            if is_own_pid(fp) {
+                return None;
+            }
+            let app_guard = CfGuard::from_owned(AXUIElementCreateApplication(fp).cast_const())?;
+            copy_ax_attr(
+                app_guard.as_ptr().cast_mut(),
+                attr_focused.as_ptr(),
+                deadline,
+            )
+        })?;
 
         let mut focused_pid: i32 = 0;
         if AXUIElementGetPid(focused_guard.as_ptr(), &mut focused_pid) == 0
@@ -481,29 +505,33 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
             return None;
         }
         let focused_ptr = focused_guard.as_ptr().cast_mut();
-        let _ = AXUIElementSetMessagingTimeout(focused_ptr, AX_TIMEOUT_SECS);
 
-        let caret_rect =
-            copy_ax_bounds_for_range_attr(focused_ptr, attr_range.as_ptr(), attr_bounds.as_ptr())
-                .or_else(|| {
-                    copy_ax_bounds_for_range_attr(
-                        focused_ptr,
-                        attr_marker_range.as_ptr(),
-                        attr_marker_bounds.as_ptr(),
-                    )
-                });
+        let caret_rect = copy_ax_bounds_for_range_attr(
+            focused_ptr,
+            attr_range.as_ptr(),
+            attr_bounds.as_ptr(),
+            deadline,
+        )
+        .or_else(|| {
+            copy_ax_bounds_for_range_attr(
+                focused_ptr,
+                attr_marker_range.as_ptr(),
+                attr_marker_bounds.as_ptr(),
+                deadline,
+            )
+        });
 
-        let elem_rect = copy_ax_rect_pts(focused_ptr, attr_pos.as_ptr(), attr_size.as_ptr());
+        let elem_rect =
+            copy_ax_rect_pts(focused_ptr, attr_pos.as_ptr(), attr_size.as_ptr(), deadline);
 
         let mut container_rect: Option<(f64, f64, f64, f64)> = None;
-        let mut current = copy_ax_attr(focused_ptr, attr_parent.as_ptr());
+        let mut current = copy_ax_attr(focused_ptr, attr_parent.as_ptr(), deadline);
         for _ in 0..MAX_PARENT_HOPS {
             let Some(parent_guard) = current else {
                 break;
             };
             let parent_ptr = parent_guard.as_ptr().cast_mut();
-            let _ = AXUIElementSetMessagingTimeout(parent_ptr, AX_TIMEOUT_SECS);
-            let role = copy_ax_attr(parent_ptr, attr_role.as_ptr())
+            let role = copy_ax_attr(parent_ptr, attr_role.as_ptr(), deadline)
                 .and_then(|role_guard| cfstring_to_rust(role_guard.as_ptr()));
             if let Some(role_name) = role.as_deref() {
                 if matches!(
@@ -516,7 +544,7 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
                     role_name,
                     "AXScrollArea" | "AXTextField" | "AXSearchField" | "AXComboBox" | "AXTextArea"
                 ) && let Some(rect) =
-                    copy_ax_rect_pts(parent_ptr, attr_pos.as_ptr(), attr_size.as_ptr())
+                    copy_ax_rect_pts(parent_ptr, attr_pos.as_ptr(), attr_size.as_ptr(), deadline)
                     && cbx_platform_shared::is_valid_input_box_size_pts(rect.2, rect.3)
                 {
                     container_rect = Some(rect);
@@ -525,7 +553,7 @@ pub(crate) fn query_focused_ax_caret_and_input_rects_pts(
                     }
                 }
             }
-            current = copy_ax_attr(parent_ptr, attr_parent.as_ptr());
+            current = copy_ax_attr(parent_ptr, attr_parent.as_ptr(), deadline);
         }
 
         Some((caret_rect, elem_rect, container_rect))

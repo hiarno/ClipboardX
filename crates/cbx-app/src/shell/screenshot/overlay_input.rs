@@ -44,6 +44,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.emitted {
+            return;
+        }
         if self.editing_text_id.is_none() && !self.ocr_panel.is_open() {
             if window.is_window_active() {
                 self.last_focus_request_at = None;
@@ -191,6 +194,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.emitted {
+            return;
+        }
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
@@ -319,6 +325,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.emitted {
+            return;
+        }
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
@@ -349,6 +358,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.emitted {
+            return;
+        }
         let lx = f32::from(ev.position.x);
         let ly = f32::from(ev.position.y);
         self.cursor_local = Some((lx, ly));
@@ -379,6 +391,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
+        if self.emitted {
+            return true;
+        }
         let editing = self.editing_text_id.is_some();
         let (lines_y, pixels_y) = match ev.delta {
             ScrollDelta::Lines(d) => (Some(d.y), None),
@@ -412,6 +427,13 @@ impl ScreenshotOverlayView {
         cx: &mut Context<'_, Self>,
     ) {
         let key = ev.keystroke.key.as_str();
+        if self.emitted {
+            if key == "escape" && self.fsm.state() == ScreenshotState::Idle {
+                (self.on_outcome)(ScreenshotOutcome::Cancelled);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let primary_mod = if primary_modifier_is_command() {
             ev.keystroke.modifiers.platform
         } else {
@@ -463,11 +485,6 @@ impl ScreenshotOverlayView {
 
         match key {
             "escape" => {
-                if self.emitted && self.fsm.state() == ScreenshotState::Idle {
-                    (self.on_outcome)(ScreenshotOutcome::Cancelled);
-                    cx.stop_propagation();
-                    return;
-                }
                 self.apply_fsm_input(ScreenshotInput::EscapePressed, window, cx);
                 cx.stop_propagation();
             }

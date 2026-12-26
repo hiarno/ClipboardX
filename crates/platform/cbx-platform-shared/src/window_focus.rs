@@ -83,6 +83,11 @@ pub trait WindowFocusBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Allows the UI to resolve native caret geometry on its background executor.
+    fn supports_background_caret_query(&self) -> bool {
+        false
+    }
+
     /// Queries the foreground native text caret rectangle in physical screen pixels, if available.
     fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
         None

@@ -32,7 +32,7 @@ pub(crate) use super::pasteboard::{
     MacosPasteboardReadResult, clear_general_pasteboard, convert_tiff_to_png_with_dims,
     general_pasteboard_change_count, query_general_pasteboard_access_behavior,
     read_general_pasteboard_types, read_pasteboard_raw, write_pasteboard_batch,
-    write_pasteboard_payload,
+    write_pasteboard_payload, write_pasteboard_payload_if_current,
 };
 
 #[repr(C)]

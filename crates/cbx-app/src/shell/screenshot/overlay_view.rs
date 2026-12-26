@@ -150,6 +150,7 @@ pub(crate) struct ScreenshotOverlayView {
     pub(super) last_loupe_visible: bool,
     pub(super) last_cursor_style: CursorStyle,
     pub(super) emitted: bool,
+    pending_preview: Option<SelectionRect>,
     pub(super) focus_handle: FocusHandle,
     pub(super) on_outcome: Rc<dyn Fn(ScreenshotOutcome)>,
     pub(super) on_selection_started: Option<Rc<dyn Fn(u32)>>,
@@ -333,6 +334,7 @@ impl ScreenshotOverlayView {
             last_loupe_visible: cursor_local.is_some(),
             last_cursor_style: CursorStyle::Crosshair,
             emitted: false,
+            pending_preview: None,
             focus_handle,
             on_outcome,
             on_selection_started: None,
@@ -1193,9 +1195,17 @@ impl ScreenshotOverlayView {
         let next_state = self.fsm.state();
         // Snapshot committed annotations BEFORE `clear_selection_overlays` resets the annotation
         // store on the `Selected -> Idle` commit transition; otherwise exported PNGs lose all marks.
+        if let ScreenshotEffect::Commit {
+            action: ScreenshotAction::Pin | ScreenshotAction::Copy,
+            selection,
+        } = &effect
+        {
+            self.pending_preview = Some(*selection);
+        }
         let committed_annotations = matches!(effect, ScreenshotEffect::Commit { .. })
             .then(|| self.annotations.items.clone());
-        if matches!(prev_state, ScreenshotState::Selected { .. })
+        if self.pending_preview.is_none()
+            && matches!(prev_state, ScreenshotState::Selected { .. })
             && !matches!(next_state, ScreenshotState::Selected { .. })
         {
             self.clear_selection_overlays(window, cx);
@@ -1272,12 +1282,14 @@ impl Render for ScreenshotOverlayView {
             ScreenshotState::HoverSnap { snapped_rect } => snapped_rect,
             ScreenshotState::DraggingNew { selection, .. } => Some(selection),
             ScreenshotState::Selected { selection, .. } => Some(selection),
-            ScreenshotState::Idle => None,
+            ScreenshotState::Idle => self.pending_preview,
         };
         let is_selected = matches!(state, ScreenshotState::Selected { drag: None, .. });
         let cursor_ctx = self.screenshot_cursor_context();
         let hovering_inside_selection = cursor_ctx.hovering_inside_selection;
-        let show_loupe = if is_selected {
+        let show_loupe = if self.emitted {
+            false
+        } else if is_selected {
             self.annotations.tool == AnnotationTool::Select
                 && hovering_inside_selection
                 && !self.annotating_active
@@ -1327,7 +1339,7 @@ impl Render for ScreenshotOverlayView {
             );
         }
 
-        if matches!(state, ScreenshotState::Selected { .. })
+        if (matches!(state, ScreenshotState::Selected { .. }) || self.pending_preview.is_some())
             && let Some(sel) = active_rect
         {
             let sel_local = self.selection_to_local(sel);
@@ -1364,7 +1376,9 @@ impl Render for ScreenshotOverlayView {
             root = root.child(quad);
         }
 
-        if let Some(rect) = active_rect {
+        if !self.emitted
+            && let Some(rect) = active_rect
+        {
             for chrome in self.render_selection_chrome(
                 rect,
                 matches!(state, ScreenshotState::Selected { .. }),
@@ -1396,98 +1410,5 @@ impl Render for ScreenshotOverlayView {
 }
 
 #[cfg(test)]
-mod commit_tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    use cbx_model::AnnotationKind;
-    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, size};
-
-    use crate::headless_ui_tests::{
-        IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
-    };
-
-    #[gpui_kit::test]
-    fn headless_screenshot_pin_commit_preserves_text_annotation(cx: &mut TestAppContext) {
-        let _serial = acquire_headless_ui_test_lock();
-        let dir = IsolatedTestDir::new("screenshot_pin_preserves_text");
-        let Some(runtime) = build_test_runtime(&dir) else {
-            return;
-        };
-
-        cx.update(gpui_kit::init);
-        let frame = Arc::new(CapturedDisplayFrame {
-            display_id: 1,
-            bounds: (0, 0, 640, 400),
-            logical_x: 0.0,
-            logical_y: 0.0,
-            logical_width: 640.0,
-            logical_height: 400.0,
-            scale_factor: 1.0,
-            width_px: 640,
-            height_px: 400,
-            bgra_bytes: vec![0xFF; 640 * 400 * 4],
-        });
-        let outcomes: Rc<RefCell<Vec<ScreenshotOutcome>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = Rc::clone(&outcomes);
-        let win = cx.open_window(size(px(640.0), px(400.0)), move |window, cx| {
-            ScreenshotOverlayView::new(
-                runtime,
-                frame,
-                Vec::new(),
-                Rc::new(move |out| sink.borrow_mut().push(out)),
-                window,
-                cx,
-            )
-        });
-        let mut vcx = VisualTestContext::from_window(win.into(), cx);
-        let Ok(view) = win.root(&mut vcx) else {
-            return;
-        };
-        vcx.run_until_parked();
-
-        vcx.simulate_mouse_down(
-            point(px(60.0), px(60.0)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        vcx.simulate_mouse_move(
-            point(px(360.0), px(260.0)),
-            Some(MouseButton::Left),
-            Modifiers::none(),
-        );
-        vcx.simulate_mouse_up(
-            point(px(360.0), px(260.0)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
-        vcx.run_until_parked();
-
-        let _ = vcx.update_window(win.into(), |_, window, cx| {
-            view.update(cx, |ov, cx| {
-                ov.toggle_tool(AnnotationTool::Text, window, cx);
-                ov.annotations
-                    .pointer_down(AnnotationPoint { x: 40.0, y: 40.0 });
-                if let Some(id) = ov.annotations.selected_id {
-                    ov.begin_text_editing(id, "PinText", window, cx);
-                }
-                ov.trigger_commit(ScreenshotAction::Pin, window, cx);
-                ov.release_gpu_resources(window, cx);
-            });
-            window.remove_window();
-        });
-
-        let captured = outcomes.borrow();
-        assert!(matches!(
-            captured.as_slice(),
-            [ScreenshotOutcome::Commit {
-                action: ScreenshotAction::Pin,
-                annotations,
-                ..
-            }] if annotations.iter().any(|it| matches!(
-                &it.kind,
-                AnnotationKind::Text { text, .. } if text == "PinText"
-            ))
-        ));
-    }
-}
+#[path = "commit_tests.rs"]
+mod commit_tests;

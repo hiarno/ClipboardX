@@ -267,7 +267,7 @@ pub(super) type PinStickerRegisteredFn =
 
 /// Optional shell callback invoked after a sticker window opens and completes native placement.
 /// The `bool` is `opened_ok`: `true` only when the window was registered into `pin_stickers`.
-pub(super) type PinStickerSettledFn = Box<dyn FnOnce(&mut ShellController, bool, &mut App)>;
+pub(super) type PinStickerSettledFn = Box<dyn FnOnce(&mut ShellController, u64, bool, &mut App)>;
 
 /// Shared launch specification for both clipboard-history and instant-screenshot pin stickers.
 pub(super) struct PinStickerSpawnSpec {
@@ -279,6 +279,7 @@ pub(super) struct PinStickerSpawnSpec {
     pub(super) init_view: Option<PinStickerInitFn>,
     pub(super) post_native_move: Option<NativeStickerPosition>,
     pub(super) on_registered: Option<PinStickerRegisteredFn>,
+    pub(super) screenshot_session: Option<u64>,
     pub(super) on_settled: Option<PinStickerSettledFn>,
 }
 
@@ -504,18 +505,25 @@ impl ShellController {
             init_view,
             post_native_move,
             on_registered,
+            screenshot_session,
             on_settled,
         } = spec;
 
         self.pending_sticker_clips.register_opening(sticker_id);
 
+        let defer_show = screenshot_session.is_some()
+            && self
+                .runtime
+                .platform
+                .window_frame
+                .supports_positioned_sticker_show();
         let compositor = cx.compositor_name();
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
                 app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
-                focus,
-                show: true,
+                focus: focus && !defer_show,
+                show: !defer_show,
                 kind: WindowKind::PopUp,
                 is_movable: true,
                 is_resizable: false,
@@ -542,7 +550,9 @@ impl ShellController {
             let native = extract_native_window_handle(window);
             opened_native_writer.set(native);
             payload.native_handle = native;
-            schedule_pin_sticker_window_bind(native, cx);
+            if !defer_show {
+                schedule_pin_sticker_window_bind(native, cx);
+            }
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
@@ -586,7 +596,14 @@ impl ShellController {
                 let mut shell = ctrl.borrow_mut();
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
-                        if !shell.pending_sticker_clips.is_opening(sticker_id) {
+                        let cancelled = screenshot_session.is_some_and(|session| {
+                            shell
+                                .screenshot_session_gen
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                != session
+                        });
+                        if cancelled || !shell.pending_sticker_clips.is_opening(sticker_id) {
+                            shell.pending_sticker_clips.cancel(sticker_id);
                             let any: AnyWindowHandle = handle.into();
                             let _ = any.update(cx, |_, window, _| {
                                 window.remove_window();
@@ -608,7 +625,9 @@ impl ShellController {
                             opened_native,
                             view.clone(),
                         ));
-                        schedule_pin_sticker_window_bind(opened_native, cx);
+                        if !defer_show {
+                            schedule_pin_sticker_window_bind(opened_native, cx);
+                        }
                         if let Some(cb) = on_registered {
                             cb(&mut shell, sticker_id, &view, cx);
                         }
@@ -650,7 +669,41 @@ impl ShellController {
             });
             // Run native positioning outside GPUI `AppCell` borrows to avoid Win32 synchronous
             // `WM_MOVE`/`WM_SIZE` re-borrow panics (LESSONS.md #14).
-            if let (Some(h), Some(pos)) = (registered_native, post_native_move) {
+            let mut opened_ok = opened_ok;
+            if opened_ok && defer_show {
+                opened_ok = registered_native
+                    .zip(post_native_move)
+                    .is_some_and(|(handle, pos)| {
+                        platform
+                            .window_frame
+                            .bind_window_role(WindowRole::PinSticker, handle);
+                        platform.window_frame.show_positioned_sticker(
+                            handle,
+                            pos.origin_x,
+                            pos.origin_y,
+                        )
+                    });
+                if !opened_ok {
+                    cx.update(|cx| {
+                        if let Some(ctrl) = weak_ctrl.upgrade() {
+                            let mut shell = ctrl.borrow_mut();
+                            if let Some(index) = shell
+                                .pin_stickers
+                                .iter()
+                                .position(|pin| pin.0 == sticker_id)
+                            {
+                                let (_, handle, native, _) = shell.pin_stickers.remove(index);
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                                if let Some(native) = native {
+                                    platform
+                                        .window_frame
+                                        .unbind_window_role(WindowRole::PinSticker, Some(native));
+                                }
+                            }
+                        }
+                    });
+                }
+            } else if let (Some(h), Some(pos)) = (registered_native, post_native_move) {
                 let moved_logical = platform.window_frame.move_window_logical_origin_to(
                     h,
                     pos.origin_x,
@@ -667,7 +720,7 @@ impl ShellController {
             if let Some(settled) = on_settled {
                 cx.update(|cx| {
                     if let Some(ctrl) = weak_ctrl.upgrade() {
-                        settled(&mut ctrl.borrow_mut(), opened_ok, cx);
+                        settled(&mut ctrl.borrow_mut(), sticker_id, opened_ok, cx);
                     }
                 });
             }

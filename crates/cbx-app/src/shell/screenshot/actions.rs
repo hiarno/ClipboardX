@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
@@ -497,67 +498,90 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Crops `selection`, encodes PNG off the UI thread via [`spawn_tracked_task`], writes the image
-/// to the system clipboard, and ingests it into clipboard history.
-pub(crate) fn execute_copy_action(
-    runtime: &Rc<AppRuntime>,
+/// Keep the screenshot in front until the clipboard write is acknowledged.
+pub(super) fn execute_copy_action(
+    shell: &mut ShellController,
     frame: Arc<CapturedDisplayFrame>,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
+    cx: &mut App,
 ) {
-    let host = Arc::clone(&runtime.host);
-    let engine = runtime.engine.clone();
-    let sink = runtime.event_sink();
-    let sink_spawn_err = sink.clone();
-
-    let _ = spawn_tracked_task(
-        "cbx-screenshot-copy",
-        move || {
-            let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
-                Ok(res) => res,
-                Err(err) => {
-                    tracing::warn!(error = %err, "screenshot crop/encode failed");
-                    sink.push_toast(crate::t!("screenshot.copy_failed", error = err).into_owned());
-                    return;
+    let host = Arc::clone(&shell.runtime.host);
+    let sequence = shell.runtime.platform.clipboard.sequence_number();
+    let engine = shell.runtime.engine.clone();
+    let sink = shell.runtime.event_sink();
+    let weak_shell = shell.weak_self.clone();
+    let generation = Arc::clone(&shell.screenshot_session_gen);
+    let session = generation.load(Ordering::Acquire);
+    cx.spawn(async move |cx| {
+        let written = cx
+            .background_executor()
+            .spawn(async move {
+                let payload = encode_screenshot_payload(&frame, selection, &annotations)?;
+                if generation.load(Ordering::Acquire) != session {
+                    return Ok(None);
                 }
+                host.write_clipboard_payload_if_current(&payload, sequence)
+                    .map_err(|err| err.to_string())?;
+                Ok::<_, String>(Some(payload))
+            })
+            .await;
+
+        cx.update(|cx| {
+            let Some(ctrl) = weak_shell.upgrade() else {
+                return;
             };
-            let payload = ClipboardPayload::Image {
-                png_bytes: encoded.png_bytes,
-                width: encoded.width,
-                height: encoded.height,
-            };
-            if let Err(err) = host.write_clipboard_payload(&payload) {
-                tracing::warn!(error = %err, "screenshot clipboard write failed");
-                sink.push_toast(
-                    crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
-                );
+            let mut shell = ctrl.borrow_mut();
+            if shell.screenshot_session_gen.load(Ordering::Acquire) != session {
                 return;
             }
-            let event = CapturedClipboardEvent {
-                payload,
-                native_formats: Vec::new(),
-                source_app_name: Some("ClipboardX".to_owned()),
-                source_app_id: None,
-                source_window_title: None,
-                captured_at_ms: now_epoch_ms(),
-            };
-            if let Err(err) = engine.ingest_event(event) {
-                tracing::warn!(error = %err, "screenshot history ingest failed");
-                sink.push_toast(
-                    crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
-                );
-                return;
+            shell.close_all_screenshot_overlays(cx);
+            shell.restore_focus_after_screenshot(cx);
+            match &written {
+                Ok(Some(_)) => sink.push_toast(crate::t!("screenshot.copied_toast").into_owned()),
+                Err(error) => {
+                    tracing::warn!(%error, "screenshot clipboard write failed");
+                    sink.push_toast(
+                        crate::t!("screenshot.copy_failed", error = error.as_str()).into_owned(),
+                    );
+                }
+                Ok(None) => {}
             }
-            sink.notify_ui(UiEvent::HistoryUpdated);
-            sink.push_toast(crate::t!("screenshot.copied_toast").into_owned());
-        },
-        move |err| {
-            tracing::error!(error = %err, "failed to spawn screenshot copy worker");
-            sink_spawn_err.push_toast(
-                crate::t!("screenshot.copy_failed", error = err.to_string()).into_owned(),
-            );
-        },
-    );
+        });
+
+        if let Ok(Some(payload)) = written {
+            cx.background_executor()
+                .spawn(async move {
+                    let event = CapturedClipboardEvent {
+                        payload,
+                        native_formats: Vec::new(),
+                        source_app_name: Some("ClipboardX".to_owned()),
+                        source_app_id: None,
+                        source_window_title: None,
+                        captured_at_ms: now_epoch_ms(),
+                    };
+                    match engine.ingest_event(event) {
+                        Ok(_) => sink.notify_ui(UiEvent::HistoryUpdated),
+                        Err(error) => tracing::warn!(%error, "screenshot history ingest failed"),
+                    }
+                })
+                .await;
+        }
+    })
+    .detach();
+}
+
+pub(super) fn encode_screenshot_payload(
+    frame: &CapturedDisplayFrame,
+    selection: SelectionRect,
+    annotations: &[AnnotationItem],
+) -> Result<ClipboardPayload, String> {
+    let encoded = crop_and_encode_selection(frame, selection, annotations)?;
+    Ok(ClipboardPayload::Image {
+        png_bytes: encoded.png_bytes,
+        width: encoded.width,
+        height: encoded.height,
+    })
 }
 
 /// Crops `selection`, encodes PNG, runs `cbx-ocr` off the UI thread via [`spawn_tracked_task`],
@@ -763,7 +787,7 @@ pub(crate) fn execute_pin_action(
     let sink = shell.runtime.event_sink();
     let sink_ui = shell.runtime.event_sink();
     let weak_shell = shell.weak_self.clone();
-    let session_gen = shell.screenshot_session_gen.get();
+    let session_gen = shell.screenshot_session_gen.load(Ordering::Acquire);
     let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
         frame.scale_factor
     } else {
@@ -804,37 +828,68 @@ pub(crate) fn execute_pin_action(
             cx.update(|cx| {
                 if let Some(ctrl) = weak_shell.upgrade() {
                     let mut shell = ctrl.borrow_mut();
-                    if shell.screenshot_session_gen.get() == session_gen {
+                    if shell.screenshot_session_gen.load(Ordering::Acquire) == session_gen {
                         shell.close_all_screenshot_overlays(cx);
+                        shell.restore_focus_after_screenshot(cx);
+                        sink_ui.push_toast(crate::t!("screenshot.pin_failed", error = "empty screenshot crop").into_owned());
                     }
                 }
             });
-            sink_ui.push_toast(
-                crate::t!("screenshot.pin_failed", error = "empty screenshot crop").into_owned(),
-            );
             return;
         };
 
-        let weak_for_settled = weak_shell.clone();
-        let sticker_id_opt = cx.update(|cx| {
-            let ctrl = weak_shell.upgrade()?;
+        cx.update(|cx| {
+            let Some(ctrl) = weak_shell.upgrade() else { return };
             let mut shell = ctrl.borrow_mut();
+            if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
+                return;
+            }
             let on_settled: crate::shell::pin_persistence::PinStickerSettledFn =
-                Box::new(move |shell, opened_ok, cx| {
-                    if shell.screenshot_session_gen.get() == session_gen {
-                        shell.close_all_screenshot_overlays(cx);
+                Box::new(move |shell, sticker_id, opened_ok, cx| {
+                    if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
+                        return;
                     }
+                    shell.close_all_screenshot_overlays(cx);
                     if !opened_ok {
+                        shell.restore_focus_after_screenshot(cx);
                         shell.runtime.push_toast(
-                            crate::t!(
-                                "screenshot.pin_failed",
-                                error = "sticker window failed to open"
-                            )
-                            .into_owned(),
+                            crate::t!("screenshot.pin_failed", error = "sticker window failed to open").into_owned(),
                         );
+                        return;
                     }
+                    shell.screenshot_prev_foreground = None;
+                    let weak_shell = shell.weak_self.clone();
+                    cx.spawn(async move |cx| {
+                        let result = cx.background_executor().spawn(async move {
+                            let png_bytes = encode_bgra_to_png_bytes(width_px, height_px, &bgra_for_ingest)
+                                .map_err(|err| err.to_string())?;
+                            engine.ingest_event(CapturedClipboardEvent {
+                                payload: ClipboardPayload::Image { png_bytes, width: width_px, height: height_px },
+                                native_formats: Vec::new(),
+                                source_app_name: Some("ClipboardX".to_owned()),
+                                source_app_id: None,
+                                source_window_title: None,
+                                captured_at_ms: now_epoch_ms(),
+                            }).map_err(|err| err.to_string())?
+                              .ok_or_else(|| "screenshot clip was not persisted".to_owned())
+                        }).await;
+                        match result {
+                            Ok(item_id) => {
+                                sink.notify_ui(UiEvent::HistoryUpdated);
+                                cx.update(|cx| {
+                                    if let Some(ctrl) = weak_shell.upgrade() {
+                                        ctrl.borrow_mut().attach_ingested_clip_to_sticker(sticker_id, item_id, cx);
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "screenshot pin history ingest failed");
+                                sink_ui.push_toast(crate::t!("screenshot.pin_failed", error = err).into_owned());
+                            }
+                        }
+                    }).detach();
                 });
-            let sid = shell.open_pin_sticker_from_screenshot(
+            shell.open_pin_sticker_from_screenshot(
                 crate::shell::screenshot::ScreenshotPinRequest {
                     selection: phys_rect,
                     logical_origin,
@@ -844,57 +899,11 @@ pub(crate) fn execute_pin_action(
                     height_px,
                     bgra_bytes: final_bgra,
                 },
-                Some(on_settled),
+                session_gen,
+                on_settled,
                 cx,
             );
-            Some(sid)
         });
-        let Some(sticker_id) = sticker_id_opt else {
-            return;
-        };
-
-        let ingest_res = cx
-            .background_executor()
-            .spawn(async move {
-                let png_bytes = encode_bgra_to_png_bytes(width_px, height_px, &bgra_for_ingest)
-                    .map_err(|err| err.to_string())?;
-                let event = CapturedClipboardEvent {
-                    payload: ClipboardPayload::Image {
-                        png_bytes,
-                        width: width_px,
-                        height: height_px,
-                    },
-                    native_formats: Vec::new(),
-                    source_app_name: Some("ClipboardX".to_owned()),
-                    source_app_id: None,
-                    source_window_title: None,
-                    captured_at_ms: now_epoch_ms(),
-                };
-                match engine.ingest_event(event) {
-                    Ok(Some(item_id)) => {
-                        sink.notify_ui(UiEvent::HistoryUpdated);
-                        Ok(item_id)
-                    }
-                    Ok(None) => Err("screenshot clip was not persisted".to_owned()),
-                    Err(err) => Err(err.to_string()),
-                }
-            })
-            .await;
-
-        match ingest_res {
-            Ok(item_id) => {
-                cx.update(|cx| {
-                    if let Some(ctrl) = weak_for_settled.upgrade() {
-                        ctrl.borrow_mut()
-                            .attach_ingested_clip_to_sticker(sticker_id, item_id, cx);
-                    }
-                });
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "screenshot pin history ingest failed");
-                sink_ui.push_toast(crate::t!("screenshot.pin_failed", error = err).into_owned());
-            }
-        }
     })
     .detach();
 }

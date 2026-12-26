@@ -940,6 +940,14 @@ mod macos_impl {
             crate::ffi::overlay_window::configure_screenshot_overlay_window(handle, phys_bounds);
         }
 
+        fn supports_positioned_sticker_show(&self) -> bool {
+            true
+        }
+
+        fn show_positioned_sticker(&self, handle: NativeWindowHandle, x: f32, y: f32) -> bool {
+            crate::ffi::overlay_window::show_positioned_sticker(handle, x, y)
+        }
+
         fn focus_screenshot_overlay_window(&self, handle: NativeWindowHandle) {
             crate::ffi::overlay_window::focus_screenshot_overlay_window(handle);
         }

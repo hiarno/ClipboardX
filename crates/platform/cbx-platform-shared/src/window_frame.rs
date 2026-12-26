@@ -202,6 +202,16 @@ pub trait WindowFrameBackend: Send + Sync {
         false
     }
 
+    /// Supports opening a screenshot sticker hidden and revealing its first painted frame in place.
+    fn supports_positioned_sticker_show(&self) -> bool {
+        false
+    }
+
+    /// Positions, paints, and reveals a hidden screenshot sticker outside any UI borrows.
+    fn show_positioned_sticker(&self, _handle: NativeWindowHandle, _x: f32, _y: f32) -> bool {
+        false
+    }
+
     /// Configures a native window as a borderless full-display screenshot overlay covering `phys_bounds`.
     fn configure_screenshot_overlay_window(
         &self,

@@ -1330,6 +1330,7 @@ impl ShellController {
                         }
                     }
                 })),
+                screenshot_session: None,
                 on_settled: None,
             },
             cx,

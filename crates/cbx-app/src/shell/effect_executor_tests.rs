@@ -5,6 +5,7 @@ use cbx_model::WindowPopupPosition;
 use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, tray_menu_scaled_size};
 
 use super::*;
+use crate::shell::focus_controller::{is_cross_monitor_cursor_summon, panel_toggle_follows_mouse};
 
 #[test]
 fn monotonic_effect_generation_advances_and_invalidates_older_tokens() {
@@ -370,6 +371,23 @@ impl cbx_platform::DisplayBackend for StubDualMonitorDisplay {
     fn all_monitor_work_areas(&self) -> Vec<(i32, i32, i32, i32)> {
         vec![self.screen_a, self.screen_b]
     }
+}
+
+#[test]
+fn caret_anchored_panel_keeps_the_same_toggle_target_across_monitors() {
+    use cbx_model::WindowPopupPosition;
+    assert!(!panel_toggle_follows_mouse(
+        WindowPopupPosition::FollowCaret,
+        true
+    ));
+    assert!(panel_toggle_follows_mouse(
+        WindowPopupPosition::FollowCursor,
+        true
+    ));
+    assert!(!panel_toggle_follows_mouse(
+        WindowPopupPosition::FollowCursor,
+        false
+    ));
 }
 
 #[test]

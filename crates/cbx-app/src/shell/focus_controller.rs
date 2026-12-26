@@ -1,6 +1,7 @@
 //! Focus arbitration, caret-follow screen probing, blur-to-standby lifecycle, and
 //! progressive two-tier standby memory reclamation (`10s` light / `60s` deep).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
@@ -37,12 +38,14 @@ use crate::shell::effect_executor::{
 };
 use crate::shell::{FloatingStage, ShellController};
 
+pub(super) type CaretContext = (Option<ScreenRect>, Option<ScreenRect>);
+
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
 /// popup positioning is configured.
 pub(super) fn capture_caret_context(
     platform: &PlatformBundle,
     mode: WindowPopupPosition,
-) -> (Option<ScreenRect>, Option<ScreenRect>) {
+) -> CaretContext {
     if mode != WindowPopupPosition::FollowCaret {
         return (None, None);
     }
@@ -55,7 +58,93 @@ pub(super) fn capture_caret_context(
     (caret, work)
 }
 
+/// Returns `true` when `follow_cursor_monitor` is enabled and the OS mouse pointer currently rests
+/// on a different monitor work area than the resident main panel or docked mini-capsule.
+pub(super) fn is_cross_monitor_cursor_summon(
+    platform: &PlatformBundle,
+    follow_cursor_monitor: bool,
+) -> bool {
+    if !follow_cursor_monitor {
+        return false;
+    }
+    let Some(cursor_work) = platform.display.cursor_monitor_work_area() else {
+        return false;
+    };
+    platform
+        .display
+        .main_window_monitor_work_area()
+        .is_some_and(|win_work| win_work != cursor_work)
+}
+
+/// A visible caret-anchored panel stays the toggle target when the mouse crosses displays.
+pub(super) fn panel_toggle_follows_mouse(mode: WindowPopupPosition, follows_mouse: bool) -> bool {
+    follows_mouse && mode != WindowPopupPosition::FollowCaret
+}
+
+/// Returns `true` when the full panel is visible on the target summon monitor, returning `false`
+/// when `follow_cursor_monitor` should relocate an already-visible panel to the cursor's display
+/// instead of toggling it hidden.
+pub(super) fn is_panel_visible_on_target_monitor(
+    shell: &ShellController,
+    cfg: &cbx_model::AppConfig,
+    cx: &App,
+) -> bool {
+    shell.panel_caret_pending
+        || (shell.is_full_panel_visible(cx)
+            && !is_cross_monitor_cursor_summon(
+                shell.runtime.platform.as_ref(),
+                panel_toggle_follows_mouse(
+                    cfg.portable.popup_position,
+                    cfg.portable.follow_cursor_monitor,
+                ),
+            ))
+}
+
 impl ShellController {
+    pub(super) fn ensure_window(
+        &mut self,
+        settings_target: Option<super::SettingsOpenTarget>,
+        cursor_summon_override: Option<(i32, i32)>,
+        cx: &mut App,
+    ) {
+        self.cancel_pending_panel_summon();
+        let generation = self.panel_summon_gen;
+        let platform = Arc::clone(&self.runtime.platform);
+        if cursor_summon_override.is_some()
+            || self.runtime.snapshot_config().portable.popup_position
+                != WindowPopupPosition::FollowCaret
+            || !platform.window_focus.supports_background_caret_query()
+        {
+            self.ensure_window_with_caret(settings_target, cursor_summon_override, None, cx);
+            return;
+        }
+        self.panel_caret_pending = true;
+        let weak = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let caret =
+                cx.background_executor()
+                    .spawn(async move {
+                        capture_caret_context(&platform, WindowPopupPosition::FollowCaret)
+                    })
+                    .await;
+            cx.update(|cx| {
+                if let Some(ctrl) = weak.upgrade() {
+                    let mut shell = ctrl.borrow_mut();
+                    if shell.panel_summon_gen == generation {
+                        shell.panel_caret_pending = false;
+                        shell.ensure_window_with_caret(settings_target, None, Some(caret), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_pending_panel_summon(&mut self) {
+        self.panel_summon_gen = self.panel_summon_gen.wrapping_add(1);
+        self.panel_caret_pending = false;
+    }
+
     fn screenshot_session_holds_focus(&self) -> bool {
         !self.screenshot_overlays.is_empty() || self.screenshot_opening
     }
@@ -222,6 +311,8 @@ impl ShellController {
     /// or CLI `--toggle`), clearing any temporary window pin first so the brand icon resets cleanly
     /// and then parking into the docked mini-capsule or hiding to the tray per user config.
     pub(super) fn dismiss_panel_explicitly(&mut self, suppress_ms: u64, cx: &mut App) {
+        self.runtime.invalidate_history_paste();
+        self.cancel_pending_panel_summon();
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let _ = handle.update(cx, |_, _, cx| {
                 view.update(cx, |ws, cx| {

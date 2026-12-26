@@ -173,6 +173,23 @@ pub trait ClipboardBackend: Send + Sync {
         suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError>;
 
+    /// Checks the clipboard owner before writing a payload prepared asynchronously.
+    fn write_payload_if_current(
+        &self,
+        payload: &ClipboardPayload,
+        suppressor: &SelfWriteSuppressor,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        if let Some(expected) = expected_sequence
+            && self.sequence_number() != Some(expected)
+        {
+            return Err(PlatformError::Clipboard(
+                "clipboard changed while preparing the screenshot".to_owned(),
+            ));
+        }
+        self.write_payload(payload, suppressor)
+    }
+
     /// Atomically writes a multi-format batch (canonical payload + same-OS native raw formats)
     /// while recording exact self-write suppression tokens.
     fn write_batch(
