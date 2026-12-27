@@ -287,7 +287,18 @@ impl HistoryPanel {
             }),
         );
 
-        // Single-column slim top bar: Brand(26) + Search(flex_1) + [Toolbox][ExpandSidebar]
+        let close_btn = recessed_topbar_btn(
+            "btn-close",
+            btn_metrics,
+            palette.bg_recessed,
+            palette,
+            app_icon(AppIcon::Close, icon_sz, palette.text_muted),
+            resolve_topbar_tooltip_spec(TopbarIconButton::ClosePanel, tooltip_ctx),
+            cx.listener(|this, _, _, cx| {
+                this.request_hide_window(cx);
+            }),
+        );
+
         if slim_visual && !in_transition {
             return div()
                 .w_full()
@@ -305,7 +316,8 @@ impl HistoryPanel {
                         .items_center()
                         .gap(px(spx(ui_scale, 6.0)))
                         .child(toolbox_btn)
-                        .child(compact_btn),
+                        .child(compact_btn)
+                        .when(primary_is_cmd, |tools| tools.child(close_btn)),
                 )
                 .into_any_element();
         }
@@ -613,18 +625,6 @@ impl HistoryPanel {
                 } else {
                     (this.on_request)(PanelRequest::OpenSettings);
                 }
-            }),
-        );
-
-        let close_btn = recessed_topbar_btn(
-            "btn-close",
-            btn_metrics,
-            palette.bg_recessed,
-            palette,
-            app_icon(AppIcon::Close, icon_sz, palette.text_muted),
-            resolve_topbar_tooltip_spec(TopbarIconButton::ClosePanel, tooltip_ctx),
-            cx.listener(|this, _, _, cx| {
-                this.request_hide_window(cx);
             }),
         );
 

@@ -244,20 +244,40 @@ impl WorkerIpcClient {
     }
 
     fn send_msg(&self, msg: &WorkerToDaemonMsg) -> Result<(), PlatformError> {
+        self.send_msg_if(msg, || true).map(|_| ())
+    }
+
+    fn send_msg_if(
+        &self,
+        msg: &WorkerToDaemonMsg,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<bool, PlatformError> {
         let frame = encode_ipc_frame(msg)
             .map_err(|err| PlatformError::Clipboard(format!("encode IPC frame failed: {err}")))?;
         let mut out = self
             .writer
             .lock()
             .map_err(|_| PlatformError::Clipboard("worker IPC writer lock poisoned".to_owned()))?;
+        if !is_current() {
+            return Ok(false);
+        }
         out.write_all(frame.as_bytes())
             .and_then(|()| out.flush())
-            .map_err(|err| PlatformError::Clipboard(format!("write worker IPC failed: {err}")))
+            .map_err(|err| PlatformError::Clipboard(format!("write worker IPC failed: {err}")))?;
+        Ok(true)
     }
 
     /// Sends an ACK-mandatory [`DaemonCommand`] over the pipe and waits for the correlated
     /// `DaemonToWorkerMsg::Ack` reply.
     pub fn send_command(&self, command: DaemonCommand) -> Result<(), PlatformError> {
+        self.send_command_if(command, || true).map(|_| ())
+    }
+
+    fn send_command_if(
+        &self,
+        command: DaemonCommand,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<bool, PlatformError> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
         {
@@ -272,14 +292,15 @@ impl WorkerIpcClient {
             state.waiters.insert(req_id, tx);
         }
         let msg = WorkerToDaemonMsg::Command { req_id, command };
-        if let Err(err) = self.send_msg(&msg) {
+        let sent = self.send_msg_if(&msg, is_current);
+        if !matches!(&sent, Ok(true)) {
             if let Ok(mut state) = self.pending.lock() {
                 state.waiters.remove(&req_id);
             }
-            return Err(err);
+            return sent;
         }
         match rx.recv_timeout(RPC_ACK_TIMEOUT) {
-            Ok(PendingReply::Ack(res)) => res,
+            Ok(PendingReply::Ack(res)) => res.map(|()| true),
             Ok(PendingReply::VaultDek(_)) => Err(PlatformError::Clipboard(
                 "unexpected IPC reply type".to_owned(),
             )),
@@ -306,10 +327,19 @@ impl WorkerIpcClient {
         });
     }
 
-    pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-        self.send_command(DaemonCommand::WriteClipboardBatch {
-            batch: batch.clone(),
-        })
+    pub fn write_clipboard_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        expected_sequence: Option<u64>,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<bool, PlatformError> {
+        self.send_command_if(
+            DaemonCommand::WriteClipboardBatch {
+                batch: batch.clone(),
+                expected_sequence,
+            },
+            is_current,
+        )
     }
 
     pub fn write_clipboard_payload(
@@ -584,6 +614,39 @@ mod tests {
             self.offset += n;
             Ok(n)
         }
+    }
+
+    #[test]
+    fn superseded_clipboard_batch_is_checked_with_the_writer_locked() {
+        let (w2d_tx, w2d_rx) = mpsc::channel();
+        let (_d2w_tx, d2w_rx) = mpsc::channel();
+        let client = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx)),
+            ChannelWriter { tx: w2d_tx },
+            Arc::new(|_| {}),
+        );
+        let batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: vec![1, 2, 3],
+            width: 1,
+            height: 1,
+        });
+
+        let sent = client.write_clipboard_batch_if_current(&batch, Some(17), || {
+            // A newer copy can overtake the old image while it is encoded or waiting for the pipe.
+            assert!(matches!(
+                client.writer.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            false
+        });
+        assert_eq!(sent, Ok(false));
+        assert!(w2d_rx.try_recv().is_err());
+        assert!(
+            client
+                .pending
+                .lock()
+                .is_ok_and(|state| state.waiters.is_empty())
+        );
     }
 
     #[test]

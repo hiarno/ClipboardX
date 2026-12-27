@@ -63,7 +63,7 @@ pub(crate) struct ScreenshotPinRequest {
     pub(crate) logical_h: f32,
     pub(crate) width_px: u32,
     pub(crate) height_px: u32,
-    pub(crate) bgra_bytes: Vec<u8>,
+    pub(crate) image: CachedGpuImage,
 }
 
 /// Active fullscreen screenshot overlay window tracked on [`ShellController`].
@@ -724,7 +724,7 @@ impl ShellController {
             logical_h,
             width_px,
             height_px,
-            bgra_bytes,
+            image,
         } = req;
         use crate::history::preview::PreparedPreview;
         use crate::shell::pin_persistence::{NativeStickerPosition, PinStickerSpawnSpec};
@@ -749,7 +749,9 @@ impl ShellController {
                 pin_order: None,
                 group_id: None,
                 use_count: 0,
-                byte_size: bgra_bytes.len() as u64,
+                byte_size: image
+                    .as_bgra_bytes()
+                    .map_or(0, |pixels| pixels.len() as u64),
                 meta_json: format!(r#"{{"width":{width_px},"height":{height_px}}}"#),
                 created_at_ms: 0,
                 updated_at_ms: 0,
@@ -764,7 +766,6 @@ impl ShellController {
         };
         let prepared = PreparedPreview::from_item(&placeholder_item);
         let source_dims = Some((width_px, height_px));
-        let image = CachedGpuImage::from_bgra_image(width_px, height_px, bgra_bytes);
 
         let base_w = logical_w.max(24.0);
         let base_h = logical_h.max(24.0);
@@ -789,7 +790,7 @@ impl ShellController {
             sticker_id,
             item: Rc::new(placeholder_item),
             prepared: Rc::new(prepared),
-            image,
+            image: Some(image),
             source_dims,
             edited_png: None,
             mode: PinStickerMode::FramelessCapture,

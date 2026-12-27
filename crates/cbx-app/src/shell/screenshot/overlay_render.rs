@@ -6,6 +6,7 @@ use std::time::Instant;
 use cbx_model::{
     AnnotationColor, DEFAULT_COLOR_PICKER_GRID_RADIUS, ResizeHandle, RgbColor, SelectionRect,
 };
+use cbx_platform_shared::screenshot_ops::crop_bgra_from_slice;
 use cbx_platform_shared::{
     INTERACTIVE_PREVIEW_MAX_EDGE, PreviewRenderRequest, downsample_bgra_for_preview,
     scale_annotation_item,
@@ -20,8 +21,8 @@ use gpui_kit::{
 
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::shell::screenshot::actions::{
-    compute_loupe_card_origin, compute_virtual_text_box_metrics, crop_bgra_from_slice,
-    format_color_copy_text, render_dim_mask_quads, resize_handle_cursor,
+    compute_loupe_card_origin, compute_virtual_text_box_metrics, format_color_copy_text,
+    render_dim_mask_quads, resize_handle_cursor,
 };
 use crate::shell::screenshot::overlay_view::ScreenshotOverlayView;
 use crate::shell::screenshot::vector_canvas::split_raster_and_vector_layers;

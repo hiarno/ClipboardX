@@ -218,7 +218,7 @@ impl AppRuntime {
             {
                 *guard = live_tok;
             }
-            let app_info = self.platform.window_focus.query_active_window_info();
+            let app_info = self.platform.window_focus.query_active_app_info();
             if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty())
                 && let Ok(mut guard) = self.last_foreground_app.lock()
             {
@@ -282,11 +282,7 @@ impl AppRuntime {
             }
             q.advance()
         };
-        let _ = self.engine.record_paste_usage(
-            item_id,
-            self.last_foreground_app_name(),
-            cfg.portable.move_to_top_on_use,
-        );
+        self.commit_clip_usage(item_id);
         self.emit_paste_or_copy_sound_cue(&cfg, false);
         if let QueueAdvanceOutcome::Completed {
             completed_total, ..

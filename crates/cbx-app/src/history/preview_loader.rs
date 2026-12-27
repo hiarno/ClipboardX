@@ -5,10 +5,10 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_engine::ViewFilterState;
+use cbx_engine::{RenderSnapshot, ViewFilterState};
 #[cfg(test)]
 use cbx_model::GroupId;
-use cbx_model::{ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype};
+use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipboardXError, FilterTab, SmartSubtype};
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, ListOffset, Window, px};
 
@@ -146,38 +146,79 @@ impl HistoryPanel {
         reset_scroll: bool,
         anchor: Option<ClipItemId>,
     ) {
-        let prev_scroll = self.list_state.logical_scroll_top();
-        let cfg = self.runtime.snapshot_config();
-        let tab = self.active_tab;
-        let query = self.search_query.clone();
-        let group = self.active_group;
+        if self.pending_search_query.is_some() {
+            return;
+        }
+        let filter = self.view_filter();
+        if self.search_in_flight.is_some() {
+            self.start_interactive_search(filter, reset_scroll, anchor, cx);
+            return;
+        }
+        if filter.search_query.is_empty() {
+            self.refresh_rows_synchronously(filter, reset_scroll, anchor, cx);
+            return;
+        }
+        let snapshot = self.runtime.render_snapshot();
+        if snapshot.matches_view_filter(&filter) {
+            self.apply_history_snapshot(&snapshot, None, reset_scroll, anchor, cx);
+        } else {
+            self.start_interactive_search(filter, reset_scroll, anchor, cx);
+        }
+    }
 
-        self.pointer_hovered_index = None;
+    pub(super) fn view_filter(&self) -> ViewFilterState {
+        ViewFilterState {
+            active_tab: self.active_tab,
+            active_group_id: self.active_group,
+            search_query: self.search_query.clone(),
+            active_app: self.runtime.last_foreground_app_name(),
+            limit: self.fetch_limit,
+        }
+    }
 
+    pub(super) fn refresh_rows_synchronously(
+        &mut self,
+        filter: ViewFilterState,
+        reset_scroll: bool,
+        anchor: Option<ClipItemId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.prepare_view_filter(&filter);
+        let filter_result = self.runtime.engine.set_filter(filter);
+        let barrier_result = self.runtime.engine.sync_barrier();
+        self.apply_history_snapshot(
+            &self.runtime.render_snapshot(),
+            filter_result.and(barrier_result).err(),
+            reset_scroll,
+            anchor,
+            cx,
+        );
+    }
+
+    pub(super) fn prepare_view_filter(&self, filter: &ViewFilterState) {
         let pre_snap = self.runtime.render_snapshot();
-        if tab == FilterTab::Accounts
+        if filter.active_tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
         {
             let _ = self.runtime.try_unlock_vault_trusted_session();
         }
 
-        if !query.trim().is_empty() || self.fetch_limit > 200 {
+        if !filter.search_query.trim().is_empty() || filter.limit > 200 {
             self.runtime.expand_hot_index_if_needed();
         }
+    }
 
-        let filter_result = self.runtime.engine.set_filter(ViewFilterState {
-            active_tab: tab,
-            active_group_id: group,
-            search_query: query.clone(),
-            active_app: self.runtime.last_foreground_app_name(),
-            limit: self.fetch_limit,
-        });
-        // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
-        // preceding `SetFilter` or `LockVault` command without scanning CAS thumbnails on disk.
-        let barrier_result = self.runtime.engine.sync_barrier();
-
-        let snap = self.runtime.render_snapshot();
+    pub(super) fn apply_history_snapshot(
+        &mut self,
+        snap: &RenderSnapshot,
+        error: Option<ClipboardXError>,
+        reset_scroll: bool,
+        anchor: Option<ClipItemId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let tab = self.active_tab;
+        let query = self.search_query.as_str();
         self.groups = snap.groups.to_vec();
         let vault_unlocked = snap.vault_unlocked;
         self.vault_initialized = snap.vault_exists;
@@ -187,7 +228,7 @@ impl HistoryPanel {
             self.vault_ui.reveal_password = false;
         }
 
-        let snapshot_matches = snap.matches_query_filter(tab, group, &query);
+        let snapshot_matches = snap.matches_query_filter(tab, self.active_group, query);
         self.list_invalid_regex = if snapshot_matches {
             snap.invalid_regex.as_deref().map(str::to_owned)
         } else {
@@ -197,7 +238,7 @@ impl HistoryPanel {
             && snapshot_matches
         {
             Some(err.to_owned())
-        } else if let Err(err) = filter_result.or(barrier_result) {
+        } else if let Some(err) = error {
             tracing::warn!(error = %err, "refresh_items filter query failed");
             Some(err.to_string())
         } else if !snapshot_matches {
@@ -214,7 +255,7 @@ impl HistoryPanel {
                 let filtered = filter_vault_rows_for_accounts_tab(
                     &snap.vault_rows,
                     self.vault_ui.active_category_tab,
-                    &query,
+                    query,
                     200,
                 );
                 self.total_count = filtered.len() as u64;
@@ -226,7 +267,7 @@ impl HistoryPanel {
             }
         } else {
             if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
-                for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
+                for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, query, 5) {
                     combined.push(RowEntry::Vault(entry));
                 }
             }
@@ -236,7 +277,20 @@ impl HistoryPanel {
             self.total_count = snap.total_clip_count;
         }
 
-        self.rows = Rc::from(combined);
+        self.replace_history_rows(combined, reset_scroll, anchor, cx);
+    }
+
+    pub(super) fn replace_history_rows(
+        &mut self,
+        rows: Vec<RowEntry>,
+        reset_scroll: bool,
+        anchor: Option<ClipItemId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let prev_scroll = self.list_state.logical_scroll_top();
+        let cfg = self.runtime.snapshot_config();
+        self.pointer_hovered_index = None;
+        self.rows = Rc::from(rows);
         self.multi_selection.retain_in_rows(&self.rows);
         let row_stride = self.current_list_row_stride(&cfg);
         self.list_state
@@ -814,6 +868,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        self.deferred_search_action = None;
         if self.rows.is_empty() {
             return;
         }

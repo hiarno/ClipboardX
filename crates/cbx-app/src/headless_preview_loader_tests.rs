@@ -638,9 +638,13 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     );
 
     // Active search query is preserved on summon while still resetting scroll and selection to row 0.
+    vcx.update(|_, cx| {
+        history.update(cx, |h, cx| h.test_set_search_query("alpha-query", cx));
+    });
+    runtime.engine.sync_barrier().expect("search actor replied");
+    vcx.run_until_parked();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
-            h.test_set_search_query("alpha-query", cx);
             h.test_select_clip_by_id(seeded_ids[5], cx);
             h.test_scroll_to_item(4, cx);
         });

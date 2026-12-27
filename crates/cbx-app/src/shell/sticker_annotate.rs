@@ -17,7 +17,6 @@ use gpui_kit::{
 };
 
 use crate::focus_driver::{focus_raw_handle, focus_textarea};
-use crate::image_registry::CachedGpuImage;
 use crate::shell::pin_sticker::{PinStickerView, pin_sticker_shadows, pin_window_style_spec};
 use crate::shell::screenshot::actions::{
     ScreenshotCursorContext, accumulate_wheel_steps, compute_virtual_text_box_metrics,
@@ -288,30 +287,6 @@ impl PinStickerView {
         true
     }
 
-    /// Captures a clean un-annotated source buffer for instant unpersisted screenshot stickers
-    /// (`item_id == 0`) before any annotation preview ever mutates `self.payload.image`.
-    pub(super) fn snapshot_clean_raw_source_if_needed(&mut self) {
-        if self.payload.edited_png.is_some()
-            || self.payload.item.summary.id.0 != 0
-            || self.editing_raw_source_bgra.is_some()
-            || !self.rotation_quarter_turns.is_multiple_of(4)
-            || self.flip_h
-            || self.flip_v
-        {
-            return;
-        }
-        if let Some((w, h)) = self.payload.source_dims
-            && let Some(bgra) = self
-                .payload
-                .image
-                .as_ref()
-                .and_then(CachedGpuImage::as_bgra_bytes)
-            && bgra.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
-        {
-            self.editing_raw_source_bgra = Some((w, h, bgra.to_vec()));
-        }
-    }
-
     pub(super) fn enter_or_toggle_annotation_editor(
         &mut self,
         window: &mut Window,
@@ -358,6 +333,7 @@ impl PinStickerView {
         self.editing_text_id = None;
         self.annotations = AnnotationFsm::new();
         self.editing_base_bgra = None;
+        self.annotation_preview_task = None;
         self.editing_preview_scale = 1.0;
         self.annotation_compositor.invalidate();
         self.annotation_commit_gen = self.annotation_commit_gen.wrapping_add(1);
@@ -901,6 +877,7 @@ impl PinStickerView {
 
 #[cfg(test)]
 mod tests {
+    use crate::image_registry::CachedGpuImage;
     use std::cell::Cell;
     use std::sync::Arc;
 
@@ -1011,12 +988,25 @@ mod tests {
 
         let _ = vcx.update_window(win.into(), |_, window, cx| {
             view.update(cx, |v, cx| {
+                let original_pixels = v
+                    .payload
+                    .image
+                    .as_ref()
+                    .and_then(CachedGpuImage::as_bgra_bytes)
+                    .expect("full-resolution render image");
+                let original_allocation = original_pixels.as_ptr();
                 v.enter_or_toggle_annotation_editor(window, cx);
                 assert!(v.editing_annotations);
                 assert!(
-                    v.editing_raw_source_bgra.is_some(),
-                    "item_id == 0 sticker must snapshot clean raw source before editing"
+                    v.editing_base_bgra.is_none(),
+                    "editor prepares its base off the UI thread"
                 );
+                let clean_source = v
+                    .editing_raw_source_bgra
+                    .as_ref()
+                    .and_then(|source| source.pixels())
+                    .expect("clean source for unpersisted sticker");
+                assert_eq!(clean_source.as_ptr(), original_allocation);
                 assert_eq!(v.annotations.color, AnnotationColor::BLUE);
                 assert!(!v.annotations.glow_enabled);
                 assert!(

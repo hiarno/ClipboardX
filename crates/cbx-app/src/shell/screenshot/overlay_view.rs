@@ -31,7 +31,7 @@ use crate::focus_driver::{focus_raw_handle, focus_textarea};
 use crate::image_registry::{CachedGpuImage, release_gpu_image};
 use crate::runtime::AppRuntime;
 use crate::shell::screenshot::actions::{
-    ScreenshotCursorContext, crop_bgra_from_slice, hit_test_resize_handle,
+    ScreenshotCursorContext, ScreenshotFrameSource, hit_test_resize_handle,
     resolve_screenshot_cursor, sample_loupe_grid_from_slice,
 };
 use crate::shell::screenshot::ocr_panel::OcrPanelState;
@@ -93,7 +93,7 @@ pub(crate) enum ScreenshotOutcome {
     Commit {
         action: ScreenshotAction,
         selection: SelectionRect,
-        frame: Arc<CapturedDisplayFrame>,
+        frame: ScreenshotFrameSource,
         annotations: Vec<AnnotationItem>,
     },
     ColorPicked {
@@ -388,47 +388,12 @@ impl ScreenshotOverlayView {
         )
     }
 
-    /// Materializes a compact [`CapturedDisplayFrame`] scoped strictly to `selection` when the
-    /// full-screen buffer lives inside `gpu_image` (zero full-display clone on commit or OCR).
-    pub(super) fn snapshot_frame_for_selection(
-        &self,
-        selection: SelectionRect,
-    ) -> Arc<CapturedDisplayFrame> {
-        if !self.frame.bgra_bytes.is_empty() {
-            return Arc::clone(&self.frame);
+    /// Retains display geometry and read-only render pixels for background processing.
+    pub(super) fn snapshot_frame_source(&self) -> ScreenshotFrameSource {
+        ScreenshotFrameSource {
+            frame: Arc::clone(&self.frame),
+            image: self.gpu_image.clone(),
         }
-        let local_rect = SelectionRect::new(
-            selection.x.saturating_sub(self.frame.bounds.0),
-            selection.y.saturating_sub(self.frame.bounds.1),
-            selection.width,
-            selection.height,
-        );
-        let Some((cw, ch, cropped)) = crop_bgra_from_slice(
-            self.frame.width_px,
-            self.frame.height_px,
-            self.frame_bgra_slice(),
-            local_rect,
-        ) else {
-            return Arc::clone(&self.frame);
-        };
-        let scale = self.safe_scale();
-        Arc::new(CapturedDisplayFrame {
-            display_id: self.frame.display_id,
-            bounds: (
-                selection.x,
-                selection.y,
-                selection.x.saturating_add(cw as i32),
-                selection.y.saturating_add(ch as i32),
-            ),
-            logical_x: self.frame.logical_x + local_rect.x as f32 / scale,
-            logical_y: self.frame.logical_y + local_rect.y as f32 / scale,
-            logical_width: cw as f32 / scale,
-            logical_height: ch as f32 / scale,
-            scale_factor: self.frame.scale_factor,
-            width_px: cw,
-            height_px: ch,
-            bgra_bytes: cropped,
-        })
     }
 
     fn compute_text_wrap_width_phys(&self, selection: SelectionRect, font_px: f32) -> f32 {
@@ -1244,7 +1209,7 @@ impl ScreenshotOverlayView {
         match effect {
             ScreenshotEffect::None => {}
             ScreenshotEffect::Commit { action, selection } => {
-                let commit_frame = self.snapshot_frame_for_selection(selection);
+                let commit_frame = self.snapshot_frame_source();
                 self.emit_outcome(ScreenshotOutcome::Commit {
                     action,
                     selection,

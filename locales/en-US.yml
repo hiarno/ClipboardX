@@ -5,6 +5,7 @@ app:
 search:
   placeholder_slim: "Search history / accounts..."
   count_items: "%{count} items"
+  searching: "Searching history…"
   empty_title: "No matching entries"
   empty_hint: "Copy any text, image, code, or files to capture securely offline"
   invalid_regex_title: "Invalid regular expression"

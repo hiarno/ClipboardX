@@ -11,7 +11,6 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use cbx_model::{ClipKind, OcrLayoutMode, OcrRecognitionOptions, OcrTextBlock};
-use cbx_platform_shared::screenshot_ops::encode_bgra_to_png_bytes;
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -21,7 +20,7 @@ use gpui_kit::{
 
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::runtime::worker_supervisor::spawn_tracked_task;
-use crate::shell::pin_sticker::{PinStickerView, transform_bgra_pixels};
+use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::screenshot::ocr_overlay::OcrImageSelectionState;
 use crate::t;
 
@@ -126,12 +125,12 @@ impl PinStickerView {
         let generation_id = self.ocr_overlay.generation;
         cx.notify();
 
-        let Some(raw_png) = self.load_source_png_bytes() else {
+        let Some(source) = self.image_source() else {
             self.ocr_overlay.loading = false;
             cx.notify();
             return;
         };
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
+        let transform = self.image_transform();
 
         let registry = Arc::clone(&self.runtime.ocr_registry);
         let cfg = self.runtime.snapshot_config();
@@ -147,28 +146,12 @@ impl PinStickerView {
         let _ = spawn_tracked_task(
             "cbx-sticker-inline-ocr",
             move || {
-                let png_bytes = if rot % 4 != 0 || fh || fv {
-                    let Some((sw, sh, bgra)) =
-                        crate::shell::pin_sticker::decode_png_to_bgra(&raw_png)
-                    else {
-                        let _ = tx.send(Err("sticker PNG decode failed".to_owned()));
+                let png_bytes = match source.export_png(transform, &[]) {
+                    Ok((_, _, bytes)) => bytes,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
                         return;
-                    };
-                    let Some((ow, oh, transformed)) =
-                        transform_bgra_pixels(sw, sh, &bgra, rot, fh, fv)
-                    else {
-                        let _ = tx.send(Err("sticker pixel transform failed".to_owned()));
-                        return;
-                    };
-                    match encode_bgra_to_png_bytes(ow, oh, &transformed) {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
-                            let _ = tx.send(Err(err.to_string()));
-                            return;
-                        }
                     }
-                } else {
-                    raw_png
                 };
 
                 let provider = registry.resolve_provider_for_worker(preferred_plugin.as_deref());

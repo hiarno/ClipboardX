@@ -339,9 +339,7 @@ impl ClipboardBackend for MacosClipboardBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            execute_suppressed_write_batch(self, batch, suppressor, || {
-                appkit::write_pasteboard_batch(batch)
-            })
+            self.write_batch_if_current(batch, suppressor, None)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -350,6 +348,18 @@ impl ClipboardBackend for MacosClipboardBackend {
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        execute_suppressed_write_batch(self, batch, suppressor, || {
+            appkit::write_pasteboard_batch_if_current(batch, expected_sequence)
+        })
     }
 
     fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {

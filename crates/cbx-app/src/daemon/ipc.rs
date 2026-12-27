@@ -124,7 +124,7 @@ pub enum DaemonToWorkerMsg {
 
 /// Wire protocol version exchanged in [`DaemonNotice::Ready`] so the resident thin daemon
 /// can verify version/protocol parity with the UI worker before reclaiming `.old` update backups.
-pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 5;
+pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 6;
 
 /// Returns whether a worker's `Ready` handshake matches the running daemon's application version
 /// and IPC protocol version. Empty versions (legacy peers) or mismatched binaries return `false`
@@ -148,6 +148,7 @@ pub enum DaemonCommand {
     WriteClipboardBatch {
         #[serde(with = "clipboard_wire::batch")]
         batch: ClipboardWriteBatch,
+        expected_sequence: Option<u64>,
     },
     WriteClipboardPayload {
         #[serde(with = "clipboard_wire::payload")]
@@ -271,6 +272,17 @@ fn decode_ipc_bytes<T: for<'de> Deserialize<'de>>(raw_line: &[u8]) -> Option<T> 
     decode_ipc_frame(text)
 }
 
+// Large clipboard frames should not increase the cost of subsequent small messages.
+const MAX_RETAINED_IPC_SCRATCH_BYTES: usize = 64 * 1024;
+
+fn clear_ipc_scratch(scratch: &mut Vec<u8>) {
+    // Vec::zeroize wipes both initialized bytes and spare capacity.
+    scratch.zeroize();
+    if scratch.capacity() > MAX_RETAINED_IPC_SCRATCH_BYTES {
+        *scratch = Vec::new();
+    }
+}
+
 /// Reads the next newline-delimited IPC record from `reader` as raw bytes (never using
 /// `BufRead::read_line(&mut String)`), surviving arbitrary non-UTF-8 bytes emitted by native
 /// graphics/IM libraries, enforcing [`MAX_IPC_FRAME_BYTES`], and zeroizing `scratch` before return.
@@ -282,34 +294,37 @@ where
     R: BufRead,
     T: for<'de> Deserialize<'de>,
 {
-    scratch.zeroize();
-    scratch.clear();
-    let mut oversized = false;
+    read_ipc_frame_with_limit(reader, scratch, MAX_IPC_FRAME_BYTES)
+}
 
-    loop {
+fn read_ipc_frame_with_limit<R, T>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<IpcFrameRead<T>>
+where
+    R: BufRead,
+    T: for<'de> Deserialize<'de>,
+{
+    // Previous calls leave an empty, zeroized buffer. Also handle caller-provided contents.
+    if !scratch.is_empty() || scratch.capacity() > MAX_RETAINED_IPC_SCRATCH_BYTES {
+        clear_ipc_scratch(scratch);
+    }
+    let mut oversized = false;
+    let result = loop {
         let available = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                scratch.zeroize();
-                scratch.clear();
-                return Err(err);
-            }
+            Err(err) => break Err(err),
         };
 
         if available.is_empty() {
-            if !oversized && !scratch.is_empty() {
-                let parsed = decode_ipc_bytes::<T>(scratch);
-                scratch.zeroize();
-                scratch.clear();
-                return Ok(match parsed {
+            break Ok(if !oversized && !scratch.is_empty() {
+                match decode_ipc_bytes::<T>(scratch) {
                     Some(msg) => IpcFrameRead::Frame(msg),
                     None => IpcFrameRead::IgnoredNoise,
-                });
-            }
-            scratch.zeroize();
-            scratch.clear();
-            return Ok(if oversized {
+                }
+            } else if oversized {
                 IpcFrameRead::IgnoredNoise
             } else {
                 IpcFrameRead::Eof
@@ -319,42 +334,37 @@ where
         if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
             let chunk = &available[..nl_pos];
             if !oversized {
-                if scratch.len().saturating_add(chunk.len()) <= MAX_IPC_FRAME_BYTES {
+                if scratch.len().saturating_add(chunk.len()) <= limit {
                     scratch.extend_from_slice(chunk);
                 } else {
                     oversized = true;
-                    scratch.zeroize();
-                    scratch.clear();
+                    clear_ipc_scratch(scratch);
                 }
             }
             reader.consume(nl_pos + 1);
-
-            if oversized {
-                scratch.zeroize();
-                scratch.clear();
-                return Ok(IpcFrameRead::IgnoredNoise);
-            }
-            let parsed = decode_ipc_bytes::<T>(scratch);
-            scratch.zeroize();
-            scratch.clear();
-            return Ok(match parsed {
-                Some(msg) => IpcFrameRead::Frame(msg),
-                None => IpcFrameRead::IgnoredNoise,
+            break Ok(if oversized {
+                IpcFrameRead::IgnoredNoise
+            } else {
+                match decode_ipc_bytes::<T>(scratch) {
+                    Some(msg) => IpcFrameRead::Frame(msg),
+                    None => IpcFrameRead::IgnoredNoise,
+                }
             });
         }
 
         let chunk_len = available.len();
         if !oversized {
-            if scratch.len().saturating_add(chunk_len) <= MAX_IPC_FRAME_BYTES {
+            if scratch.len().saturating_add(chunk_len) <= limit {
                 scratch.extend_from_slice(available);
             } else {
                 oversized = true;
-                scratch.zeroize();
-                scratch.clear();
+                clear_ipc_scratch(scratch);
             }
         }
         reader.consume(chunk_len);
-    }
+    };
+    clear_ipc_scratch(scratch);
+    result
 }
 
 /// Encodes an IPC message into a single newline-terminated magic-prefixed zeroizing frame.
@@ -586,7 +596,10 @@ mod tests {
         );
         let msg = WorkerToDaemonMsg::Command {
             req_id: 42,
-            command: DaemonCommand::WriteClipboardBatch { batch },
+            command: DaemonCommand::WriteClipboardBatch {
+                batch,
+                expected_sequence: Some(17),
+            },
         };
         let frame = encode_ipc_frame(&msg)?;
         assert!(
@@ -656,6 +669,83 @@ mod tests {
     }
 
     #[test]
+    fn large_frame_does_not_keep_a_large_scratch_allocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let large = "x".repeat(MAX_RETAINED_IPC_SCRATCH_BYTES * 4);
+        let large_frame = encode_ipc_frame(&large)?;
+        let small_frame = encode_ipc_frame(&42u32)?;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(large_frame.as_bytes());
+        wire.extend_from_slice(small_frame.as_bytes());
+        let mut reader = std::io::Cursor::new(wire);
+        let mut scratch = Vec::new();
+        assert_eq!(
+            read_next_ipc_frame::<_, String>(&mut reader, &mut scratch)?,
+            IpcFrameRead::Frame(large)
+        );
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() <= MAX_RETAINED_IPC_SCRATCH_BYTES);
+        assert_eq!(
+            read_next_ipc_frame::<_, u32>(&mut reader, &mut scratch)?,
+            IpcFrameRead::Frame(42)
+        );
+        assert!(scratch.capacity() <= MAX_RETAINED_IPC_SCRATCH_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_reader_cleans_up_after_oversize_noise_and_eof() {
+        let mut wire = vec![b'x'; MAX_RETAINED_IPC_SCRATCH_BYTES * 2];
+        wire.extend_from_slice(b"\nCBX_IPC_V1:42\nCBX_IPC_V1:7");
+        let mut reader = std::io::BufReader::with_capacity(1024, std::io::Cursor::new(wire));
+        let mut scratch = Vec::new();
+        assert_eq!(
+            read_ipc_frame_with_limit::<_, u32>(
+                &mut reader,
+                &mut scratch,
+                MAX_RETAINED_IPC_SCRATCH_BYTES + 1
+            )
+            .ok(),
+            Some(IpcFrameRead::IgnoredNoise)
+        );
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() <= MAX_RETAINED_IPC_SCRATCH_BYTES);
+        assert_eq!(
+            read_ipc_frame_with_limit::<_, u32>(&mut reader, &mut scratch, 64).ok(),
+            Some(IpcFrameRead::Frame(42))
+        );
+        assert_eq!(
+            read_ipc_frame_with_limit::<_, u32>(&mut reader, &mut scratch, 64).ok(),
+            Some(IpcFrameRead::Frame(7))
+        );
+        assert_eq!(
+            read_ipc_frame_with_limit::<_, u32>(&mut reader, &mut scratch, 64).ok(),
+            Some(IpcFrameRead::Eof)
+        );
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn reader_error_cleans_partial_frame() {
+        struct FailingReader(bool);
+        impl io::Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::other("test read failure"));
+                }
+                self.0 = true;
+                let count = buf.len().min(4);
+                buf[..count].copy_from_slice(&b"test"[..count]);
+                Ok(count)
+            }
+        }
+        let mut reader = io::BufReader::new(FailingReader(false));
+        let mut scratch = Vec::new();
+        assert!(read_next_ipc_frame::<_, u32>(&mut reader, &mut scratch).is_err());
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
     fn counterexample_worker_ready_handshake_rejects_mismatched_and_legacy_versions() {
         assert!(worker_ready_matches_daemon(
             "0.8.23",
@@ -685,7 +775,7 @@ mod tests {
 
     #[test]
     fn screenshot_and_sticker_daemon_messages_roundtrip_on_protocol_v5() {
-        assert_eq!(WORKER_IPC_PROTOCOL_VERSION, 5);
+        assert_eq!(WORKER_IPC_PROTOCOL_VERSION, 6);
         for msg in [
             DaemonToWorkerMsg::StartScreenshot,
             DaemonToWorkerMsg::StartDelayedScreenshot { delay_secs: 3 },

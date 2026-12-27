@@ -5,6 +5,8 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod appkit;
 #[cfg(target_os = "macos")]
+pub(crate) mod audio;
+#[cfg(target_os = "macos")]
 pub(crate) mod ax_cg;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod ax_ui_snap;

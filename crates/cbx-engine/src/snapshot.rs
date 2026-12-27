@@ -11,6 +11,8 @@ use cbx_model::{
     ClipSummary, FilterTab, Group, GroupId, PendingEvictionStats, TagSummary, VaultRowMeta,
 };
 
+use crate::engine::ViewFilterState;
+
 /// Immutable UI render state atomically published by [`crate::actor::CoreEngine`] after each mutation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderSnapshot {
@@ -19,6 +21,7 @@ pub struct RenderSnapshot {
     pub active_group_id: Option<GroupId>,
     pub search_query: Arc<str>,
     pub active_app: Option<Arc<str>>,
+    pub page_limit: usize,
     pub clips: Arc<[ClipSummary]>,
     pub groups: Arc<[Group]>,
     pub all_tags: Arc<[TagSummary]>,
@@ -53,6 +56,7 @@ impl RenderSnapshot {
             active_group_id: None,
             search_query: Arc::from(""),
             active_app: None,
+            page_limit: 0,
             clips: Arc::from([]),
             groups: Arc::from([]),
             all_tags: Arc::from([]),
@@ -79,6 +83,16 @@ impl RenderSnapshot {
         self.active_tab == tab
             && self.active_group_id == group_id
             && &*self.search_query == search_query
+    }
+
+    /// Checks the query, ranking context, and requested page size together.
+    pub fn matches_view_filter(&self, filter: &ViewFilterState) -> bool {
+        self.matches_query_filter(
+            filter.active_tab,
+            filter.active_group_id,
+            &filter.search_query,
+        ) && self.active_app.as_deref() == filter.active_app.as_deref()
+            && self.page_limit == filter.limit
     }
 }
 

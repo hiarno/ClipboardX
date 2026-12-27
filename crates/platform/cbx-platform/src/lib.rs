@@ -383,6 +383,16 @@ impl PlatformBundle {
         self.clipboard.write_batch(batch, &self.suppressor)
     }
 
+    /// Writes a delayed batch only while the observed clipboard owner is current.
+    pub fn write_clipboard_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        self.clipboard
+            .write_batch_if_current(batch, &self.suppressor, expected_sequence)
+    }
+
     /// Atomically writes sensitive credential text (vault passwords, TOTP codes, autofill secrets)
     /// to the OS clipboard with platform-standard confidential/history-exclusion markers and
     /// internal self-write loop suppression.
@@ -398,7 +408,7 @@ impl PlatformBundle {
 
     /// Resolves the foreground application display name or identifier for terminal paste routing.
     pub fn foreground_app_name(&self) -> Option<String> {
-        let info = self.window_focus.query_active_window_info();
+        let info = self.window_focus.query_active_app_info();
         info.app_name.or(info.app_id)
     }
 
@@ -430,7 +440,7 @@ impl PlatformBundle {
         if user_rules.is_empty() {
             return AppPasteFormatMode::FollowDefault;
         }
-        let info = self.window_focus.query_active_window_info();
+        let info = self.window_focus.query_active_app_info();
         let name = info.app_name.as_deref().or(fallback_app_name);
         cbx_platform_shared::resolve_user_app_paste_format(user_rules, name, info.app_id.as_deref())
     }
@@ -469,7 +479,7 @@ impl PlatformBundle {
     }
 
     fn evaluate_quirks_for_foreground(&self, os: OsKind) -> QuirkPlan {
-        let info = self.window_focus.query_active_window_info();
+        let info = self.window_focus.query_active_app_info();
         let by_name = info
             .app_name
             .as_deref()

@@ -2,6 +2,7 @@
 //! write, OCR recognition, atomic disk save, and pin-sticker handoff) plus pure overlay geometry
 //! and loupe sampling helpers.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,14 +15,58 @@ use cbx_model::{
 };
 use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
 use cbx_platform_shared::ocr_preprocess::{OcrPreprocessTransform, preprocess_bgra_for_ocr};
-use cbx_platform_shared::screenshot_ops::{crop_bgra_region, encode_bgra_to_png_bytes};
+use cbx_platform_shared::screenshot_ops::{
+    crop_bgra_from_slice, encode_bgra_to_png_bytes, encode_cropped_bgra_to_png_bytes,
+};
 use gpui_kit::{AnyElement, App, CursorStyle, IntoElement, Styled, div, hsla, px};
 
+use crate::image_registry::CachedGpuImage;
 use crate::runtime::worker_supervisor::spawn_tracked_task;
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::ShellController;
 
-/// Encoded PNG output produced from cropping a [`CapturedDisplayFrame`] selection.
+/// Immutable display geometry and pixel backing retained by screenshot workers.
+#[derive(Clone)]
+pub(crate) struct ScreenshotFrameSource {
+    pub(super) frame: Arc<CapturedDisplayFrame>,
+    pub(super) image: Option<CachedGpuImage>,
+}
+
+impl ScreenshotFrameSource {
+    fn crop_selection(
+        &self,
+        selection: SelectionRect,
+        annotations: &[AnnotationItem],
+    ) -> Option<(u32, u32, Cow<'_, [u8]>)> {
+        let frame = &self.frame;
+        let pixels = if frame.bgra_bytes.is_empty() {
+            self.image.as_ref()?.as_bgra_bytes()?
+        } else {
+            &frame.bgra_bytes
+        };
+        let local_rect = SelectionRect::new(
+            selection.x.saturating_sub(frame.bounds.0),
+            selection.y.saturating_sub(frame.bounds.1),
+            selection.width,
+            selection.height,
+        );
+        let (width, height, bgra) =
+            crop_bgra_from_slice(frame.width_px, frame.height_px, pixels, local_rect)?;
+        let bgra = if annotations.is_empty() {
+            bgra
+        } else {
+            Cow::Owned(composite_annotations_onto_bgra(
+                width,
+                height,
+                &bgra,
+                annotations,
+            ))
+        };
+        Some((width, height, bgra))
+    }
+}
+
+/// Encoded PNG output produced from cropping a screenshot selection.
 #[derive(Debug, Clone)]
 pub(crate) struct CroppedPngResult {
     pub(crate) png_bytes: Vec<u8>,
@@ -29,24 +74,18 @@ pub(crate) struct CroppedPngResult {
     pub(crate) height: u32,
 }
 
-/// Crops `selection` (in virtual desktop physical coordinates) from `frame`, composites
-/// `annotations` off-screen onto the BGRA buffer, and encodes PNG bytes.
+/// Crops `selection` (in virtual desktop physical coordinates) from the captured display,
+/// composites `annotations` onto the BGRA buffer, and encodes PNG bytes.
 pub(crate) fn crop_and_encode_selection(
-    frame: &CapturedDisplayFrame,
+    source: &ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: &[AnnotationItem],
 ) -> Result<CroppedPngResult, String> {
-    let local_rect = SelectionRect::new(
-        selection.x.saturating_sub(frame.bounds.0),
-        selection.y.saturating_sub(frame.bounds.1),
-        selection.width,
-        selection.height,
-    );
-    let (width, height, bgra) = crop_bgra_region(frame, local_rect)
+    let (width, height, bgra) = source
+        .crop_selection(selection, annotations)
         .ok_or_else(|| "screenshot selection outside display frame".to_owned())?;
-    let composited = composite_annotations_onto_bgra(width, height, &bgra, annotations);
     let png_bytes =
-        encode_bgra_to_png_bytes(width, height, &composited).map_err(|err| err.to_string())?;
+        encode_cropped_bgra_to_png_bytes(width, height, bgra).map_err(|err| err.to_string())?;
     Ok(CroppedPngResult {
         png_bytes,
         width,
@@ -64,72 +103,19 @@ pub(crate) struct PreparedOcrSelection {
 /// Crops `selection`, composites `annotations`, and runs adaptive OCR preprocessing (bicubic
 /// upscaling for small/non-Retina regions + edge-sampled border padding).
 pub(crate) fn crop_and_preprocess_for_ocr(
-    frame: &CapturedDisplayFrame,
+    source: &ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: &[AnnotationItem],
 ) -> Result<PreparedOcrSelection, String> {
-    let local_rect = SelectionRect::new(
-        selection.x.saturating_sub(frame.bounds.0),
-        selection.y.saturating_sub(frame.bounds.1),
-        selection.width,
-        selection.height,
-    );
-    let (width, height, bgra) = crop_bgra_region(frame, local_rect)
+    let (width, height, bgra) = source
+        .crop_selection(selection, annotations)
         .ok_or_else(|| "screenshot selection outside display frame".to_owned())?;
-    let composited = composite_annotations_onto_bgra(width, height, &bgra, annotations);
-    let prepared = preprocess_bgra_for_ocr(width, height, &composited, frame.scale_factor)
+    let prepared = preprocess_bgra_for_ocr(width, height, &bgra, source.frame.scale_factor)
         .map_err(|err| err.to_string())?;
     Ok(PreparedOcrSelection {
         png_bytes: prepared.png_bytes,
         transform: prepared.transform,
     })
-}
-
-/// Crops `local_phys_rect` out of a tightly packed top-down 32-bit BGRA slice without requiring
-/// an owned `CapturedDisplayFrame` copy.
-pub(crate) fn crop_bgra_from_slice(
-    width_px: u32,
-    height_px: u32,
-    bgra_bytes: &[u8],
-    local_phys_rect: SelectionRect,
-) -> Option<(u32, u32, Vec<u8>)> {
-    if width_px == 0 || height_px == 0 || local_phys_rect.is_empty() {
-        return None;
-    }
-    let fw = i64::from(width_px);
-    let fh = i64::from(height_px);
-    let sl = i64::from(local_phys_rect.x);
-    let st = i64::from(local_phys_rect.y);
-    let sr = sl.checked_add(i64::from(local_phys_rect.width))?;
-    let sb = st.checked_add(i64::from(local_phys_rect.height))?;
-    let cl = sl.max(0);
-    let ct = st.max(0);
-    let cr = sr.min(fw);
-    let cb = sb.min(fh);
-    if cr <= cl || cb <= ct {
-        return None;
-    }
-    let out_w_u32 = u32::try_from(cr - cl).ok()?;
-    let out_h_u32 = u32::try_from(cb - ct).ok()?;
-    let out_w = usize::try_from(out_w_u32).ok()?;
-    let out_h = usize::try_from(out_h_u32).ok()?;
-    let src_stride = usize::try_from(width_px).ok()?.checked_mul(4)?;
-    let dst_row_bytes = out_w.checked_mul(4)?;
-    let out_total_bytes = dst_row_bytes.checked_mul(out_h)?;
-    let start_col_bytes = usize::try_from(cl).ok()?.checked_mul(4)?;
-    let start_row = usize::try_from(ct).ok()?;
-
-    let mut cropped = Vec::with_capacity(out_total_bytes);
-    for row_idx in 0..out_h {
-        let src_row = start_row.checked_add(row_idx)?;
-        let row_offset = src_row
-            .checked_mul(src_stride)?
-            .checked_add(start_col_bytes)?;
-        let row_end = row_offset.checked_add(dst_row_bytes)?;
-        let slice = bgra_bytes.get(row_offset..row_end)?;
-        cropped.extend_from_slice(slice);
-    }
-    Some((out_w_u32, out_h_u32, cropped))
 }
 
 /// Samples a `(2 * radius + 1)` square pixel grid around `(local_x, local_y)` directly from a
@@ -501,7 +487,7 @@ fn now_epoch_ms() -> i64 {
 /// Keep the screenshot in front until the clipboard write is acknowledged.
 pub(super) fn execute_copy_action(
     shell: &mut ShellController,
-    frame: Arc<CapturedDisplayFrame>,
+    frame: ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
     cx: &mut App,
@@ -572,7 +558,7 @@ pub(super) fn execute_copy_action(
 }
 
 pub(super) fn encode_screenshot_payload(
-    frame: &CapturedDisplayFrame,
+    frame: &ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: &[AnnotationItem],
 ) -> Result<ClipboardPayload, String> {
@@ -588,7 +574,7 @@ pub(super) fn encode_screenshot_payload(
 /// copies recognized text to the clipboard and history, and shows toast feedback.
 pub(crate) fn execute_ocr_action(
     runtime: &Rc<AppRuntime>,
-    frame: Arc<CapturedDisplayFrame>,
+    frame: ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
 ) {
@@ -667,7 +653,7 @@ pub(crate) fn execute_ocr_action(
 /// `screenshot_save_dir` or via the native save-file dialog (`cx.prompt_for_new_path`).
 pub(crate) fn execute_save_action(
     runtime: &Rc<AppRuntime>,
-    frame: Arc<CapturedDisplayFrame>,
+    frame: ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
     cx: &mut App,
@@ -728,11 +714,9 @@ pub(crate) fn execute_save_action(
         return;
     }
 
-    let encode_frame = Arc::clone(&frame);
-    let encode_annotations = annotations;
-    let encode_task = cx.background_executor().spawn(async move {
-        crop_and_encode_selection(&encode_frame, selection, &encode_annotations)
-    });
+    let encode_task = cx
+        .background_executor()
+        .spawn(async move { crop_and_encode_selection(&frame, selection, &annotations) });
 
     let default_dir = runtime.backup_dir();
     let modal_guard = runtime.enter_modal_dialog();
@@ -778,7 +762,7 @@ pub(crate) fn execute_save_action(
 /// peel-off), then encodes PNG and ingests into history asynchronously.
 pub(crate) fn execute_pin_action(
     shell: &mut ShellController,
-    frame: Arc<CapturedDisplayFrame>,
+    frame: ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
     cx: &mut App,
@@ -788,43 +772,28 @@ pub(crate) fn execute_pin_action(
     let sink_ui = shell.runtime.event_sink();
     let weak_shell = shell.weak_self.clone();
     let session_gen = shell.screenshot_session_gen.load(Ordering::Acquire);
-    let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.25 {
-        frame.scale_factor
+    let scale = frame.frame.scale_factor;
+    let scale = if scale.is_finite() && scale > 0.25 {
+        scale
     } else {
         1.0
     };
     let logical_w = (selection.width as f32 / scale).max(1.0);
     let logical_h = (selection.height as f32 / scale).max(1.0);
     let phys_rect = selection.to_screen_rect();
-    let local_rect = SelectionRect::new(
-        selection.x.saturating_sub(frame.bounds.0),
-        selection.y.saturating_sub(frame.bounds.1),
-        selection.width,
-        selection.height,
-    );
     let logical_origin = (
-        frame.logical_x + local_rect.x as f32 / scale,
-        frame.logical_y + local_rect.y as f32 / scale,
+        frame.frame.logical_x + selection.x.saturating_sub(frame.frame.bounds.0) as f32 / scale,
+        frame.frame.logical_y + selection.y.saturating_sub(frame.frame.bounds.1) as f32 / scale,
     );
 
     let prep_task = cx.background_executor().spawn(async move {
-        let (width_px, height_px, cropped) = crop_bgra_region(&frame, local_rect)?;
-        let final_bgra = if annotations.is_empty() {
-            cropped
-        } else {
-            cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra(
-                width_px,
-                height_px,
-                &cropped,
-                &annotations,
-            )
-        };
-        let bgra_for_ingest = final_bgra.clone();
-        Some((width_px, height_px, final_bgra, bgra_for_ingest))
+        let (width, height, pixels) = frame.crop_selection(selection, &annotations)?;
+        let image = CachedGpuImage::from_bgra_image(width, height, pixels.into_owned())?;
+        Some((width, height, image))
     });
 
     cx.spawn(async move |cx| {
-        let Some((width_px, height_px, final_bgra, bgra_for_ingest)) = prep_task.await else {
+        let Some((width_px, height_px, image)) = prep_task.await else {
             cx.update(|cx| {
                 if let Some(ctrl) = weak_shell.upgrade() {
                     let mut shell = ctrl.borrow_mut();
@@ -844,6 +813,7 @@ pub(crate) fn execute_pin_action(
             if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
                 return;
             }
+            let image_for_ingest = image.clone();
             let on_settled: crate::shell::pin_persistence::PinStickerSettledFn =
                 Box::new(move |shell, sticker_id, opened_ok, cx| {
                     if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
@@ -861,7 +831,9 @@ pub(crate) fn execute_pin_action(
                     let weak_shell = shell.weak_self.clone();
                     cx.spawn(async move |cx| {
                         let result = cx.background_executor().spawn(async move {
-                            let png_bytes = encode_bgra_to_png_bytes(width_px, height_px, &bgra_for_ingest)
+                            let pixels = image_for_ingest.as_bgra_bytes()
+                                .ok_or_else(|| "screenshot pixels unavailable".to_owned())?;
+                            let png_bytes = encode_bgra_to_png_bytes(width_px, height_px, pixels)
                                 .map_err(|err| err.to_string())?;
                             engine.ingest_event(CapturedClipboardEvent {
                                 payload: ClipboardPayload::Image { png_bytes, width: width_px, height: height_px },
@@ -897,7 +869,7 @@ pub(crate) fn execute_pin_action(
                     logical_h,
                     width_px,
                     height_px,
-                    bgra_bytes: final_bgra,
+                    image,
                 },
                 session_gen,
                 on_settled,

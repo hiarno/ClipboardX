@@ -3,6 +3,37 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Command-key window actions shared by macOS history, settings, and sticker windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowShortcut {
+    Close,
+    OpenSettings,
+}
+
+impl WindowShortcut {
+    pub const fn command_label(self) -> &'static str {
+        match self {
+            Self::Close => "⌘W",
+            Self::OpenSettings => "⌘,",
+        }
+    }
+}
+
+pub fn resolve_command_window_shortcut(
+    key: &str,
+    command: bool,
+    has_other_modifiers: bool,
+) -> Option<WindowShortcut> {
+    if !command || has_other_modifiers {
+        return None;
+    }
+    match key {
+        "w" | "W" => Some(WindowShortcut::Close),
+        "," | "comma" => Some(WindowShortcut::OpenSettings),
+        _ => None,
+    }
+}
+
 /// Canonical in-panel keyboard actions shared across GPUI key dispatch, passive-overlay
 /// key routing, context-menu shortcut badges, settings cheat-sheets, and footer legends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -945,6 +976,24 @@ pub const FOOTER_HINTS_SLIM: &[FooterHintSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_window_shortcuts_require_an_unmodified_command_chord() {
+        assert_eq!(
+            resolve_command_window_shortcut("w", true, false),
+            Some(WindowShortcut::Close)
+        );
+        for key in [",", "comma"] {
+            assert_eq!(
+                resolve_command_window_shortcut(key, true, false),
+                Some(WindowShortcut::OpenSettings)
+            );
+        }
+        for key in ["w", ","] {
+            assert_eq!(resolve_command_window_shortcut(key, false, false), None);
+            assert_eq!(resolve_command_window_shortcut(key, true, true), None);
+        }
+    }
 
     fn parse_badge_to_keystroke(badge: &str) -> (&'static str, bool, bool, bool) {
         match badge {

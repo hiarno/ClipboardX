@@ -555,6 +555,10 @@ mod native {
             }
             guard.1.take()
         }
+
+        fn wait_until(&self, deadline: Instant) -> Option<T> {
+            self.wait_timeout(deadline.saturating_duration_since(Instant::now()))
+        }
     }
 
     #[repr(C)]
@@ -1213,6 +1217,7 @@ mod native {
 
         // Launch ScreenCaptureKit requests for every display concurrently so multi-monitor
         // captures overlap on `screencapturekitd` instead of serializing XPC roundtrips.
+        let deadline = Instant::now() + SCK_COMPLETION_TIMEOUT;
         let pending_slots: Vec<Option<Arc<CompletionSlot<CgImageGuard>>>> = targets
             .iter()
             .map(|target| {
@@ -1227,13 +1232,18 @@ mod native {
             })
             .collect();
 
+        // Resolve every slot before synchronous fallbacks can delay observation of other results.
+        let sck_images: Vec<_> = pending_slots
+            .into_iter()
+            .map(|slot| slot.and_then(|s| s.wait_until(deadline)))
+            .collect();
         let target_count = targets.len();
         let mut sck_succeeded = 0usize;
         let captured_images: Vec<(DisplayCaptureTarget, CgImageGuard)> = targets
             .into_iter()
-            .zip(pending_slots)
-            .filter_map(|(target, slot)| {
-                let image = match slot.and_then(|s| s.wait_timeout(SCK_COMPLETION_TIMEOUT)) {
+            .zip(sck_images)
+            .filter_map(|(target, image)| {
+                let image = match image {
                     Some(img) => {
                         sck_succeeded += 1;
                         img
@@ -1422,6 +1432,26 @@ mod native {
             &space,
         );
         crate::ffi::ax_ui_snap::merge_window_and_ui_element_rects(&windows, &elements_by_window)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{CompletionSlot, Duration, Instant};
+
+        #[test]
+        fn expired_burst_keeps_completed_later_slots_without_restarting_waits() {
+            let slots = [
+                CompletionSlot::new(),
+                CompletionSlot::new(),
+                CompletionSlot::new(),
+            ];
+            slots[2].complete(Some(42));
+            let deadline = Instant::now() - Duration::from_secs(1);
+            let started = Instant::now();
+            let results: Vec<_> = slots.iter().map(|slot| slot.wait_until(deadline)).collect();
+            assert_eq!(results, [None, None, Some(42)]);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
     }
 }
 

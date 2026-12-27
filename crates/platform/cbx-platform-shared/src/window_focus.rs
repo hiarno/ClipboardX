@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
-    PlatformCapabilities, PlatformError, ScreenRect, WindowRole,
+    ActiveAppInfo, ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement,
+    NativeWindowHandle, PlatformCapabilities, PlatformError, ScreenRect, WindowRole,
 };
 
 /// Default foreground verification timing budget before emitting synthetic paste keystrokes.
@@ -25,11 +25,29 @@ impl FocusVerifyTiming {
     };
 }
 
+/// Fullscreen query prepared by the platform on the caller thread.
+pub enum PreparedFullscreenProbe {
+    Ready(bool),
+    Background {
+        target: ForegroundWindowToken,
+        query: Box<dyn FnOnce() -> bool + Send>,
+    },
+}
+
 /// Platform backend contract for foreground application tracking and auxiliary popup windows.
 pub trait WindowFocusBackend: Send + Sync {
     /// Queries metadata about the currently focused foreground desktop application.
     fn query_active_window_info(&self) -> ActiveWindowInfo {
         ActiveWindowInfo::default()
+    }
+
+    /// Queries only foreground application identity, avoiding window title access where available.
+    fn query_active_app_info(&self) -> ActiveAppInfo {
+        let info = self.query_active_window_info();
+        ActiveAppInfo {
+            app_name: info.app_name,
+            app_id: info.app_id,
+        }
     }
 
     /// Captures an opaque token representing the currently focused external OS window.
@@ -96,6 +114,12 @@ pub trait WindowFocusBackend: Send + Sync {
     /// Returns `true` when another process currently owns a fullscreen window.
     fn is_fullscreen_app_active(&self) -> bool {
         false
+    }
+
+    /// Captures any UI-thread state needed for fullscreen detection. Backends with potentially
+    /// blocking probes can return a background job bound to the captured foreground target.
+    fn prepare_fullscreen_probe(&self) -> PreparedFullscreenProbe {
+        PreparedFullscreenProbe::Ready(self.is_fullscreen_app_active())
     }
 
     /// Deterministically binds an auxiliary popup handle (`HoverPreview`, `TrayMenu`,

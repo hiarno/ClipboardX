@@ -10,6 +10,7 @@ use cbx_model::{
 };
 
 use super::gate::SelfWriteSuppressor;
+use super::wait_for_paste_clipboard_read;
 
 /// Credential injection mode triggered from the vault UI or shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +105,7 @@ impl Drop for ClipboardRestoreGuard<'_> {
         if !self.restore_enabled && !self.wrote_sensitive_secret {
             return;
         }
-        thread::sleep(Duration::from_millis(150));
+        wait_for_paste_clipboard_read();
         self.suppressor.suppress_all_for(Duration::from_millis(600));
         if self.restore_enabled {
             match &self.previous_batch {

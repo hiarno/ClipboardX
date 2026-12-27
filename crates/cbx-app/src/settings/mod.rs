@@ -27,6 +27,7 @@ use std::time::Duration;
 use cbx_engine::detect_default_ditto_db_path;
 use cbx_model::{
     AppConfig, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab,
+    WindowShortcut,
 };
 use cbx_ocr::InstalledOcrPlugin;
 use cbx_platform::{CapturedHotkeyEvent, is_reserved_system_hotkey, parse_hotkey};
@@ -410,7 +411,7 @@ impl SettingsView {
         self.storage.clear_secrets(window, cx);
         self.vault.clear_secrets(window, cx);
         self.pending_secret_sync = false;
-        (self.on_close)(window, cx);
+        Self::dispatch_close(Rc::clone(&self.on_close), window, cx);
     }
 
     /// Registers the callback used by the settings close button and `Cmd+W`.
@@ -436,10 +437,20 @@ impl SettingsView {
     pub(super) fn hide_settings_window(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(cb) = self.on_hide_window.clone() {
             self.clear_transient_secrets(window, cx);
-            cb(window, cx);
+            Self::dispatch_close(cb, window, cx);
         } else {
             self.close_settings(window, cx);
         }
+    }
+
+    fn dispatch_close(callback: CloseCallback, window: &Window, cx: &mut Context<'_, Self>) {
+        let handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = handle.update(cx, |_, window, app| callback(window, app)) {
+                tracing::debug!(%error, "settings dismissal window is no longer available");
+            }
+        })
+        .detach();
     }
 
     /// Switches directly into the full-island Markdown release notes reader on the About page.
@@ -747,12 +758,10 @@ impl SettingsView {
             return;
         }
 
-        let key = ev.keystroke.key.as_str();
-        if crate::platform_bridge::primary_modifier_is_command()
-            && ev.keystroke.modifiers.platform
-            && key.eq_ignore_ascii_case("w")
-        {
-            self.hide_settings_window(window, cx);
+        if let Some(shortcut) = crate::platform_bridge::command_window_shortcut(&ev.keystroke) {
+            if shortcut == WindowShortcut::Close {
+                self.hide_settings_window(window, cx);
+            }
             cx.stop_propagation();
             return;
         }

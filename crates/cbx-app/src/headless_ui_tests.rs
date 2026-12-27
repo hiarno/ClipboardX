@@ -1319,22 +1319,25 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     assert!(vcx.debug_bounds("quick-tag-filter-strip").is_some());
 
     click_debug_selector(&mut vcx, "quick-tag-chip-work", Modifiers::none());
+    runtime.engine.sync_barrier().expect("tag search completed");
+    vcx.run_until_parked();
     assert_eq!(
         vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
         "tag:work"
     );
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
 
-    vcx.update(|_, cx| {
-        history.update(cx, |h, cx| {
-            h.test_set_search_query("tag:work tag:backend|frontend", cx);
-            assert_eq!(h.test_visible_row_count(), 2);
-            h.test_set_search_query("tag:work tag:backend", cx);
-            assert_eq!(h.test_visible_row_count(), 1);
-            h.test_set_search_query("", cx);
-        });
-    });
-    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 4);
+    for (query, expected) in [
+        ("tag:work tag:backend|frontend", 2),
+        ("tag:work tag:backend", 1),
+        ("", 4),
+    ] {
+        vcx.update(|_, cx| history.update(cx, |h, cx| h.test_set_search_query(query, cx)));
+        runtime.engine.sync_barrier().expect("tag search completed");
+        vcx.run_until_parked();
+        let visible_rows = vcx.read(|cx| history.read(cx).test_visible_row_count());
+        assert_eq!(visible_rows, expected);
+    }
 
     // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
     // Tightening `retention.max_items` triggers immediate pruning in `CoreEngine::update_config`.

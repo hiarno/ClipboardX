@@ -724,14 +724,20 @@ fn write_pasteboard_transaction(
                     "NSPasteboard.generalPasteboard unavailable".to_owned(),
                 ));
             }
-            if let Some(expected) = expected_sequence
-                && u64::try_from(msg_isize0(pb, sel(c"changeCount"))).ok() != Some(expected)
-            {
-                return Err(PlatformError::Clipboard(
-                    "clipboard changed while preparing the screenshot".to_owned(),
-                ));
-            }
-            prepare_pasteboard_for_write(pb, write_plan.prepare_options);
+            let verify_owner = || {
+                if let Some(expected) = expected_sequence
+                    && u64::try_from(msg_isize0(pb, sel(c"changeCount"))).ok() != Some(expected)
+                {
+                    return Err(PlatformError::ClipboardChanged);
+                }
+                Ok(())
+            };
+            verify_owner()?;
+            let commit = |items| {
+                verify_owner()?;
+                prepare_pasteboard_for_write(pb, write_plan.prepare_options);
+                Ok(msg_bool1_ptr(pb, sel(c"writeObjects:"), items))
+            };
 
             let set_str = sel(c"setString:forType:");
             let set_data = sel(c"setData:forType:");
@@ -787,7 +793,7 @@ fn write_pasteboard_transaction(
                 if write_plan.attach_confidential_markers {
                     populate_confidential_markers_on_target(first_item, set_data)?;
                 }
-                if !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
+                if !commit(arr)? {
                     return Err(PlatformError::Clipboard(
                         "NSPasteboard writeObjects: file items failed".to_owned(),
                     ));
@@ -888,7 +894,7 @@ fn write_pasteboard_transaction(
             }
 
             let arr = msg_ptr1_ptr(cls(c"NSArray"), sel(c"arrayWithObject:"), item.cast_const());
-            if arr.is_null() || !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
+            if arr.is_null() || !commit(arr)? {
                 return Err(PlatformError::Clipboard(
                     "NSPasteboard writeObjects: single item failed".to_owned(),
                 ));
@@ -920,12 +926,15 @@ pub(crate) fn write_pasteboard_payload_if_current(
     )
 }
 
-pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+pub(crate) fn write_pasteboard_batch_if_current(
+    batch: &ClipboardWriteBatch,
+    expected_sequence: Option<u64>,
+) -> Result<(), PlatformError> {
     write_pasteboard_transaction(
         &batch.primary,
         &batch.native_formats,
         &batch.staged_file_paths,
         batch.sensitivity,
-        None,
+        expected_sequence,
     )
 }

@@ -60,6 +60,7 @@ use crate::host::storage_worker::spawn_isolated_engine_actor_with_cap;
 
 const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_RUST_EVENTS_PER_PUMP: usize = 64;
 
 pub(super) enum DaemonEvent {
     WakeupSignal(SingleInstanceWakeup),
@@ -130,6 +131,27 @@ pub(super) fn send_daemon_event(
 ) {
     let _ = tx.send(ev);
     platform.desktop.wake_resident_daemon_event_pump();
+}
+
+fn collect_main_thread_pump_events<T>(
+    event_rx: &Receiver<T>,
+    pending: &mut Vec<T>,
+    idle_timeout: Duration,
+    pump: impl FnOnce(Duration),
+) {
+    let queued = event_rx.try_recv().ok();
+    // Always give AppKit a turn. Queued Rust events require no native wake sentinel to proceed.
+    pump(if queued.is_some() {
+        Duration::ZERO
+    } else {
+        idle_timeout
+    });
+    pending.extend(queued);
+    pending.extend(
+        event_rx
+            .try_iter()
+            .take(MAX_RUST_EVENTS_PER_PUMP - pending.len()),
+    );
 }
 
 fn spawn_next_ui_worker(
@@ -300,6 +322,27 @@ fn dispatch_or_spawn_worker(
             *active_worker = spawned;
             false
         }
+    }
+}
+
+fn dispatch_panel_request(
+    active_worker: &mut Option<ActiveUiWorker>,
+    retiring_workers: &mut Vec<(Child, Instant)>,
+    next_worker_id: &mut u64,
+    spawn_ctx: &WorkerSpawnContext<'_>,
+    msg: &DaemonToWorkerMsg,
+    auto_sync_scheduler: &mut AutoWebDavSyncScheduler,
+    cfg: &AppConfig,
+) {
+    if dispatch_or_spawn_worker(
+        active_worker,
+        retiring_workers,
+        next_worker_id,
+        spawn_ctx,
+        msg,
+        None,
+    ) {
+        auto_sync_scheduler.request_summon_pull_for_cfg(Instant::now(), cfg);
     }
 }
 
@@ -681,6 +724,7 @@ pub fn run_thin_daemon(
         shared_config.load().local.webdav_sync_cadence,
     );
     let mut running = true;
+    let mut pending_events = Vec::new();
 
     while running {
         reap_retiring_workers(
@@ -688,7 +732,6 @@ pub fn run_thin_daemon(
             Instant::now(),
             WORKER_RETIRE_KILL_GRACE,
         );
-        let mut pending_events: Vec<DaemonEvent> = Vec::new();
         if caps.daemon_requires_main_thread_event_pump() {
             let cfg_now = shared_config.load();
             let pump_timeout = compute_main_thread_daemon_pump_timeout(
@@ -696,10 +739,9 @@ pub fn run_thin_daemon(
                 capsule_host.is_visible(&cfg_now, &caps),
                 active_worker.is_some() || !retiring_workers.is_empty(),
             );
-            platform.desktop.pump_resident_daemon_events(pump_timeout);
-            while let Ok(ev) = event_rx.try_recv() {
-                pending_events.push(ev);
-            }
+            collect_main_thread_pump_events(&event_rx, &mut pending_events, pump_timeout, |wait| {
+                platform.desktop.pump_resident_daemon_events(wait)
+            });
         } else {
             let loop_now = Instant::now();
             let cfg_now = shared_config.load();
@@ -753,7 +795,7 @@ pub fn run_thin_daemon(
             }
         }
 
-        for ev in pending_events {
+        for ev in pending_events.drain(..) {
             match ev {
                 DaemonEvent::PollSubsystems => {}
                 DaemonEvent::WakeupSignal(sig) => {
@@ -771,9 +813,6 @@ pub fn run_thin_daemon(
                                     &paths.paste_staging_dir,
                                     slot,
                                     None,
-                                    || {
-                                        let _ = event_tx.send(DaemonEvent::HistoryMutated);
-                                    },
                                 )
                             {
                                 tracing::warn!(
@@ -791,17 +830,15 @@ pub fn run_thin_daemon(
                         event_tx: &event_tx,
                         gpu_affinity_disabled,
                     };
-                    if dispatch_or_spawn_worker(
+                    dispatch_panel_request(
                         &mut active_worker,
                         &mut retiring_workers,
                         &mut next_worker_id,
                         &spawn_ctx,
                         &msg,
-                        None,
-                    ) {
-                        auto_sync_scheduler
-                            .request_summon_pull_for_cfg(Instant::now(), &shared_config.load());
-                    }
+                        &mut auto_sync_scheduler,
+                        &shared_config.load(),
+                    );
                 }
                 DaemonEvent::HistoryMutated => {
                     let cfg_now = shared_config.load();
@@ -952,8 +989,27 @@ pub fn run_thin_daemon(
                 other => other,
             };
             match resolved {
-                TrayAction::PrimaryClick | TrayAction::ShowOrHide => {
-                    let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
+                TrayAction::PrimaryClick | TrayAction::ShowOrHide | TrayAction::OpenMenu { .. } => {
+                    let msg = if matches!(resolved, TrayAction::OpenMenu { .. }) {
+                        DaemonToWorkerMsg::ShowPanel
+                    } else {
+                        DaemonToWorkerMsg::TogglePanel
+                    };
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
+                    dispatch_panel_request(
+                        &mut active_worker,
+                        &mut retiring_workers,
+                        &mut next_worker_id,
+                        &spawn_ctx,
+                        &msg,
+                        &mut auto_sync_scheduler,
+                        &shared_config.load(),
+                    );
                 }
                 TrayAction::StartScreenshot => {
                     let spawn_ctx = WorkerSpawnContext {
@@ -1035,9 +1091,6 @@ pub fn run_thin_daemon(
                         tab,
                     );
                 }
-                TrayAction::OpenMenu { .. } => {
-                    let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Wake));
-                }
                 TrayAction::Quit => {
                     running = false;
                 }
@@ -1063,7 +1116,22 @@ pub fn run_thin_daemon(
         while let Some(hk) = hotkey_sub.as_ref().and_then(|s| s.poll_event()) {
             match hk {
                 HotkeyEventKind::TogglePanelPressed => {
-                    let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
+                    // Forward the press before polling a potentially already-queued release.
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
+                    dispatch_panel_request(
+                        &mut active_worker,
+                        &mut retiring_workers,
+                        &mut next_worker_id,
+                        &spawn_ctx,
+                        &DaemonToWorkerMsg::TogglePanel,
+                        &mut auto_sync_scheduler,
+                        &shared_config.load(),
+                    );
                 }
                 HotkeyEventKind::TogglePausePressed => {
                     let next = !paused.load(Ordering::Acquire);
@@ -1109,9 +1177,6 @@ pub fn run_thin_daemon(
                         &paths.paste_staging_dir,
                         slot,
                         None,
-                        || {
-                            let _ = event_tx.send(DaemonEvent::HistoryMutated);
-                        },
                     ) {
                         tracing::warn!(
                             slot,
@@ -1159,17 +1224,15 @@ pub fn run_thin_daemon(
                             event_tx: &event_tx,
                             gpu_affinity_disabled,
                         };
-                        if dispatch_or_spawn_worker(
+                        dispatch_panel_request(
                             &mut active_worker,
                             &mut retiring_workers,
                             &mut next_worker_id,
                             &spawn_ctx,
                             &DaemonToWorkerMsg::ShowPanel,
-                            None,
-                        ) {
-                            auto_sync_scheduler
-                                .request_summon_pull_for_cfg(Instant::now(), &shared_config.load());
-                        }
+                            &mut auto_sync_scheduler,
+                            &shared_config.load(),
+                        );
                     }
                     CapsuleHostAction::PersistOrigin { x, y } => {
                         let mut window = config_store
@@ -1342,4 +1405,36 @@ pub fn run_thin_daemon(
     engine.checkpoint_wal_truncate();
     engine.shutdown();
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_event_pump_only_waits_when_the_rust_queue_is_empty() {
+        let (tx, rx) = mpsc::channel();
+        let mut pending = Vec::new();
+        let idle_timeout = Duration::from_millis(250);
+        for event in 0..MAX_RUST_EVENTS_PER_PUMP {
+            tx.send(event).expect("queue daemon event");
+        }
+        collect_main_thread_pump_events(&rx, &mut pending, idle_timeout, |wait| {
+            assert_eq!(wait, Duration::ZERO);
+            tx.send(MAX_RUST_EVENTS_PER_PUMP)
+                .expect("emit native event");
+        });
+        assert!(pending.drain(..).eq(0..MAX_RUST_EVENTS_PER_PUMP));
+
+        collect_main_thread_pump_events(&rx, &mut pending, idle_timeout, |wait| {
+            assert_eq!(wait, Duration::ZERO);
+        });
+        assert_eq!(pending.drain(..).next(), Some(MAX_RUST_EVENTS_PER_PUMP));
+
+        collect_main_thread_pump_events(&rx, &mut pending, idle_timeout, |wait| {
+            assert_eq!(wait, idle_timeout);
+            tx.send(0).expect("emit native event");
+        });
+        assert_eq!(pending, [0]);
+    }
 }

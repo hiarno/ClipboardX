@@ -29,7 +29,6 @@ use crate::runtime::AppRuntime;
 use crate::shell::pin_persistence::PinGestureState;
 use crate::shell::screenshot::vector_canvas::split_raster_and_vector_layers;
 use crate::shell::sticker_annotate::StickerTextBoxDragState;
-pub(crate) use crate::shell::sticker_image::decode_png_to_bgra;
 pub use crate::shell::sticker_image::transform_bgra_pixels;
 use crate::shell::sticker_ocr::StickerOcrState;
 use crate::t;
@@ -460,8 +459,9 @@ pub struct PinStickerView {
     pub(super) discard_confirm_at: Option<Instant>,
     pub(super) annotations: AnnotationFsm,
     pub(super) editing_base_bgra: Option<(u32, u32, Vec<u8>)>,
-    pub(super) editing_raw_source_bgra: Option<(u32, u32, Vec<u8>)>,
+    pub(super) editing_raw_source_bgra: Option<crate::shell::sticker_image::StickerRawImage>,
     pub(super) editing_preview_scale: f32,
+    pub(super) annotation_preview_task: Option<gpui_kit::Task<()>>,
     pub(super) annotation_compositor: CachedAnnotationCompositor,
     pub(super) last_annotation_preview_at: Option<Instant>,
     pub(super) annotation_text_input: Option<Entity<TextareaState>>,
@@ -566,6 +566,7 @@ impl PinStickerView {
             editing_base_bgra: None,
             editing_raw_source_bgra: None,
             editing_preview_scale: 1.0,
+            annotation_preview_task: None,
             annotation_compositor: CachedAnnotationCompositor::new(),
             last_annotation_preview_at: None,
             annotation_text_input: None,
@@ -638,6 +639,7 @@ impl PinStickerView {
     /// Explicitly drops any GPU texture retained by this sticker window upon dismissal.
     pub(super) fn release_gpu_resources(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.editing_base_bgra = None;
+        self.annotation_preview_task = None;
         self.editing_raw_source_bgra = None;
         self.annotation_compositor.invalidate();
         self.uploaded_gpu_max_edge = None;
@@ -950,7 +952,21 @@ impl PinStickerView {
             }
             return;
         }
-        if matches!(key, "w" | "W") && secondary {
+        if let Some(shortcut) = crate::platform_bridge::command_window_shortcut(&ev.keystroke) {
+            match shortcut {
+                cbx_model::WindowShortcut::Close => self.close_self(window, cx),
+                cbx_model::WindowShortcut::OpenSettings => {
+                    self.runtime
+                        .notify_ui(crate::runtime::UiEvent::OpenSettings(None));
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(key, "w" | "W")
+            && secondary
+            && !crate::platform_bridge::primary_modifier_is_command()
+        {
             self.close_self(window, cx);
             cx.stop_propagation();
             return;

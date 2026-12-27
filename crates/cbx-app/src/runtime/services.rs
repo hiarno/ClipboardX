@@ -302,6 +302,7 @@ impl AppRuntime {
         &self,
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
+        self.invalidate_history_paste();
         self.host.write_clipboard_batch(batch)
     }
 
@@ -310,6 +311,7 @@ impl AppRuntime {
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), PlatformError> {
+        self.invalidate_history_paste();
         self.host.write_clipboard_payload(payload)
     }
 

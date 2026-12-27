@@ -261,12 +261,11 @@ impl AppRuntime {
     pub fn commit_clip_usage(&self, id: ClipItemId) {
         let cfg = self.snapshot_config();
         let active_app = self.last_foreground_app_name();
-        if self
-            .engine
-            .record_paste_usage(id, active_app, cfg.portable.move_to_top_on_use)
-            .unwrap_or(false)
+        if let Err(error) =
+            self.engine
+                .enqueue_paste_usage(id, active_app, cfg.portable.move_to_top_on_use)
         {
-            self.notify_ui(UiEvent::HistoryUpdated);
+            tracing::warn!(%error, "failed to enqueue clipboard paste usage");
         }
     }
 
@@ -333,6 +332,7 @@ impl AppRuntime {
     /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
     #[must_use = "surface confidential clipboard write failure (including fail-closed scrubber checks)"]
     pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
+        self.invalidate_history_paste();
         self.host.write_confidential_text(secret)
     }
 
@@ -416,6 +416,7 @@ impl AppRuntime {
     /// thread and runs credential autofill (or single-field paste) on the serial [`PasteExecutor`]
     /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
+        self.invalidate_history_paste();
         let cfg = self.snapshot_config();
         let restore = cfg.portable.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
@@ -428,6 +429,7 @@ impl AppRuntime {
         slot: u8,
         target_override: Option<QuickPasteTargetOverride>,
     ) {
+        self.invalidate_history_paste();
         let cfg = self.snapshot_config();
         match execute_headless_quick_paste_slot(
             &self.engine,
@@ -437,7 +439,6 @@ impl AppRuntime {
             &self.data_dir.join("paste_staging"),
             slot,
             target_override,
-            || self.notify_ui(UiEvent::HistoryUpdated),
         ) {
             Ok(HeadlessQuickPasteOutcome::CopiedMissingAccessibility) => {
                 let _ = self

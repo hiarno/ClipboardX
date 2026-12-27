@@ -461,13 +461,24 @@ impl HistoryPanel {
 
         let rows_snapshot = Rc::clone(&self.rows);
         if rows_snapshot.is_empty() {
-            let empty_view = render_list_empty_state(
-                is_accounts,
-                self.list_invalid_regex.as_deref(),
-                self.list_query_error.as_deref(),
-                ui_scale,
-                ctx.palette,
-            );
+            let empty_view = if self.search_is_pending() {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(ctx.palette.text_muted)
+                    .child(crate::t!("search.searching").into_owned())
+                    .into_any_element()
+            } else {
+                render_list_empty_state(
+                    is_accounts,
+                    self.list_invalid_regex.as_deref(),
+                    self.list_query_error.as_deref(),
+                    ui_scale,
+                    ctx.palette,
+                )
+            };
             return if let Some(header) = category_header {
                 div()
                     .size_full()

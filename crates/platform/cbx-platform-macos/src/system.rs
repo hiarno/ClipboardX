@@ -24,7 +24,7 @@ use cbx_platform_shared::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::ffi::{appkit, ax_cg, memory, screen_capture, vision_ocr, vision_sec};
+use crate::ffi::{appkit, audio, ax_cg, memory, screen_capture, vision_ocr, vision_sec};
 
 /// Darwin `<dlfcn.h>` `RTLD_DEFAULT` sentinel address (`(void *)-2`), distinct from Linux `NULL`.
 pub const DARWIN_RTLD_DEFAULT_ADDR: isize = -2;
@@ -432,7 +432,7 @@ impl SystemBackend for MacosSystemBackend {
     fn play_sound_cue(&self, cue: SoundCue) {
         #[cfg(target_os = "macos")]
         {
-            appkit::play_sound_cue_appkit(cue);
+            audio::play_sound_cue(cue);
         }
         #[cfg(not(target_os = "macos"))]
         {

@@ -17,6 +17,7 @@ pub mod history_eviction_pool;
 pub mod history_formats;
 pub mod history_maintenance;
 pub mod history_merge;
+mod history_paste_usage;
 pub mod history_queries;
 pub mod history_repo;
 pub mod history_sync;

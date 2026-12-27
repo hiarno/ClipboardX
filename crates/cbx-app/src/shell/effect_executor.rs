@@ -674,7 +674,7 @@ pub(super) fn handle_worker_ui_events(
                 shell.on_vault_locked_cleanup(cx);
                 state_changed = true;
             }
-            UiEvent::WorkerOpenSettings(tab) => {
+            UiEvent::OpenSettings(tab) => {
                 if let Some(t) = tab {
                     shell.show_settings_tab_inline(t, cx);
                 } else {

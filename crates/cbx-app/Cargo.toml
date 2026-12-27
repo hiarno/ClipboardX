@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = ["gui"]
 gui = [
+    "dep:async-channel",
     "dep:gpui-kit",
     "dep:raw-window-handle",
     "dep:cbx-ui-primitives",
@@ -45,6 +46,7 @@ cbx-engine = { workspace = true, default-features = false }
 cbx-shell-fsm.workspace = true
 cbx-ui-primitives = { workspace = true, optional = true }
 arc-swap.workspace = true
+async-channel = { version = "2.5", optional = true }
 crossbeam-channel.workspace = true
 gpui-kit = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }

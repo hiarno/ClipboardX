@@ -19,6 +19,7 @@ use crate::platform_bridge::supports_trusted_vault_keyring;
 use crate::runtime::UiEvent;
 use crate::vault::{VaultAction, VaultActionHandler, VaultPaneProps, render_vault_right_pane};
 
+use super::clipboard_actions::ClipClipboardAction;
 use super::{HistoryPanel, PanelRequest, RowEntry};
 
 fn current_unix_seconds() -> u64 {
@@ -311,8 +312,7 @@ impl HistoryPanel {
             return self.build_vault_right_pane(vault_unlocked, cfg, right_pane_width, palette, cx);
         }
 
-        let runtime_copy = Rc::clone(&self.runtime);
-        let on_req_copy = Rc::clone(&self.on_request);
+        let weak_paste = cx.weak_entity();
         let runtime_snippet = Rc::clone(&self.runtime);
         let runtime_url = Rc::clone(&self.runtime);
         let runtime_reveal = Rc::clone(&self.runtime);
@@ -335,19 +335,18 @@ impl HistoryPanel {
         });
 
         let callbacks = PreviewCallbacks {
-            on_copy: Rc::new(move |id, plain| {
+            on_paste: Rc::new(move |id, kind, plain, cx| {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                let res = if plain {
-                    runtime_copy.execute_paste_with_mode(id, true, false)
+                let action = if plain {
+                    ClipClipboardAction::PastePlain
                 } else {
-                    runtime_copy.execute_paste(id, false, false)
+                    ClipClipboardAction::Paste { shift: false }
                 };
-                if let Err(err) = res {
-                    tracing::warn!(error = %err, "preview paste action failed");
-                }
-                (on_req_copy)(PanelRequest::AfterPaste);
+                let _ = weak_paste.update(cx, |panel, cx| {
+                    panel.run_clipboard_action(id, Some(kind), action, cx);
+                });
             }),
             on_copy_snippet: Rc::new(move |key, text, cx| {
                 if was_blind_drag_consumed() {

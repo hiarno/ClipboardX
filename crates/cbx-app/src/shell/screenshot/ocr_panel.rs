@@ -164,7 +164,7 @@ impl ScreenshotOverlayView {
         sync_readonly_textarea(&self.ocr_panel.textarea, "", window, cx);
         cx.notify();
 
-        let frame = self.snapshot_frame_for_selection(selection);
+        let frame = self.snapshot_frame_source();
         let annotations = self.annotations.items.clone();
         let registry = Arc::clone(&self.runtime.ocr_registry);
         let cfg = self.runtime.snapshot_config();

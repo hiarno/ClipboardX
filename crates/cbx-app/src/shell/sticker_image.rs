@@ -1,12 +1,19 @@
 //! Pixel-level transform, on-demand PNG decode, and display-aware GPU texture downsampling
 //! helpers for pinned desktop image stickers (`PinStickerView`).
 
+use std::borrow::Cow;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{AnnotationPoint, CapturedClipboardEvent, ClipKind, ClipboardPayload};
+use cbx_engine::CoreEngineActor;
+use cbx_model::{
+    AnnotationItem, AnnotationPoint, CapturedClipboardEvent, ClipItemId, ClipKind, ClipboardPayload,
+};
 use cbx_platform_shared::annotation_raster::composite_annotations_onto_bgra;
-use cbx_platform_shared::screenshot_ops::encode_bgra_to_png_bytes;
+use cbx_platform_shared::screenshot_ops::{
+    encode_bgra_to_png_bytes, encode_cropped_bgra_to_png_bytes,
+};
 use cbx_platform_shared::{
     INTERACTIVE_PREVIEW_MAX_EDGE, PreviewRenderRequest, downsample_bgra_for_preview,
     scale_annotation_item,
@@ -14,7 +21,7 @@ use cbx_platform_shared::{
 use cbx_shell_fsm::AnnotationFsm;
 use gpui_kit::{App, Context, Window};
 
-use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, release_gpu_image};
+use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image};
 use crate::runtime::UiEvent;
 use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::screenshot::vector_canvas::split_raster_and_vector_layers;
@@ -201,6 +208,139 @@ pub(crate) fn downsample_bgra_max_edge(
     (dst_w, dst_h, out)
 }
 
+/// A full-resolution immutable render buffer retained until a screenshot pin is persisted.
+#[derive(Clone)]
+pub(super) struct StickerRawImage {
+    width: u32,
+    height: u32,
+    image: CachedGpuImage,
+}
+
+impl StickerRawImage {
+    pub(super) fn pixels(&self) -> Option<&[u8]> {
+        self.image.as_bgra_bytes()
+    }
+}
+
+/// Lightweight source captured on the UI thread and loaded by an image worker.
+pub(super) enum StickerImageSource {
+    Edited(Arc<[u8]>),
+    History {
+        engine: CoreEngineActor,
+        id: ClipItemId,
+    },
+    Live(StickerRawImage),
+}
+
+type StickerBitmap<'a> = (u32, u32, Cow<'a, [u8]>);
+
+enum StickerImageData<'a> {
+    Png(Cow<'a, [u8]>),
+    Bgra(StickerBitmap<'a>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StickerTransform {
+    turns: u8,
+    flip_h: bool,
+    flip_v: bool,
+}
+
+impl StickerTransform {
+    fn is_identity(self) -> bool {
+        self.turns.is_multiple_of(4) && !self.flip_h && !self.flip_v
+    }
+}
+
+impl StickerImageSource {
+    fn load(&self) -> Result<StickerImageData<'_>, String> {
+        let live = match self {
+            Self::Edited(bytes) => return Ok(StickerImageData::Png(Cow::Borrowed(bytes))),
+            Self::History { engine, id } => {
+                let payload = engine
+                    .load_paste_payload(*id, false)
+                    .map_err(|err| err.to_string())?;
+                let ClipboardPayload::Image { png_bytes, .. } = payload else {
+                    return Err("sticker image source unavailable".to_owned());
+                };
+                return Ok(StickerImageData::Png(Cow::Owned(png_bytes)));
+            }
+            Self::Live(live) => live,
+        };
+        let pixels = live
+            .pixels()
+            .ok_or_else(|| "sticker pixels unavailable".to_owned())?;
+        Ok(StickerImageData::Bgra((
+            live.width,
+            live.height,
+            Cow::Borrowed(pixels),
+        )))
+    }
+
+    pub(super) fn export_png(
+        &self,
+        transform: StickerTransform,
+        annotations: &[AnnotationItem],
+    ) -> Result<StickerBitmap<'_>, String> {
+        let data = self.load()?;
+        let data = match data {
+            StickerImageData::Png(bytes) if transform.is_identity() && annotations.is_empty() => {
+                let (width, height) = png_dimensions(&bytes)
+                    .or_else(|| {
+                        image::ImageReader::new(Cursor::new(bytes.as_ref()))
+                            .with_guessed_format()
+                            .ok()?
+                            .into_dimensions()
+                            .ok()
+                    })
+                    .ok_or_else(|| "sticker PNG dimensions unavailable".to_owned())?;
+                return Ok((width, height, bytes));
+            }
+            data => data,
+        };
+        let (width, height, pixels) = data.transformed_bgra(transform)?;
+        let pixels = if annotations.is_empty() {
+            pixels
+        } else {
+            Cow::Owned(composite_annotations_onto_bgra(
+                width,
+                height,
+                &pixels,
+                annotations,
+            ))
+        };
+        let png = encode_cropped_bgra_to_png_bytes(width, height, pixels)
+            .map_err(|err| err.to_string())?;
+        Ok((width, height, Cow::Owned(png)))
+    }
+}
+
+impl<'a> StickerImageData<'a> {
+    fn transformed_bgra(self, transform: StickerTransform) -> Result<StickerBitmap<'a>, String> {
+        let (width, height, pixels) = match self {
+            Self::Bgra(bitmap) => bitmap,
+            Self::Png(bytes) => {
+                let (width, height, pixels) = decode_png_to_bgra(&bytes)
+                    .ok_or_else(|| "sticker PNG decode failed".to_owned())?;
+                (width, height, Cow::Owned(pixels))
+            }
+        };
+        if transform.is_identity() {
+            return Ok((width, height, pixels));
+        }
+        let (width, height, pixels) = transform_bgra_pixels(
+            width,
+            height,
+            &pixels,
+            transform.turns,
+            transform.flip_h,
+            transform.flip_v,
+        )
+        .ok_or_else(|| "sticker pixel transform failed".to_owned())?;
+        Ok((width, height, Cow::Owned(pixels)))
+    }
+}
+
 impl PinStickerView {
     /// Re-uploads the transformed BGRA buffer to the GPU when a hidden sticker becomes visible.
     pub(super) fn restore_gpu_resources(
@@ -307,65 +447,55 @@ impl PinStickerView {
             .set_text_layout_by_id(id, clamped_pos, Some(wrap_w_src));
     }
 
-    /// Loads compressed PNG source bytes on demand (preferring locally committed annotation edits
-    /// and falling back to CAS blob storage, or encoding the live GPU BGRA buffer if async history
-    /// ingest is still in flight) so idle stickers hold zero uncompressed BGRA copies.
-    pub(super) fn load_source_png_bytes(&self) -> Option<Vec<u8>> {
-        if let Some(ref edited) = self.payload.edited_png {
-            return Some(edited.to_vec());
+    pub(super) fn image_transform(&self) -> StickerTransform {
+        StickerTransform {
+            turns: self.rotation_quarter_turns,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
         }
-        let item_id = self.payload.item.summary.id;
-        if item_id.0 != 0
-            && let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-                self.runtime.engine.load_paste_payload(item_id, false)
-        {
-            return Some(png_bytes);
-        }
-        if self.payload.edited_png.is_none() && item_id.0 == 0 {
-            if let Some((w, h, ref bgra)) = self.editing_raw_source_bgra
-                && bgra.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
-            {
-                return encode_bgra_to_png_bytes(w, h, bgra).ok();
-            }
-            if !self.rotation_quarter_turns.is_multiple_of(4) || self.flip_h || self.flip_v {
-                return None;
-            }
-        }
-        if let Some((w, h)) = self.payload.source_dims
-            && let Some(bgra) = self
-                .payload
-                .image
-                .as_ref()
-                .and_then(CachedGpuImage::as_bgra_bytes)
-            && bgra.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
-        {
-            return encode_bgra_to_png_bytes(w, h, bgra).ok();
-        }
-        None
     }
 
-    fn load_source_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
-        if self.payload.edited_png.is_none() && self.payload.item.summary.id.0 == 0 {
-            if let Some(clean) = self.editing_raw_source_bgra.clone() {
-                return Some(clean);
-            }
-            if self.rotation_quarter_turns.is_multiple_of(4)
-                && !self.flip_h
-                && !self.flip_v
-                && let Some((w, h)) = self.payload.source_dims
-                && let Some(bgra) = self
-                    .payload
-                    .image
-                    .as_ref()
-                    .and_then(CachedGpuImage::as_bgra_bytes)
-                && bgra.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4)
-            {
-                return Some((w, h, bgra.to_vec()));
-            }
+    fn original_live_image(&self) -> Option<StickerRawImage> {
+        if !self.image_transform().is_identity() || self.editing_annotations {
             return None;
         }
-        let png = self.load_source_png_bytes()?;
-        decode_png_to_bgra(&png)
+        let (width, height) = self.payload.source_dims?;
+        let image = self.payload.image.as_ref()?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (expected > 0 && image.as_bgra_bytes()?.len() == expected).then(|| StickerRawImage {
+            width,
+            height,
+            image: image.clone(),
+        })
+    }
+
+    /// Keeps the clean capture allocation when the displayed image first changes.
+    pub(super) fn snapshot_clean_raw_source_if_needed(&mut self) {
+        if self.payload.edited_png.is_none()
+            && self.payload.item.summary.id.0 == 0
+            && self.editing_raw_source_bgra.is_none()
+        {
+            self.editing_raw_source_bgra = self.original_live_image();
+        }
+    }
+
+    pub(super) fn image_source(&self) -> Option<StickerImageSource> {
+        if let Some(edited) = &self.payload.edited_png {
+            return Some(StickerImageSource::Edited(Arc::clone(edited)));
+        }
+        let id = self.payload.item.summary.id;
+        if id.0 != 0 {
+            return Some(StickerImageSource::History {
+                engine: self.runtime.engine.clone(),
+                id,
+            });
+        }
+        self.editing_raw_source_bgra
+            .clone()
+            .or_else(|| self.original_live_image())
+            .map(StickerImageSource::Live)
     }
 
     fn current_gpu_max_edge_target(&self, window: &Window) -> Option<(u32, u32)> {
@@ -402,88 +532,32 @@ impl PinStickerView {
         if !sticker_gpu_needs_rebuild(uploaded, target_edge, src_max) {
             return;
         }
-        let Some(raw_png) = self.load_source_png_bytes() else {
-            return;
-        };
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
-        self.gpu_rebuild_gen = self.gpu_rebuild_gen.wrapping_add(1);
-        let gen_id = self.gpu_rebuild_gen;
-        let win_handle = window.window_handle();
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let (sw, sh, src_bgra) = decode_png_to_bgra(&raw_png)?;
-                    let (tw, th, transformed) =
-                        transform_bgra_pixels(sw, sh, &src_bgra, rot, fh, fv)?;
-                    let (out_w, out_h, out_bgra) =
-                        downsample_bgra_max_edge(tw, th, transformed, target_edge);
-                    Some((sw, sh, out_w, out_h, out_bgra))
-                })
-                .await;
-            let Some((sw, sh, out_w, out_h, out_bgra)) = result else {
-                return;
-            };
-            let _ = win_handle.update(cx, |_, window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if this.gpu_rebuild_gen != gen_id || this.editing_annotations {
-                        return;
-                    }
-                    this.payload.source_dims = Some((sw, sh));
-                    if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, out_bgra)
-                    {
-                        this.uploaded_gpu_max_edge = Some(out_w.max(out_h));
-                        if let Some(old_img) = this.payload.image.replace(next_img) {
-                            release_gpu_image(old_img, Some(window), cx);
-                        }
-                        cx.notify();
-                    }
-                });
-            });
-        })
-        .detach();
+        self.schedule_gpu_rebuild(target_edge, window, cx);
     }
 
     /// Copies the currently displayed image (including committed annotations and rotation/flip)
     /// to the system clipboard off the UI thread.
     pub(super) fn copy_transformed_image_to_clipboard(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(raw_png) = self.load_source_png_bytes() else {
+        let Some(source) = self.image_source() else {
             return;
         };
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
+        let transform = self.image_transform();
         let host = Arc::clone(&self.runtime.host);
+        let sequence = self.runtime.platform.clipboard.sequence_number();
         let sink = self.runtime.event_sink();
         let weak = cx.weak_entity();
         cx.spawn(async move |_this, cx| {
             let write_result = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some((sw, sh, bgra)) = decode_png_to_bgra(&raw_png) else {
-                        return Err(None);
-                    };
-                    let (ow, oh, png_bytes) = if !rot.is_multiple_of(4) || fh || fv {
-                        let Some((ow, oh, transformed)) =
-                            transform_bgra_pixels(sw, sh, &bgra, rot, fh, fv)
-                        else {
-                            return Err(None);
-                        };
-                        match encode_bgra_to_png_bytes(ow, oh, &transformed) {
-                            Ok(bytes) => (ow, oh, bytes),
-                            Err(err) => return Err(Some(err.to_string())),
-                        }
-                    } else {
-                        (sw, sh, raw_png)
-                    };
+                    let (width, height, png) = source.export_png(transform, &[])?;
                     let payload = ClipboardPayload::Image {
-                        png_bytes,
-                        width: ow,
-                        height: oh,
+                        png_bytes: png.into_owned(),
+                        width,
+                        height,
                     };
-                    match host.write_clipboard_payload(&payload) {
-                        Ok(()) => Ok(()),
-                        Err(err) => Err(Some(err.to_string())),
-                    }
+                    host.write_clipboard_payload_if_current(&payload, sequence)
+                        .map_err(|err| err.to_string())
                 })
                 .await;
             match write_result {
@@ -497,11 +571,10 @@ impl PinStickerView {
                         tracing::warn!("transformed sticker copy toast skipped: sticker closed");
                     }
                 }
-                Err(Some(err)) => {
+                Err(err) => {
                     tracing::warn!(error = %err, "transformed sticker copy failed");
                     sink.push_toast(t!("screenshot.copy_failed", error = err).into_owned());
                 }
-                Err(None) => {}
             }
         })
         .detach();
@@ -536,32 +609,22 @@ impl PinStickerView {
         self.annotation_compositor.invalidate();
         self.ocr_overlay.invalidate_cache();
 
-        let edited_png = self.payload.edited_png.clone();
-        let item_id = self.payload.item.summary.id;
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
-        let fallback_live = (edited_png.is_none() && item_id.0 == 0)
-            .then(|| {
-                if let Some(clean) = self.editing_raw_source_bgra.clone() {
-                    return Some(clean);
-                }
-                if !rot.is_multiple_of(4) || fh || fv {
-                    return None;
-                }
-                let (w, h) = self.payload.source_dims?;
-                let bytes = self
-                    .payload
-                    .image
-                    .as_ref()
-                    .and_then(CachedGpuImage::as_bgra_bytes)?;
-                (bytes.len() == (w as usize).saturating_mul(h as usize).saturating_mul(4))
-                    .then(|| (w, h, bytes.to_vec()))
-            })
-            .flatten();
-        let engine = self.runtime.engine.clone();
         let target_edge = self
             .current_gpu_max_edge_target(window)
-            .map_or(FULL_GPU_MAX_EDGE, |(t, _)| t);
+            .map_or(FULL_GPU_MAX_EDGE, |(target, _)| target);
+        self.schedule_gpu_rebuild(target_edge, window, cx);
+    }
 
+    fn schedule_gpu_rebuild(
+        &mut self,
+        target_edge: u32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(source) = self.image_source() else {
+            return;
+        };
+        let transform = self.image_transform();
         self.gpu_rebuild_gen = self.gpu_rebuild_gen.wrapping_add(1);
         let gen_id = self.gpu_rebuild_gen;
         let win_handle = window.window_handle();
@@ -570,26 +633,20 @@ impl PinStickerView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (sw, sh, src_bgra) = if let Some(edited) = edited_png {
-                        decode_png_to_bgra(&edited)?
-                    } else if item_id.0 != 0 {
-                        let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-                            engine.load_paste_payload(item_id, false)
-                        else {
-                            return None;
-                        };
-                        decode_png_to_bgra(&png_bytes)?
+                    let data = source.load().ok()?;
+                    let (out_w, out_h, pixels) = data.transformed_bgra(transform).ok()?;
+                    let source_dims = if transform.turns.is_multiple_of(2) {
+                        (out_w, out_h)
                     } else {
-                        fallback_live?
+                        (out_h, out_w)
                     };
-                    let (tw, th, transformed) =
-                        transform_bgra_pixels(sw, sh, &src_bgra, rot, fh, fv)?;
-                    let (out_w, out_h, out_bgra) =
-                        downsample_bgra_max_edge(tw, th, transformed, target_edge);
-                    Some((sw, sh, out_w, out_h, out_bgra))
+                    let (width, height, pixels) =
+                        downsample_bgra_max_edge(out_w, out_h, pixels.into_owned(), target_edge);
+                    let image = CachedGpuImage::from_bgra_image(width, height, pixels)?;
+                    Some((source_dims, width.max(height), image))
                 })
                 .await;
-            let Some((sw, sh, out_w, out_h, out_bgra)) = result else {
+            let Some((source_dims, uploaded_edge, image)) = result else {
                 return;
             };
             let _ = win_handle.update(cx, |_, window, cx| {
@@ -597,19 +654,66 @@ impl PinStickerView {
                     if this.gpu_rebuild_gen != gen_id || this.editing_annotations {
                         return;
                     }
-                    this.payload.source_dims = Some((sw, sh));
-                    if let Some(next_img) = CachedGpuImage::from_bgra_image(out_w, out_h, out_bgra)
-                    {
-                        this.uploaded_gpu_max_edge = Some(out_w.max(out_h));
-                        if let Some(old_img) = this.payload.image.replace(next_img) {
-                            release_gpu_image(old_img, Some(window), cx);
-                        }
-                        cx.notify();
+                    this.payload.source_dims = Some(source_dims);
+                    this.uploaded_gpu_max_edge = Some(uploaded_edge);
+                    if let Some(old_img) = this.payload.image.replace(image) {
+                        release_gpu_image(old_img, Some(window), cx);
                     }
+                    cx.notify();
                 });
             });
         })
         .detach();
+    }
+
+    /// Prepares the bounded editing canvas once, independently of subsequent raster edits.
+    fn load_annotation_preview(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.annotation_preview_task.is_some() {
+            return;
+        }
+        let Some(source) = self.image_source() else {
+            return;
+        };
+        let transform = self.image_transform();
+        let gen_id = self.gpu_rebuild_gen;
+        let win_handle = window.window_handle();
+        let weak = cx.weak_entity();
+        self.annotation_preview_task = Some(cx.spawn(async move |_this, cx| {
+            let preview = cx
+                .background_executor()
+                .spawn(async move {
+                    let (width, height, pixels) =
+                        source.load().ok()?.transformed_bgra(transform).ok()?;
+                    let source_dims = if transform.turns.is_multiple_of(2) {
+                        (width, height)
+                    } else {
+                        (height, width)
+                    };
+                    let preview = downsample_bgra_for_preview(
+                        width,
+                        height,
+                        &pixels,
+                        INTERACTIVE_PREVIEW_MAX_EDGE,
+                    )?;
+                    Some((source_dims, preview))
+                })
+                .await;
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.gpu_rebuild_gen != gen_id || !this.editing_annotations {
+                        return;
+                    }
+                    this.annotation_preview_task = None;
+                    if let Some((source_dims, (width, height, preview_scale, pixels))) = preview {
+                        this.payload.source_dims = Some(source_dims);
+                        this.editing_preview_scale = preview_scale;
+                        this.editing_base_bgra = Some((width, height, pixels));
+                        this.rebuild_transformed_gpu_image(window, cx);
+                        cx.notify();
+                    }
+                });
+            });
+        }));
     }
 
     pub(super) fn rebuild_transformed_gpu_image(
@@ -618,30 +722,8 @@ impl PinStickerView {
         cx: &mut Context<'_, Self>,
     ) {
         let (out_w, out_h, final_bgra) = if self.editing_annotations {
-            if self.editing_base_bgra.is_none() {
-                let Some((src_w, src_h, src_bgra)) = self.load_source_bgra_clean() else {
-                    return;
-                };
-                self.payload.source_dims = Some((src_w, src_h));
-                let Some((tw, th, transformed)) = transform_bgra_pixels(
-                    src_w,
-                    src_h,
-                    &src_bgra,
-                    self.rotation_quarter_turns,
-                    self.flip_h,
-                    self.flip_v,
-                ) else {
-                    return;
-                };
-                let Some((pw, ph, pscale, preview_base)) =
-                    downsample_bgra_for_preview(tw, th, &transformed, INTERACTIVE_PREVIEW_MAX_EDGE)
-                else {
-                    return;
-                };
-                self.editing_preview_scale = pscale;
-                self.editing_base_bgra = Some((pw, ph, preview_base));
-            }
             let Some((bw, bh, ref base_bgra)) = self.editing_base_bgra else {
+                self.load_annotation_preview(window, cx);
                 return;
             };
             let split = split_raster_and_vector_layers(
@@ -723,16 +805,6 @@ impl PinStickerView {
         }
     }
 
-    fn load_source_bgra_clean(&self) -> Option<(u32, u32, Vec<u8>)> {
-        if self.payload.edited_png.is_none()
-            && self.payload.item.summary.id.0 == 0
-            && let Some(ref clean) = self.editing_raw_source_bgra
-        {
-            return Some(clean.clone());
-        }
-        self.load_source_bgra()
-    }
-
     /// Commits annotations asynchronously onto the full-resolution sticker image, encodes PNG,
     /// refreshes the display-sized GPU texture, optionally copies to the clipboard, and persists
     /// the edited clip into history. Keeps annotations intact if encoding or loading fails.
@@ -753,12 +825,8 @@ impl PinStickerView {
             self.exit_annotation_editor_discarding(window, cx);
             return;
         }
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
-        let edited_png = self.payload.edited_png.clone();
-        let item_id = self.payload.item.summary.id;
-        let raw_source_fallback = (edited_png.is_none() && item_id.0 == 0)
-            .then(|| self.editing_raw_source_bgra.clone())
-            .flatten();
+        let transform = self.image_transform();
+        let source = self.image_source();
         let target_edge = self
             .current_gpu_max_edge_target(window)
             .map_or(FULL_GPU_MAX_EDGE, |(t, _)| t);
@@ -766,6 +834,7 @@ impl PinStickerView {
         self.annotation_commit_gen = self.annotation_commit_gen.wrapping_add(1);
         let commit_gen = self.annotation_commit_gen;
         self.annotation_committing = true;
+        self.annotation_preview_task = None;
         self.discard_confirm_at = None;
         self.gpu_rebuild_gen = self.gpu_rebuild_gen.wrapping_add(1);
         let gen_id = self.gpu_rebuild_gen;
@@ -780,22 +849,14 @@ impl PinStickerView {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let (src_w, src_h, src_bgra) = if let Some(edited) = edited_png {
-                        decode_png_to_bgra(&edited)?
-                    } else if item_id.0 != 0 {
-                        let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-                            engine.load_paste_payload(item_id, false)
-                        else {
-                            return None;
-                        };
-                        decode_png_to_bgra(&png_bytes)?
-                    } else {
-                        raw_source_fallback?
-                    };
+                    let source = source?;
                     let (out_w, out_h, base_bgra) =
-                        transform_bgra_pixels(src_w, src_h, &src_bgra, rot, fh, fv)?;
-                    let composited =
-                        composite_annotations_onto_bgra(out_w, out_h, &base_bgra, &items);
+                        source.load().ok()?.transformed_bgra(transform).ok()?;
+                    let composited = if items.is_empty() {
+                        base_bgra.into_owned()
+                    } else {
+                        composite_annotations_onto_bgra(out_w, out_h, &base_bgra, &items)
+                    };
                     let encoded_png = match encode_bgra_to_png_bytes(out_w, out_h, &composited) {
                         Ok(bytes) => bytes,
                         Err(err) => {
@@ -868,13 +929,14 @@ impl PinStickerView {
             else {
                 let mut still_current = false;
                 if win_handle
-                    .update(cx, |_, _, cx| {
+                    .update(cx, |_, window, cx| {
                         still_current = matches!(
                             weak.update(cx, |this, cx| {
                                 if this.annotation_commit_gen != commit_gen {
                                     return false;
                                 }
                                 this.annotation_committing = false;
+                                this.rebuild_transformed_gpu_image(window, cx);
                                 cx.notify();
                                 true
                             }),
@@ -979,10 +1041,10 @@ impl PinStickerView {
 
     pub(super) fn save_png_to_disk(&mut self, cx: &mut Context<'_, Self>) {
         let item_id = self.payload.item.summary.id;
-        let Some(raw_png) = self.load_source_png_bytes() else {
+        let Some(source) = self.image_source() else {
             return;
         };
-        let (rot, fh, fv) = (self.rotation_quarter_turns, self.flip_h, self.flip_v);
+        let transform = self.image_transform();
         let pending_marks = if self.editing_annotations {
             self.annotations.all_items()
         } else {
@@ -1007,33 +1069,13 @@ impl PinStickerView {
             let _ = crate::runtime::worker_supervisor::spawn_tracked_task(
                 "cbx-sticker-save-png",
                 move || {
-                    let needs_pixel_work = rot % 4 != 0 || fh || fv || !pending_marks.is_empty();
-                    let png_bytes = if needs_pixel_work {
-                        let Some((sw, sh, bgra)) = decode_png_to_bgra(&raw_png) else {
+                    let png_bytes = match source.export_png(transform, &pending_marks) {
+                        Ok((_, _, bytes)) => bytes,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "pin sticker PNG preparation failed");
+                            sink.push_toast(t!("screenshot.save_failed", error = err).into_owned());
                             return;
-                        };
-                        let Some((ow, oh, transformed)) =
-                            transform_bgra_pixels(sw, sh, &bgra, rot, fh, fv)
-                        else {
-                            return;
-                        };
-                        let final_bgra = if pending_marks.is_empty() {
-                            transformed
-                        } else {
-                            composite_annotations_onto_bgra(ow, oh, &transformed, &pending_marks)
-                        };
-                        match encode_bgra_to_png_bytes(ow, oh, &final_bgra) {
-                            Ok(bytes) => bytes,
-                            Err(err) => {
-                                sink.push_toast(
-                                    crate::t!("screenshot.save_failed", error = err.to_string())
-                                        .into_owned(),
-                                );
-                                return;
-                            }
                         }
-                    } else {
-                        raw_png
                     };
                     match cbx_engine::write_bytes_atomic(&path, &png_bytes) {
                         Ok(()) => {
@@ -1064,6 +1106,40 @@ impl PinStickerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_sticker_png_export_borrows_committed_bytes() {
+        let original = Arc::<[u8]>::from(
+            encode_bgra_to_png_bytes(1, 1, &[3, 2, 1, 255]).expect("encode sticker"),
+        );
+        let source = StickerImageSource::Edited(Arc::clone(&original));
+        let (width, height, png) = source
+            .export_png(StickerTransform::default(), &[])
+            .expect("export committed sticker");
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(png.as_ptr(), original.as_ptr());
+    }
+
+    #[test]
+    fn rotated_flipped_live_sticker_exports_original_pixels_once() {
+        let pixels = vec![3, 2, 1, 255, 30, 20, 10, 255];
+        let source = StickerImageSource::Live(StickerRawImage {
+            width: 2,
+            height: 1,
+            image: CachedGpuImage::from_bgra_image(2, 1, pixels).expect("valid live sticker"),
+        });
+        let transform = StickerTransform {
+            turns: 1,
+            flip_h: true,
+            flip_v: false,
+        };
+        let (width, height, png) = source
+            .export_png(transform, &[])
+            .expect("export live sticker");
+        assert_eq!((width, height), (1, 2));
+        let (_, _, bgra) = decode_png_to_bgra(&png).expect("decode transformed sticker");
+        assert_eq!(bgra, [30, 20, 10, 255, 3, 2, 1, 255]);
+    }
 
     #[test]
     fn downsample_preserves_image_within_max_edge() {

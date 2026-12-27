@@ -86,6 +86,8 @@
 
 ## 5. 三端各模块实机验收证据分级表
 
+macOS 的 [ScreenCaptureKit 抓帧](../../crates/platform/cbx-platform-macos/src/ffi/screen_capture.rs) 并发请求各屏，整批显示器请求共用一个 4 秒的回调截止时间。先收集已返回的图像，再对缺失的屏幕执行 CoreGraphics 回退。
+
 | 验证等级 | 证据形态与环境边界 | 覆盖子系统与自动化测试锚点 |
 | :--- | :--- | :--- |
 | **L1 · 真机隔离系统内核测试** | 在真实 OS 内核上创建进程私有的系统资源（不污染宿主机剪贴板或用户注册表）执行端到端读写 | • Windows 隔离窗口站 (`CreateWindowStationW` + `CreateDesktopW`) 多格式与图片双通单锁剪贴板读写：`crates/platform/cbx-platform-win/tests/isolated_winsta_clipboard.rs`<br>• Windows 隔离临时注册表子键 `DisabledHotkeys` 非破坏性往返：`cbx-platform-win/src/desktop.rs`<br>• Windows 离屏/桌面 GDI `BitBlt` 连续采样零句柄泄漏：`cbx-platform-win/src/display.rs` |

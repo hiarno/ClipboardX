@@ -2,7 +2,7 @@
 //! tombstone soft-deletion, in-place record updates, synchronization oplog recording,
 //! and archive imports.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,8 +27,7 @@ use crate::migrations::migrate_history_db;
 /// Standard 16-byte header magic present at offset 0 of every plaintext SQLite 3 database file.
 pub const SQLITE3_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
-const MAX_TRACKED_PASTE_APPS: usize = 32;
-const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 fn ensure_plaintext_or_new_sqlite_file(db_path: &Path) -> Result<(), StorageError> {
     let Ok(meta) = std::fs::metadata(db_path) else {
@@ -424,81 +423,6 @@ impl ClipRepo<'_> {
     /// - Atomically records a `SyncOpKind::Upsert` entry inside `sync_oplog`.
     pub fn upsert_item(&self, rec: &NewClipRecord) -> Result<ClipItemId, StorageError> {
         Ok(self.ingest_record(rec, None, 0)?.id)
-    }
-
-    /// Records a paste or copy invocation for frecency and per-app contextual search ranking.
-    /// When `move_to_top` is `true` and the item is not pinned (`pin_order IS NULL`), promotes its
-    /// `updated_at` timestamp above all other unpinned active items while leaving pinned order untouched.
-    /// Returns `true` if the item's `updated_at` was promoted to the top of the unpinned list.
-    pub fn record_paste_usage(
-        &self,
-        id: ClipItemId,
-        target_app_name: Option<&str>,
-        now_ms: i64,
-        move_to_top: bool,
-    ) -> Result<bool, StorageError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("record_paste_usage tx: {err}")))?;
-        let row: Option<(String, Option<i64>)> = tx
-            .query_row(
-                "SELECT paste_apps_json, pin_order
-                 FROM clip_items
-                 WHERE id = ?1 AND lifecycle_state = 'active'",
-                params![id.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("record_paste_usage lookup: {err}")))?;
-
-        let Some((existing_json, pin_order)) = row else {
-            return Err(StorageError::NotFound(id.to_string()));
-        };
-
-        let next_apps_json = update_paste_apps_json(&existing_json, target_app_name);
-        let should_promote = move_to_top && pin_order.is_none();
-        if should_promote {
-            let max_other_unpinned: Option<i64> = tx
-                .query_row(
-                    "SELECT updated_at
-                     FROM clip_items
-                     WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1
-                     ORDER BY updated_at DESC
-                     LIMIT 1",
-                    params![id.0],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|err| {
-                    StorageError::Database(format!("record_paste_usage max unpinned: {err}"))
-                })?;
-            let promoted_at =
-                max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)));
-            tx.execute(
-                "UPDATE clip_items
-                 SET paste_count = paste_count + 1,
-                     last_pasted_at = ?1,
-                     paste_apps_json = ?2,
-                     updated_at = ?3
-                 WHERE id = ?4 AND lifecycle_state = 'active'",
-                params![now_ms, next_apps_json, promoted_at, id.0],
-            )
-            .map_err(|err| StorageError::Database(format!("record_paste_usage promote: {err}")))?;
-        } else {
-            tx.execute(
-                "UPDATE clip_items
-                 SET paste_count = paste_count + 1,
-                     last_pasted_at = ?1,
-                     paste_apps_json = ?2
-                 WHERE id = ?3 AND lifecycle_state = 'active'",
-                params![now_ms, next_apps_json, id.0],
-            )
-            .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
-        }
-        tx.commit()
-            .map_err(|err| StorageError::Database(format!("record_paste_usage commit: {err}")))?;
-        Ok(should_promote)
     }
 
     /// Updates an active item's searchable alias/note and appends a `Metadata` sync oplog entry.
@@ -1147,22 +1071,6 @@ fn attach_import_tags_tx(
         }
     }
     Ok(added)
-}
-
-fn update_paste_apps_json(existing_json: &str, target_app_name: Option<&str>) -> String {
-    let mut counts: HashMap<String, u32> = serde_json::from_str(existing_json).unwrap_or_default();
-    if let Some(app) = target_app_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let key = app.to_ascii_lowercase();
-        let entry = counts.entry(key).or_insert(0);
-        *entry = entry.saturating_add(1);
-    }
-    if counts.len() > MAX_TRACKED_PASTE_APPS {
-        let mut pairs: Vec<(String, u32)> = counts.into_iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs.truncate(MAX_TRACKED_PASTE_APPS);
-        counts = pairs.into_iter().collect();
-    }
-    serde_json::to_string(&counts).unwrap_or_else(|_| "{}".to_owned())
 }
 
 #[cfg(test)]

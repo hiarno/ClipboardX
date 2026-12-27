@@ -12,8 +12,9 @@ mod services;
 use common::TempDirGuard;
 use services::open_services;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use cbx_engine::{CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, ViewFilterState};
 use cbx_model::{
@@ -27,6 +28,96 @@ use proptest::prelude::any;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn paste_usage_returns_while_history_writes_are_locked() -> TestResult {
+    let dir = TempDirGuard::new("paste_usage_writer_lock")?;
+    let (history, vault) = open_services(dir.path())?;
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let mut engine = CoreEngine::with_options(
+        history,
+        vault,
+        AppConfig::default(),
+        64,
+        Some(Arc::new(move |revision| {
+            let _ = wake_tx.send(revision);
+        })),
+    )?;
+    let mut ingest = |plain: &str, captured_at_ms| {
+        engine.ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: plain.to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: None,
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms,
+        })
+    };
+    let selected = ingest("selected history item", 10_000)?.ok_or("missing selected item")?;
+    let newest = ingest("newer history item", 20_000)?.ok_or("missing newer item")?;
+    let actor = CoreEngineActor::spawn(engine)?;
+    assert_eq!(
+        actor.current_snapshot().clips.first().map(|clip| clip.id),
+        Some(newest)
+    );
+    let _ = wake_rx.try_iter().count();
+
+    // The separate connection holds an actual SQLite writer lock, as the daemon can while the
+    // panel is selecting an item. WAL still permits reading its payload.
+    let mut writer = rusqlite::Connection::open(dir.path().join("history.db"))?;
+    let writer_lock = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let batch = actor.load_write_batch(selected, false, None)?;
+    assert!(matches!(batch.primary, ClipboardPayload::Text { .. }));
+
+    let (submitted_tx, submitted_rx) = mpsc::channel();
+    let caller = actor.clone();
+    let submission = thread::spawn(move || {
+        let _ = submitted_tx.send(caller.enqueue_paste_usage(selected, None, true));
+    });
+    let submitted_while_locked = submitted_rx.recv_timeout(Duration::from_secs(1));
+    // Reads queued after the statistic must also finish before the writer is released.
+    let (read_tx, read_rx) = mpsc::channel();
+    let reader = actor.clone();
+    let read = thread::spawn(move || {
+        let result = reader.load_write_batch(newest, false, None);
+        let _ = read_tx.send(result);
+    });
+    let read_while_locked = read_rx.recv_timeout(Duration::from_secs(1));
+    writer_lock.rollback()?;
+    read.join().map_err(|_| "paste read panicked")?;
+    submission.join().map_err(|_| "paste submission panicked")?;
+    // Deferred statistics must be retried without an explicit barrier or another command.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let paste_count = loop {
+        let count: i64 = writer.query_row(
+            "SELECT paste_count FROM clip_items WHERE id = ?1",
+            [selected.0],
+            |row| row.get(0),
+        )?;
+        if count > 0 || std::time::Instant::now() >= deadline {
+            break count;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(paste_count, 1, "deferred paste must be recorded");
+    actor.sync_barrier()?;
+    let updated = actor.current_snapshot();
+    actor.shutdown();
+
+    assert!(
+        matches!(submitted_while_locked, Ok(Ok(()))),
+        "paste must advance while the history writer is locked: {submitted_while_locked:?}"
+    );
+    assert!(
+        matches!(read_while_locked, Ok(Ok(_))),
+        "next paste payload must load while the history writer is locked"
+    );
+    assert_eq!(updated.clips.first().map(|clip| clip.id), Some(selected));
+    assert_eq!(wake_rx.try_recv()?, updated.revision);
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 struct ModelEntry {

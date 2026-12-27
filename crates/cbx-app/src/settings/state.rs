@@ -170,7 +170,7 @@ impl AppearancePageState {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
     use std::rc::Rc;
 
@@ -180,6 +180,58 @@ mod tests {
     use super::*;
     use crate::runtime::AppRuntime;
     use crate::settings::SettingsView;
+
+    #[gpui_kit::test]
+    fn settings_close_callbacks_can_update_the_view_after_its_handler_returns(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = crate::headless_ui_tests::IsolatedTestDir::new("settings_close_callback");
+        let runtime = AppRuntime::new_for_headless_ui_test(dir.path()).expect("isolated runtime");
+        let calls = Rc::new(Cell::new(0));
+        let owner = Rc::new(RefCell::new(None::<gpui_kit::WeakEntity<SettingsView>>));
+        let callback_owner = Rc::clone(&owner);
+        let callback_calls = Rc::clone(&calls);
+        let close: super::super::CloseCallback = Rc::new(move |_, app| {
+            let view = callback_owner
+                .borrow()
+                .as_ref()
+                .expect("settings view")
+                .clone();
+            view.update(app, |_, cx| cx.notify())
+                .expect("update settings again");
+            callback_calls.set(callback_calls.get() + 1);
+        });
+        let rt = Rc::clone(&runtime);
+        let capture = Rc::clone(&owner);
+        let handle = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(rt, Rc::clone(&close), window, cx));
+            view.update(cx, |view, _| view.set_on_hide_window(close));
+            *capture.borrow_mut() = Some(view.downgrade());
+            cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let settings = owner.borrow().as_ref().expect("settings view").clone();
+        for (index, hide) in [true, false].into_iter().enumerate() {
+            vcx.update(|window, cx| {
+                settings
+                    .update(cx, |view, cx| {
+                        if hide {
+                            view.hide_settings_window(window, cx);
+                        } else {
+                            view.close_settings(window, cx);
+                        }
+                        assert_eq!(calls.get(), index);
+                    })
+                    .expect("dispatch settings close");
+            });
+            vcx.run_until_parked();
+            assert_eq!(calls.get(), index + 1);
+        }
+        runtime.shutdown_gracefully();
+        runtime.engine.shutdown();
+    }
 
     #[gpui_kit::test]
     fn counterexample_tab_switch_clears_color_error_tracks_all_inputs_and_lazy_loads_sync_secrets(

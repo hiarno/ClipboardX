@@ -5,11 +5,13 @@ mod actions;
 mod batch_actions;
 mod chrome;
 pub(crate) mod clean_transform_strip;
+mod clipboard_actions;
 pub(crate) mod color_picker;
 mod dialogs;
 mod drag_paste;
 pub(crate) mod group_popover;
 mod hover_guard;
+mod interactive_search;
 mod lan_drop_modal;
 mod list_view;
 pub(crate) mod overlays;
@@ -289,6 +291,8 @@ pub struct HistoryPanel {
     pub(super) search_query: String,
     pub(super) pending_search_query: Option<String>,
     pub(super) search_debounce_task: Option<Task<()>>,
+    search_in_flight: Option<interactive_search::InFlightSearch>,
+    deferred_search_action: Option<interactive_search::SearchAction>,
     pub(super) list_invalid_regex: Option<String>,
     pub(super) list_query_error: Option<String>,
     pub(super) fetch_limit: usize,
@@ -464,6 +468,8 @@ impl HistoryPanel {
             search_query: String::new(),
             pending_search_query: None,
             search_debounce_task: None,
+            search_in_flight: None,
+            deferred_search_action: None,
             list_invalid_regex: None,
             list_query_error: None,
             fetch_limit: INITIAL_FETCH_LIMIT,
@@ -546,6 +552,7 @@ impl HistoryPanel {
 
     /// Requests hiding the main panel while resetting any temporary window pin back to the brand icon.
     pub(super) fn request_hide_window(&mut self, cx: &mut Context<'_, Self>) {
+        self.deferred_search_action = None;
         if self.window_pinned || self.brand_pin_hovered {
             self.window_pinned = false;
             self.brand_pin_hovered = false;
@@ -661,6 +668,7 @@ impl HistoryPanel {
     /// Closes transient overlay popovers, clears multi-selection when the panel is unpinned, and
     /// zeroizes any revealed vault secret when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        self.deferred_search_action = None;
         let clear_batch = !self.window_pinned;
         let stopped_lan_drop = self.stop_lan_drop_server();
         let had = stopped_lan_drop

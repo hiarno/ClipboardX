@@ -7,7 +7,14 @@ pub type ScreenPoint = (i32, i32);
 /// Global physical screen rectangle `(left, top, right, bottom)` as a half-open box `[l, r) × [t, b)`.
 pub type ScreenRect = (i32, i32, i32, i32);
 
-/// Metadata describing the currently focused foreground desktop application.
+/// Identity of the foreground application, independent of its active window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveAppInfo {
+    pub app_name: Option<String>,
+    pub app_id: Option<String>,
+}
+
+/// Metadata describing the currently focused foreground desktop window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveWindowInfo {
     pub app_name: Option<String>,

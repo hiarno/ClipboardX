@@ -121,9 +121,12 @@ fn execute_daemon_command<F: FnOnce()>(
     command: DaemonCommand,
 ) -> Result<CommandPostAckEffect, String> {
     match command {
-        DaemonCommand::WriteClipboardBatch { batch } => {
+        DaemonCommand::WriteClipboardBatch {
+            batch,
+            expected_sequence,
+        } => {
             ctx.platform
-                .write_clipboard_batch(&batch)
+                .write_clipboard_batch_if_current(&batch, expected_sequence)
                 .map_err(|err| err.to_string())?;
             ctx.confidential_scrubber.disarm();
             Ok(CommandPostAckEffect::None)

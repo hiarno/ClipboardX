@@ -123,6 +123,26 @@ pub(crate) unsafe fn msg_ptr1_ptr(
     unsafe { f(obj, s, a1) }
 }
 
+pub(crate) unsafe fn msg_ptr2_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: *const c_void,
+    a2: *mut c_void,
+) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Casts `objc_msgSend` to the exact ABI for two pointer arguments and a pointer result.
+    let f: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> *mut c_void = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees the receiver, selector, and arguments match the signature.
+    unsafe { f(obj, s, a1, a2) }
+}
+
 pub(crate) unsafe fn msg_ptr1_usize(obj: *mut c_void, s: *mut c_void, a1: usize) -> *mut c_void {
     if obj.is_null() {
         return null_mut();
@@ -310,6 +330,17 @@ pub(crate) unsafe fn msg_f64_0(obj: *mut c_void, s: *mut c_void) -> f64 {
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` return `f64`.
     unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_void1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send taking an `NSTimeInterval` (`f64`).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept `NSTimeInterval` and return void.
+    unsafe { f(obj, s, a1) }
 }
 
 pub(crate) unsafe fn msg_bool0(obj: *mut c_void, s: *mut c_void) -> bool {

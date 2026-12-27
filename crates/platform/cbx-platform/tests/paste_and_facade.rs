@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    ActiveWindowInfo, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
-    ClipboardWriteBatch, DEFAULT_COLOR_PICKER_GRID_RADIUS, ForegroundWindowToken, HotkeyEventKind,
-    HoverPopupPlacement, NativeTrayLabels, PlatformCapabilities, PlatformError, RgbColor,
-    ScreenPixelGrid, ScreenPoint, ScreenRect, SimulatedKey, WindowResizeEdge,
+    ActiveAppInfo, ActiveWindowInfo, AppPasteFormatMode, AppPasteRule, ClipboardEventHandler,
+    ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, DEFAULT_COLOR_PICKER_GRID_RADIUS,
+    ForegroundWindowToken, HotkeyEventKind, HoverPopupPlacement, NativeTrayLabels,
+    PlatformCapabilities, PlatformError, RgbColor, ScreenPixelGrid, ScreenPoint, ScreenRect,
+    SimulatedKey, WindowResizeEdge,
 };
 use cbx_platform::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, DesktopBackend, DisplayBackend,
@@ -388,6 +389,42 @@ fn make_bundle(state: Arc<SharedMockState>) -> PlatformBundle {
         system: m,
         suppressor: SelfWriteSuppressor::new(),
     })
+}
+
+#[test]
+fn foreground_paste_metadata_uses_app_identity_without_querying_the_window() {
+    struct IdentityOnlyFocus;
+
+    impl WindowFocusBackend for IdentityOnlyFocus {
+        fn query_active_window_info(&self) -> ActiveWindowInfo {
+            panic!("paste routing queried window metadata")
+        }
+
+        fn query_active_app_info(&self) -> ActiveAppInfo {
+            ActiveAppInfo {
+                app_name: Some("Test Editor".to_owned()),
+                app_id: Some("dev.example.editor".to_owned()),
+            }
+        }
+    }
+
+    let mut bundle = make_bundle(SharedMockState::new(
+        PlatformCapabilities::macos_cocoa(true),
+        [],
+    ));
+    bundle.window_focus = Arc::new(IdentityOnlyFocus);
+    let mut rule = AppPasteRule::new("dev.example.editor");
+    rule.format_mode = AppPasteFormatMode::ForcePlainText;
+
+    assert_eq!(bundle.foreground_app_name().as_deref(), Some("Test Editor"));
+    assert_eq!(
+        bundle.resolve_foreground_app_paste_format(&[rule], None),
+        AppPasteFormatMode::ForcePlainText
+    );
+    assert_eq!(
+        bundle.clipboard_read_backoff_for_foreground(),
+        Duration::ZERO
+    );
 }
 
 fn fast_timing() -> PasteTiming {

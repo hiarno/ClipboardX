@@ -1,5 +1,5 @@
 use super::*;
-use cbx_model::HotkeyTriggerMode;
+use cbx_model::{ClipboardPayload, HotkeyTriggerMode};
 
 #[test]
 fn hotkey_trigger_syncs_after_external_focus_blur_hide() {
@@ -62,6 +62,52 @@ fn isolated_headless_runtime_bootstraps_and_publishes_empty_snapshot() {
         rt.engine.shutdown();
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn newer_copy_supersedes_a_delayed_image_paste() -> Result<(), Box<dyn std::error::Error>> {
+    let (dir, _cleanup) = crate::daemon::launch::smoke_dir(None, "cbx_paste_guard_test");
+    let runtime = AppRuntime::new_for_headless_ui_test(dir)?;
+    let platform = &runtime.platform;
+    let original = ClipboardPayload::Text {
+        plain: "original".to_owned(),
+    };
+    let newer = ClipboardPayload::Text {
+        plain: "newer".to_owned(),
+    };
+    platform.write_clipboard(&original)?;
+    let sequence = platform.clipboard.sequence_number();
+    assert!(sequence.is_some());
+    let request = runtime.invalidate_history_paste();
+    let image = cbx_model::ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+        png_bytes: vec![1, 2, 3],
+        width: 1,
+        height: 1,
+    });
+
+    runtime.write_clipboard_payload_checked(&newer)?;
+    let is_current = || runtime.history_paste_gen.load(Ordering::Acquire) == request;
+    assert!(
+        !runtime
+            .host
+            .write_clipboard_batch_if_current(&image, sequence, &is_current)?
+    );
+    assert!(
+        platform
+            .write_clipboard_batch_if_current(&image, sequence)
+            .is_err()
+    );
+    assert_eq!(platform.read_clipboard_snapshot()?, Some(newer));
+
+    let sequence = platform.clipboard.sequence_number();
+    assert!(
+        runtime
+            .host
+            .write_clipboard_batch_if_current(&image, sequence, &|| true)?
+    );
+    assert_eq!(platform.read_clipboard_snapshot()?, Some(image.primary));
+    runtime.engine.shutdown();
+    Ok(())
 }
 
 #[test]

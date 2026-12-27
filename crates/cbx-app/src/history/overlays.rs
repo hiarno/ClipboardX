@@ -48,9 +48,13 @@ pub(crate) enum ContextMenuItemStyle {
 pub(crate) enum ContextMenuAction {
     ClipPaste {
         id: ClipItemId,
+        kind: ClipKind,
         plain: bool,
     },
-    ClipCopyOnly(ClipItemId),
+    ClipCopyOnly {
+        id: ClipItemId,
+        kind: ClipKind,
+    },
     ClipCopyFilePaths(ClipItemId),
     OpenTextCleanSubmenu,
     ClipCleanTransform {
@@ -531,7 +535,11 @@ pub(crate) fn build_context_menu_with_source(
                 Some(action_badge(ShortcutAction::PasteOrAutofill)),
                 false,
                 ContextMenuItemStyle::PrimaryDefault,
-                ContextMenuAction::ClipPaste { id, plain: false },
+                ContextMenuAction::ClipPaste {
+                    id,
+                    kind: summary.kind,
+                    plain: false,
+                },
             ))));
             if supports_text_clean {
                 sections.push(ContextMenuSection::Item(Box::new(
@@ -540,7 +548,11 @@ pub(crate) fn build_context_menu_with_source(
                         ContextMenuIcon::App(AppIcon::Text),
                         crate::t!("context_menu.paste_plain").to_string(),
                         Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
-                        ContextMenuAction::ClipPaste { id, plain: true },
+                        ContextMenuAction::ClipPaste {
+                            id,
+                            kind: summary.kind,
+                            plain: true,
+                        },
                     ),
                 )));
             }
@@ -550,7 +562,10 @@ pub(crate) fn build_context_menu_with_source(
                     ContextMenuIcon::App(AppIcon::Copy),
                     crate::t!("context_menu.copy_only").to_string(),
                     Some(action_badge(ShortcutAction::CopyOnly)),
-                    ContextMenuAction::ClipCopyOnly(id),
+                    ContextMenuAction::ClipCopyOnly {
+                        id,
+                        kind: summary.kind,
+                    },
                 ),
             )));
             if summary.kind == ClipKind::Files {

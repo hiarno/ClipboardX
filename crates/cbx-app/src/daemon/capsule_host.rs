@@ -4,6 +4,7 @@
 //! liquid-glass floating edge capsule whenever the ephemeral GPUI UI worker is exited, reusing
 //! `cbx-shell-fsm` magnetic edge snapping and fullscreen visibility policies.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
@@ -16,6 +17,8 @@ use cbx_shell_fsm::{
     CapsulePlacement, DragVelocityTracker, MouseHoldOutcome, MouseHoldTriggerFsm, ScreenRect,
     compute_capsule_snap_after_drag_with_velocity, compute_resting_capsule_bounds,
 };
+
+use crate::host::fullscreen_probe::FullscreenCapsuleProbe;
 
 const FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_millis(450);
 const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 10.0;
@@ -160,7 +163,7 @@ pub(crate) struct NativeCapsuleHost {
     paused: bool,
     dragging: bool,
     drag_velocity: DragVelocityTracker,
-    last_fullscreen_check: Instant,
+    fullscreen_probe: FullscreenCapsuleProbe,
     mouse_hold_fsm: MouseHoldTriggerFsm,
     mouse_hold_epoch: Instant,
 }
@@ -184,6 +187,9 @@ impl NativeCapsuleHost {
             None
         };
 
+        let mut fullscreen_probe = FullscreenCapsuleProbe::new(FULLSCREEN_POLL_INTERVAL);
+        let desktop = Arc::clone(&platform.desktop);
+        fullscreen_probe.set_wakeup(Arc::new(move || desktop.wake_resident_daemon_event_pump()));
         let mut host = Self {
             controller,
             placement: CapsulePlacement::default(),
@@ -195,9 +201,7 @@ impl NativeCapsuleHost {
             paused: false,
             dragging: false,
             drag_velocity: DragVelocityTracker::new(),
-            last_fullscreen_check: Instant::now()
-                .checked_sub(FULLSCREEN_POLL_INTERVAL)
-                .unwrap_or_else(Instant::now),
+            fullscreen_probe,
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             mouse_hold_epoch: Instant::now(),
         };
@@ -271,6 +275,7 @@ impl NativeCapsuleHost {
         caps: &PlatformCapabilities,
     ) {
         if self.worker_panel_active != active {
+            self.fullscreen_probe.invalidate();
             self.worker_panel_active = active;
             self.sync_visuals(platform, cfg, caps);
         }
@@ -326,6 +331,7 @@ impl NativeCapsuleHost {
                 );
             }
         }
+        self.fullscreen_probe.invalidate();
         self.worker_panel_active = !show_native_capsule;
         self.sync_visuals(platform, cfg, caps);
         Ok(())
@@ -337,6 +343,9 @@ impl NativeCapsuleHost {
         cfg: &AppConfig,
         caps: &PlatformCapabilities,
     ) {
+        if self.worker_panel_active {
+            self.fullscreen_probe.invalidate();
+        }
         self.worker_panel_active = false;
         self.sync_visuals(platform, cfg, caps);
     }
@@ -373,6 +382,12 @@ impl NativeCapsuleHost {
         cfg: &AppConfig,
         caps: &PlatformCapabilities,
     ) {
+        self.fullscreen_probe.invalidate();
+        if !cfg.portable.hide_capsule_in_fullscreen
+            || cfg.effective_blur_behavior(caps) != WindowBlurBehavior::DockRightCapsule
+        {
+            self.hidden_for_fullscreen = false;
+        }
         self.sync_visuals(platform, cfg, caps);
     }
 
@@ -395,18 +410,17 @@ impl NativeCapsuleHost {
         let now = Instant::now();
 
         // Fullscreen hide/show synchronization while the native capsule is in charge.
-        if !self.worker_panel_active
+        let probe_enabled = !self.worker_panel_active
             && self.controller.is_some()
-            && now.saturating_duration_since(self.last_fullscreen_check) >= FULLSCREEN_POLL_INTERVAL
+            && cfg.portable.hide_capsule_in_fullscreen
+            && cfg.effective_blur_behavior(caps) == WindowBlurBehavior::DockRightCapsule;
+        if let Some(should_hide) =
+            self.fullscreen_probe
+                .poll(now, probe_enabled, platform.window_focus.as_ref())
+            && should_hide != self.hidden_for_fullscreen
         {
-            self.last_fullscreen_check = now;
-            let should_hide = cfg.portable.hide_capsule_in_fullscreen
-                && cfg.effective_blur_behavior(caps) == WindowBlurBehavior::DockRightCapsule
-                && platform.window_focus.is_fullscreen_app_active();
-            if should_hide != self.hidden_for_fullscreen {
-                self.hidden_for_fullscreen = should_hide;
-                self.sync_visuals(platform, cfg, caps);
-            }
+            self.hidden_for_fullscreen = should_hide;
+            self.sync_visuals(platform, cfg, caps);
         }
 
         // Poll mouse-hold summon trigger while the UI worker is exited.
@@ -731,7 +745,7 @@ mod tests {
             paused: false,
             dragging: false,
             drag_velocity: DragVelocityTracker::new(),
-            last_fullscreen_check: Instant::now(),
+            fullscreen_probe: FullscreenCapsuleProbe::new(FULLSCREEN_POLL_INTERVAL),
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             mouse_hold_epoch: Instant::now(),
         };

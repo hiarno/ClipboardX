@@ -49,6 +49,7 @@ use cbx_ui_primitives::{
 use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOptions, px, size};
 
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
+use crate::host::fullscreen_probe::FullscreenCapsuleProbe;
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, effective_blur_behavior,
@@ -182,7 +183,7 @@ pub struct ShellController {
     pub(super) tray_retry: TrayRetryState,
     pub(super) last_tray_ignore_next_armed: bool,
     pub(super) capsule_hidden_for_fullscreen: bool,
-    pub(super) last_fullscreen_check_at: Option<Instant>,
+    fullscreen_probe: FullscreenCapsuleProbe,
     pub(super) last_applied_topmost: Option<bool>,
     pub(super) window_bounds_gen: Rc<Cell<u64>>,
     pub(super) window_focus_gen: Rc<Cell<u64>>,
@@ -299,7 +300,7 @@ impl ShellController {
             tray_retry: TrayRetryState::new(),
             last_tray_ignore_next_armed: false,
             capsule_hidden_for_fullscreen: false,
-            last_fullscreen_check_at: None,
+            fullscreen_probe: FullscreenCapsuleProbe::new(Duration::from_millis(500)),
             last_applied_topmost: None,
             window_bounds_gen: Rc::new(Cell::new(0)),
             window_focus_gen: Rc::new(Cell::new(0)),
@@ -334,12 +335,15 @@ impl ShellController {
 
         let (ext_wake_tx, ext_wake_rx) = crossbeam_channel::bounded::<()>(1);
         let bg_signal = ext_wake_tx.clone();
-        // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, worker IPC)
-        // must drain queued events promptly without resetting `quiet_idle_since`; only explicit
-        // user interactions emit `ShellAction::WakeStandby`.
-        runtime_for_wake.set_ui_wakeup(Arc::new(move || {
+        // Background work wakes the UI without resetting user idle time.
+        let ui_wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = bg_signal.try_send(());
-        }));
+        });
+        controller
+            .borrow_mut()
+            .fullscreen_probe
+            .set_wakeup(Arc::clone(&ui_wakeup));
+        runtime_for_wake.set_ui_wakeup(ui_wakeup);
         let passive_wake_tx = controller.borrow().action_tx.clone();
         let passive_signal = ext_wake_tx;
         runtime_for_wake

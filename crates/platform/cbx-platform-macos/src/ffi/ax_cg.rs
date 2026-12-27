@@ -642,16 +642,14 @@ pub(crate) fn is_macos_qwerty_command_layout(input_source_id: &str) -> bool {
     lower.contains("qwertycmd") || lower.contains("dvorak-qwerty")
 }
 
-fn query_paste_v_keycode_on_main_thread() -> u16 {
+fn query_paste_v_keycode_on_main_thread() -> Option<u16> {
     ensure_input_source_change_observer();
     // SAFETY: Executes strictly on the macOS main thread as required by Carbon Text Input Services;
     // `TISCopyCurrentKeyboardLayoutInputSource` returns an owned `TISInputSourceRef` released via
     // `CfGuard`, and `TISGetInputSourceProperty` follows the Get Rule.
     unsafe {
         let source_raw = TISCopyCurrentKeyboardLayoutInputSource();
-        let Some(source) = CfGuard::from_owned(source_raw) else {
-            return MACOS_VK_ANSI_V;
-        };
+        let source = CfGuard::from_owned(source_raw)?;
 
         let id_key = kTISPropertyInputSourceID;
         if !id_key.is_null() {
@@ -659,21 +657,21 @@ fn query_paste_v_keycode_on_main_thread() -> u16 {
             if let Some(id_str) = cfstring_to_rust(id_cf)
                 && is_macos_qwerty_command_layout(&id_str)
             {
-                return MACOS_VK_ANSI_V;
+                return Some(MACOS_VK_ANSI_V);
             }
         }
 
         let layout_key = kTISPropertyUnicodeKeyLayoutData;
         if layout_key.is_null() {
-            return MACOS_VK_ANSI_V;
+            return None;
         }
         let layout_data = TISGetInputSourceProperty(source.as_ptr(), layout_key);
         if layout_data.is_null() {
-            return MACOS_VK_ANSI_V;
+            return None;
         }
         let layout_ptr = CFDataGetBytePtr(layout_data).cast::<c_void>();
         if layout_ptr.is_null() {
-            return MACOS_VK_ANSI_V;
+            return None;
         }
 
         let kbd_type = u32::from(LMGetKbdType());
@@ -697,10 +695,37 @@ fn query_paste_v_keycode_on_main_thread() -> u16 {
                 && actual_len == 1
                 && (chars[0] == u16::from(b'v') || chars[0] == u16::from(b'V'))
             {
-                return vk;
+                return Some(vk);
             }
         }
-        MACOS_VK_ANSI_V
+        Some(MACOS_VK_ANSI_V)
+    }
+}
+
+fn paste_v_keycode_or_resolve(cache: &AtomicU16, resolve: impl FnOnce() -> u16) -> u16 {
+    let cached = cache.load(Ordering::Acquire);
+    if cached != KEYCODE_CACHE_UNSET {
+        cached
+    } else {
+        resolve()
+    }
+}
+
+fn populate_paste_v_keycode_cache(cache: &AtomicU16, query: impl FnOnce() -> Option<u16>) -> u16 {
+    paste_v_keycode_or_resolve(cache, || {
+        // A layout that is unavailable at startup should be retried at paste time.
+        let Some(resolved) = query() else {
+            return MACOS_VK_ANSI_V;
+        };
+        cache.store(resolved, Ordering::Release);
+        resolved
+    })
+}
+
+/// Loads the keyboard layout while startup is already on the AppKit main thread.
+pub(crate) fn preload_paste_v_keycode() {
+    if appkit::is_main_thread() {
+        resolve_paste_v_keycode();
     }
 }
 
@@ -708,13 +733,15 @@ fn query_paste_v_keycode_on_main_thread() -> u16 {
 /// Dvorak, Colemak, AZERTY, and `Dvorak - QWERTY ⌘`), caching the result atomically and
 /// invalidating automatically on input-source changes.
 pub(crate) fn resolve_paste_v_keycode() -> u16 {
-    let cached = CACHED_PASTE_V_KEYCODE.load(Ordering::Acquire);
-    if cached != KEYCODE_CACHE_UNSET {
-        return cached;
-    }
-    let resolved = appkit::run_on_main_thread_sync(query_paste_v_keycode_on_main_thread);
-    CACHED_PASTE_V_KEYCODE.store(resolved, Ordering::Release);
-    resolved
+    paste_v_keycode_or_resolve(&CACHED_PASTE_V_KEYCODE, || {
+        // Publish on the main thread so a delayed paste worker cannot overwrite a layout change.
+        appkit::run_on_main_thread_sync(|| {
+            populate_paste_v_keycode_cache(
+                &CACHED_PASTE_V_KEYCODE,
+                query_paste_v_keycode_on_main_thread,
+            )
+        })
+    })
 }
 
 pub(crate) fn post_key_event(
@@ -767,7 +794,48 @@ pub(crate) fn post_key_event(
 
 #[cfg(test)]
 mod tests {
-    use super::is_macos_qwerty_command_layout;
+    use super::*;
+
+    #[test]
+    fn first_paste_reuses_preloaded_keycode_until_the_layout_changes() {
+        let cache = AtomicU16::new(KEYCODE_CACHE_UNSET);
+        assert_eq!(populate_paste_v_keycode_cache(&cache, || Some(9)), 9);
+        assert_eq!(paste_v_keycode_or_resolve(&cache, || 42), 9);
+
+        cache.store(KEYCODE_CACHE_UNSET, Ordering::Release);
+        let refreshed = paste_v_keycode_or_resolve(&cache, || {
+            populate_paste_v_keycode_cache(&cache, || Some(42))
+        });
+        assert_eq!(refreshed, 42);
+        assert_eq!(paste_v_keycode_or_resolve(&cache, || 9), 42);
+    }
+
+    #[test]
+    fn unavailable_layout_at_startup_is_retried_when_pasting() {
+        let cache = AtomicU16::new(KEYCODE_CACHE_UNSET);
+        assert_eq!(
+            populate_paste_v_keycode_cache(&cache, || None),
+            MACOS_VK_ANSI_V
+        );
+        let resolved = paste_v_keycode_or_resolve(&cache, || {
+            populate_paste_v_keycode_cache(&cache, || Some(42))
+        });
+        assert_eq!(resolved, 42);
+    }
+
+    #[test]
+    fn paste_worker_does_not_recache_after_a_layout_change() {
+        let cache = AtomicU16::new(KEYCODE_CACHE_UNSET);
+        let resolved = paste_v_keycode_or_resolve(&cache, || {
+            let keycode = populate_paste_v_keycode_cache(&cache, || Some(9));
+            // A main-thread notification arrives before dispatch returns to the paste worker.
+            cache.store(KEYCODE_CACHE_UNSET, Ordering::Release);
+            keycode
+        });
+
+        assert_eq!(resolved, 9);
+        assert_eq!(cache.load(Ordering::Acquire), KEYCODE_CACHE_UNSET);
+    }
 
     #[test]
     fn counterexample_dvorak_qwerty_cmd_keeps_ansi_v_while_pure_dvorak_maps_dynamically() {

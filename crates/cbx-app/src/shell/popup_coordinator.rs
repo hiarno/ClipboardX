@@ -50,9 +50,6 @@ use crate::shell::{
 };
 use crate::t;
 
-/// Minimum interval between `is_fullscreen_app_active()` probes to keep standby polling cheap.
-const FULLSCREEN_CHECK_INTERVAL_MS: u64 = 500;
-
 impl ShellController {
     /// Reconciles `cfg.show_tray_icon` and runs bounded exponential-backoff recovery when startup
     /// tray registration failed while the OS desktop notification area was still initializing.
@@ -105,31 +102,15 @@ impl ShellController {
                 .is_some_and(|(_, view)| view.read(cx).is_quiet_capsule_idle());
 
         let effective_blur = crate::platform_bridge::effective_blur_behavior(cfg);
-        if !self.capsule_hidden_for_fullscreen
-            && (!cfg.portable.hide_capsule_in_fullscreen
-                || effective_blur != WindowBlurBehavior::DockRightCapsule
-                || !is_capsule_idle)
-        {
-            return;
-        }
-
-        if self.last_fullscreen_check_at.is_some_and(|last| {
-            now.saturating_duration_since(last)
-                < Duration::from_millis(FULLSCREEN_CHECK_INTERVAL_MS)
-        }) {
-            return;
-        }
-        self.last_fullscreen_check_at = Some(now);
-
-        let fullscreen_active = if cfg.portable.hide_capsule_in_fullscreen
+        let probe_enabled = cfg.portable.hide_capsule_in_fullscreen
             && effective_blur == WindowBlurBehavior::DockRightCapsule
-        {
-            self.runtime
-                .platform
-                .window_focus
-                .is_fullscreen_app_active()
-        } else {
-            false
+            && (is_capsule_idle || self.capsule_hidden_for_fullscreen);
+        let Some(fullscreen_active) = self.fullscreen_probe.poll(
+            now,
+            probe_enabled,
+            self.runtime.platform.window_focus.as_ref(),
+        ) else {
+            return;
         };
 
         match evaluate_fullscreen_capsule_action(

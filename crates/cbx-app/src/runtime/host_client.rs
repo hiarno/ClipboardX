@@ -37,7 +37,18 @@ pub(crate) trait HostClient: Send + Sync {
     fn signal_ready(&self);
 
     /// Writes a multi-format clipboard batch atomically with self-write loop suppression.
-    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError>;
+    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        self.write_clipboard_batch_if_current(batch, None, &|| true)
+            .map(|_| ())
+    }
+
+    /// Commits a delayed batch if the UI request and observed clipboard owner are still current.
+    fn write_clipboard_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        expected_sequence: Option<u64>,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<bool, PlatformError>;
 
     /// Writes a single canonical clipboard payload with self-write loop suppression.
     fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
@@ -144,8 +155,18 @@ impl HostClient for DirectHostClient {
 
     fn signal_ready(&self) {}
 
-    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-        self.platform.write_clipboard_batch(batch)
+    fn write_clipboard_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        expected_sequence: Option<u64>,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<bool, PlatformError> {
+        if !is_current() {
+            return Ok(false);
+        }
+        self.platform
+            .write_clipboard_batch_if_current(batch, expected_sequence)?;
+        Ok(true)
     }
 
     fn write_clipboard_payload_if_current(
@@ -321,8 +342,14 @@ impl HostClient for PipeRpcHostClient {
         self.ipc.send_ready();
     }
 
-    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-        self.ipc.write_clipboard_batch(batch)
+    fn write_clipboard_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        expected_sequence: Option<u64>,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<bool, PlatformError> {
+        self.ipc
+            .write_clipboard_batch_if_current(batch, expected_sequence, is_current)
     }
 
     fn write_clipboard_payload_if_current(

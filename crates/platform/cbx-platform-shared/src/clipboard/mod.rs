@@ -84,6 +84,11 @@ pub const SEQUENCE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 pub const FALLBACK_FINGERPRINT_TTL: Duration = Duration::from_millis(900);
 pub const DELAY_SAVING_BACKOFF_MS: u64 = 100;
 
+/// Gives the target application time to read the clipboard after native paste dispatch.
+pub fn wait_for_paste_clipboard_read() {
+    thread::sleep(Duration::from_millis(150));
+}
+
 /// Callback injected by the platform bundle to inspect the currently focused desktop window
 /// during clipboard capture without introducing lateral contract dependencies.
 pub type ForegroundWindowProbe = Arc<dyn Fn() -> ActiveWindowInfo + Send + Sync>;
@@ -183,9 +188,7 @@ pub trait ClipboardBackend: Send + Sync {
         if let Some(expected) = expected_sequence
             && self.sequence_number() != Some(expected)
         {
-            return Err(PlatformError::Clipboard(
-                "clipboard changed while preparing the screenshot".to_owned(),
-            ));
+            return Err(PlatformError::ClipboardChanged);
         }
         self.write_payload(payload, suppressor)
     }
@@ -218,6 +221,21 @@ pub trait ClipboardBackend: Send + Sync {
         result
     }
 
+    /// Checks the clipboard owner before writing an asynchronously prepared batch.
+    fn write_batch_if_current(
+        &self,
+        batch: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+        expected_sequence: Option<u64>,
+    ) -> Result<(), PlatformError> {
+        if let Some(expected) = expected_sequence
+            && self.sequence_number() != Some(expected)
+        {
+            return Err(PlatformError::ClipboardChanged);
+        }
+        self.write_batch(batch, suppressor)
+    }
+
     /// Clears the OS clipboard while recording exact self-write suppression tokens.
     fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError>;
 
@@ -247,8 +265,22 @@ where
 pub fn retry_clipboard_op_with<T, E, F, S>(
     max_attempts: usize,
     delay: Duration,
+    op: F,
+    sleep_fn: S,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    S: FnMut(Duration),
+{
+    retry_clipboard_op_while(max_attempts, delay, op, sleep_fn, |_| true)
+}
+
+fn retry_clipboard_op_while<T, E, F, S>(
+    max_attempts: usize,
+    delay: Duration,
     mut op: F,
     mut sleep_fn: S,
+    retryable: impl Fn(&E) -> bool,
 ) -> Result<T, E>
 where
     F: FnMut() -> Result<T, E>,
@@ -261,7 +293,7 @@ where
             Ok(val) => return Ok(val),
             Err(err) => {
                 attempt += 1;
-                if attempt >= attempts {
+                if attempt >= attempts || !retryable(&err) {
                     return Err(err);
                 }
                 sleep_fn(delay);
@@ -661,7 +693,13 @@ where
         None
     };
 
-    let result = retry_clipboard_op(&mut write_once);
+    let result = retry_clipboard_op_while(
+        CLIPBOARD_LOCK_MAX_ATTEMPTS,
+        CLIPBOARD_LOCK_RETRY_DELAY,
+        &mut write_once,
+        thread::sleep,
+        |err| !matches!(err, PlatformError::ClipboardChanged),
+    );
 
     if result.is_ok() {
         if pre_seq.is_some() {
@@ -1099,6 +1137,20 @@ mod tests {
         let suppressor = SelfWriteSuppressor::default();
         let backend = SequenceLessX11Mock;
 
+        let mut stale_attempts = 0;
+        assert_eq!(
+            execute_suppressed_write_batch(
+                &backend,
+                &batch,
+                &SelfWriteSuppressor::default(),
+                || {
+                    stale_attempts += 1;
+                    Err(PlatformError::ClipboardChanged)
+                },
+            ),
+            Err(PlatformError::ClipboardChanged)
+        );
+        assert_eq!(stale_attempts, 1);
         assert!(execute_suppressed_write_batch(&backend, &batch, &suppressor, || Ok(())).is_ok());
 
         // Simulate X11 watcher reading back both `image/png` and `text/uri-list` while `xterm` is

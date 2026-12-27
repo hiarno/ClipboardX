@@ -67,6 +67,9 @@ pub enum PlatformError {
     #[error("clipboard operation failed: {0}")]
     Clipboard(String),
 
+    #[error("clipboard changed before the delayed write")]
+    ClipboardChanged,
+
     #[error("global hotkey registration failed: {0}")]
     Hotkey(String),
 

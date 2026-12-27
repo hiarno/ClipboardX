@@ -73,6 +73,7 @@ mimalloc = { version = "0.1", default-features = false }
 winresource = "0.1"
 rusqlite = { version = "0.43.0", default-features = false, features = [
     "cache",
+    "hooks",
     "libsqlite3-sys",
     "in_gecko",
     "serde_json",

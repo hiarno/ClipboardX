@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 
 use cbx_model::{
     AppConfig, NativeWindowHandle, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge,
-    WindowRole, wayland_window_app_id,
+    WindowRole, WindowShortcut, resolve_command_window_shortcut, wayland_window_app_id,
 };
 pub use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{
@@ -21,7 +21,7 @@ use cbx_shell_fsm::{
 };
 use cbx_ui_primitives::{BorderlessWindowRoot, ui_weight_bold_for};
 use gpui_kit::{
-    AnyView, App, AppContext, Corners, Entity, FontWeight, ResizeEdge, Window,
+    AnyView, App, AppContext, Corners, Entity, FontWeight, Keystroke, ResizeEdge, Window,
     WindowBackgroundAppearance, WindowDecorations, WindowKind, WindowOptions, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -239,6 +239,15 @@ pub fn capture_protection_supported() -> bool {
 /// Returns whether the platform's primary shortcut modifier key is Command (`Cmd`).
 pub fn primary_modifier_is_command() -> bool {
     static_capabilities().primary_modifier_is_command
+}
+
+pub(crate) fn command_window_shortcut(keystroke: &Keystroke) -> Option<WindowShortcut> {
+    let mods = keystroke.modifiers;
+    resolve_command_window_shortcut(
+        keystroke.key.as_str(),
+        mods.platform && primary_modifier_is_command(),
+        mods.control || mods.alt || mods.shift || mods.function,
+    )
 }
 
 /// Returns the platform primary shortcut modifier label (`"Cmd"` or `"Ctrl"`).

@@ -4,7 +4,7 @@
 
 活动记录的置顶序号从 1 连续递增。相同输入顺序下，移动只改变源和目标之间的序号，其他记录相对顺序保持；空位移（目标槽位等于原槽位）直接返回且不产生额外写盘或 `sync_oplog` 记录。单删和批删复用同一路径。[本地写入](../../crates/cbx-storage/src/history_maintenance.rs) 与 [逐条远端写入](../../crates/cbx-storage/src/history_sync.rs) 在事务中使用 `shift_pin_neighbors`。冲突合并也须释放被替代项的槽位。这个契约没有假设并发多端编辑会收敛。
 
-[迁移](../../crates/cbx-storage/src/migrations.rs) 通过 `compact_pin_orders` 按旧序号和 ID 压实重复、稀疏和极大序号，并幂等维护带前导 `lifecycle_state` 的覆盖部分索引 `idx_items_pin_order` 与 `idx_items_unpinned_updated`（不依赖硬 `INDEXED BY` 提示），分别支持置顶列表/重排与 [record_paste_usage](../../crates/cbx-storage/src/history_repo.rs) 提升时间戳的 O(1) 短路查询，代价是索引空间和写入维护。
+[迁移](../../crates/cbx-storage/src/migrations.rs) 通过 `compact_pin_orders` 按旧序号和 ID 压实重复、稀疏和极大序号，并幂等维护带前导 `lifecycle_state` 的覆盖部分索引 `idx_items_pin_order` 与 `idx_items_unpinned_updated`（不依赖硬 `INDEXED BY` 提示），分别支持置顶列表/重排与 [record_paste_usage](../../crates/cbx-storage/src/history_paste_usage.rs) 提升时间戳的 O(1) 短路查询，代价是索引空间和写入维护。
 
 [性质与回归](../../crates/cbx-storage/tests/historical_bug_properties.rs) 使用独立向量核对操作序列、双向移动、旧库和哈希冲突。手工基准用 5 万条记录和 1024 条置顶，分别报告每组 32 次操作的均值。
 
@@ -30,11 +30,29 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 [冷热差分测试](../../crates/cbx-engine/tests/invariants_formal.rs) 比较查询结果，并用 246 条记录验证窗口两端的子序列命中。测试范围不保证任意长词或混合直接与模糊命中时的全局等价。
 
+[历史面板搜索](../../crates/cbx-app/src/history/interactive_search.rs) 异步等待引擎发布当前查询的快照。新输入使旧请求失效，冷库查询使用 SQLite 进度处理器中断过期扫描。查询期间的键盘粘贴仅在匹配最新筛选、前台应用和分页大小的快照返回后执行。
+
 ## 启动、双进程 IPC 与重启
 
 [cli_options](../../crates/cbx-engine/src/paths.rs) 由声明式 [ALL_CLI_OPTION_SPECS](../../crates/cbx-model/src/cli_spec.rs) 驱动，跳过可执行文件名，独立的 `--data-dir`、`--open-settings`、`--paste-slot` 与 `--start-macos-update` 各绑定下一词，即使该词以连字符开头；未绑定的 `--` 与内部更新器命令 `--install-macos-update` 结束后续选项解析。目录采用最后一个非空覆盖值。[模式识别](../../crates/cbx-app/src/daemon/mod.rs) 与 [重启参数构造](../../crates/cbx-app/src/daemon/launch.rs) 共用该规则，两个可执行入口复用启动流程。
 
-双进程 stdio 管道在 [ipc.rs](../../crates/cbx-app/src/daemon/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 128 MiB`，退出前零化缓冲），过滤图形/输入法驱动向 `stdout` 混入的任意非 UTF-8 字节而不切断管道。剪贴板图片与原生格式的二进制字段在 IPC 中采用 Base64，发送方在写入管道前拒绝超限帧。截图复制收到剪贴板写入回执后恢复焦点，写入前检查剪贴板变更计数。取消截图会使待处理的置顶结果失效。原地替换二进制或 Linux AppImage 的自更新统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，由宿主在依次释放 `startup_guard`（`update-session.lock`）、`log_guard` 与 `instance_guard`（单实例锁）后，经 `relaunch_if_requested` 剥离 `.cbx-prev` 备份后缀并恢复 Clean-Room 宿主动态库环境再拉起继任进程。
+双进程 stdio 管道在 [ipc.rs](../../crates/cbx-app/src/daemon/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 128 MiB`，退出前零化缓冲），过滤图形/输入法驱动向 `stdout` 混入的任意非 UTF-8 字节而不切断管道。零化后只保留容量不超过 64 KiB 的缓冲区。剪贴板图片与原生格式的二进制字段在 IPC 中采用 Base64，发送方在写入管道前拒绝超限帧。截图复制收到剪贴板写入回执后恢复焦点，写入前检查剪贴板变更计数。取消截图会使待处理的置顶结果失效。原地替换二进制或 Linux AppImage 的自更新统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，由宿主在依次释放 `startup_guard`（`update-session.lock`）、`log_guard` 与 `instance_guard`（单实例锁）后，经 `relaunch_if_requested` 剥离 `.cbx-prev` 备份后缀并恢复 Clean-Room 宿主动态库环境再拉起继任进程。
+
+## 历史面板自动粘贴
+
+剪贴板写入成功后，[CoreEngineActor](../../crates/cbx-engine/src/actor.rs) 异步记录条目使用次数，并按配置将未置顶条目移到未置顶历史的顶部。SQLite 已有写者时，统计按原顺序延后重试，引擎继续处理后续的粘贴读取与界面请求。统计完成后发布历史快照，界面收到快照更新后刷新排序。
+
+[历史图片操作](../../crates/cbx-app/src/history/clipboard_actions.rs) 共用后台路径，从列表、右键菜单、预览和键盘入口执行载入、图片暂存与剪贴板写入。后续复制、粘贴或关窗使前一请求失效。IPC 发送端在编码完成并取得写锁后复查请求状态，持有系统剪贴板的宿主在写入前检查起始变更计数。界面收到当前请求的成功回执后，按操作提供复制反馈、收起面板或派发自动粘贴。
+
+[快捷槽位直贴](../../crates/cbx-app/src/host/quick_paste.rs) 在触发时选定条目 ID，将内容读取、图片暂存、写入剪贴板和模拟粘贴提交为同一个串行任务。发送按键后，后台执行器留出供目标应用读取剪贴板的时间，再处理后续槽位任务。仅复制和缺少自动粘贴权限时，调用方仍同步取得剪贴板写入结果。
+
+macOS 的 [窗口快捷键](../../crates/cbx-model/src/shortcuts.rs) 由历史、设置和贴图共用。`⌘W` 关闭当前窗口，`⌘,` 打开设置。输入法组合与快捷键录制优先处理键盘事件，精简历史面板顶栏提供关闭按钮。[设置](../../crates/cbx-app/src/settings/mod.rs)在关闭回调派发前清除敏感输入，回调等待当前视图更新结束。
+
+macOS [守护进程](../../crates/cbx-app/src/daemon/host.rs) 在有待处理事件时对 AppKit 执行一次非等待轮询。托盘和热键唤出请求直接派发。[前台应用身份](../../crates/platform/cbx-platform-macos/src/focus.rs)从 NSWorkspace 读取，胶囊的全屏查询在 [后台探测器](../../crates/cbx-app/src/host/fullscreen_probe.rs) 中执行，结果仅在前台目标和胶囊状态仍匹配时使用。
+
+macOS [音频后端](../../crates/platform/cbx-platform-macos/src/ffi/audio.rs) 通过独立串行队列初始化并播放复制和粘贴提示音。音频输出初始化不会占用界面线程或暂停面板动画。
+
+macOS [原生输入后端](../../crates/platform/cbx-platform-macos/src/input.rs) 在注册全局热键时预读当前键盘布局的粘贴键码。启动时布局不可用或输入源发生变化时，下次粘贴会在主线程重新解析并发布结果。
 
 ## 顺序粘贴队列
 
@@ -51,6 +69,8 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 [停靠](../../crates/cbx-shell-fsm/src/dock_geometry.rs) 和 [弹窗](../../crates/cbx-shell-fsm/src/popup_geometry.rs) 共用边距规则。托盘初始视觉位置和物理位置须一致，插入点屏幕提示失效时使用在线显示器。240 像素工作区容纳 226 像素窗口时，两端各留 7 像素。开启 `follow_cursor_monitor`（默认开启；`FollowCursor` 模式隐含开启且不覆写用户已保存值）时，多屏快捷键唤出优先以鼠标所在显示器为目标工作区并按目标屏真实缩放率求解物理尺寸；`ScreenCenter` 居中于目标工作区，`RememberLast` 跨屏时按源/目标屏各自缩放率与边距做比例重映射。跨屏唤出同步通过 `migrate_capsule_placement_to_monitor` 迁移 GPUI 胶囊停靠边或自由相对位置以原地折叠，并在 macOS 双进程 `PrepareStandbyHandoff` 交接与退回待机时同步更新原生胶囊 `placement` 与持久化坐标，确保不再回弹旧屏；已可见面板在另一块屏触发快捷键时原地重定位至鼠标所在屏。
 
 [菜单关闭策略](../../crates/cbx-shell-fsm/src/menu_policy.rs) 统一托盘菜单与单栏外置右键菜单的 80ms 外部点击宽限与 220ms 失焦宽限判定；本进程持有前台且无外部点击时绝不误关菜单。
+
+[截图提交](../../crates/cbx-app/src/shell/screenshot/actions.rs) 保留对冻结像素的引用，在后台裁剪选区并按需合成标注。复制、保存、贴图和 OCR 使用原屏幕坐标和像素尺寸。[贴图](../../crates/cbx-app/src/shell/sticker_image.rs) 在后台读取源图并准备预览，提交前丢弃过期的图像处理结果。
 
 ## 预览缓存与展示层动态脱敏
 

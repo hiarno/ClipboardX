@@ -7,6 +7,7 @@ mod vault;
 
 use std::ops::BitOr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwap;
 use cbx_model::{
@@ -14,10 +15,10 @@ use cbx_model::{
     ClipboardXError, FilterTab, Group, GroupId, OsKind, PendingEvictionStats, StorageError,
     TagSummary, VaultRowMeta, VaultUnlockPolicy,
 };
-use cbx_storage::HistoryStore;
+use cbx_storage::{ColdSearchQuery, HistoryStore};
 
 use crate::clip_ops::{self, DeletedClipSnapshot, current_unix_ms};
-use crate::cold_query::query_summaries_with_search_context;
+use crate::cold_query::query_summaries_with_spec;
 use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::TransientBorrowTracker;
 use crate::search::{SearchContext, parse_query};
@@ -283,6 +284,34 @@ impl CoreEngine {
         active_app: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ClipSummary>, ClipboardXError> {
+        self.query_summaries_hybrid_with_spec(
+            ColdSearchQuery {
+                tab,
+                group_id,
+                free_text: query,
+                tag_filters: &[],
+                app_filter: None,
+                exclude_favorites: self.config.portable.hide_favorites_in_all,
+                limit,
+                cancelled: None,
+            },
+            active_app,
+        )
+    }
+
+    fn query_summaries_hybrid_with_spec(
+        &self,
+        spec: ColdSearchQuery<'_>,
+        active_app: Option<&str>,
+    ) -> Result<Vec<ClipSummary>, ClipboardXError> {
+        let ColdSearchQuery {
+            tab,
+            group_id,
+            free_text: query,
+            exclude_favorites: hide,
+            limit,
+            ..
+        } = spec;
         if limit == 0 || tab == FilterTab::Accounts {
             return Ok(Vec::new());
         }
@@ -291,7 +320,6 @@ impl CoreEngine {
             active_app,
             now_ms: current_unix_ms(),
         };
-        let hide = self.config.portable.hide_favorites_in_all;
         let complete = self.hot_index.is_complete_mirror();
         if complete
             || (query.trim().is_empty() && group_id.is_none() && tab != FilterTab::Favorites)
@@ -306,7 +334,7 @@ impl CoreEngine {
                 return Ok(page);
             }
         }
-        query_summaries_with_search_context(&self.store, tab, group_id, query, hide, ctx, limit)
+        query_summaries_with_spec(&self.store, spec, ctx)
     }
 
     /// Returns all unprotected (neither favorited nor top-pinned) clip IDs matching `filter`
@@ -391,6 +419,31 @@ impl CoreEngine {
             *vf = next;
             true
         })
+    }
+
+    pub(crate) fn set_filter_cancellable(
+        &mut self,
+        next: ViewFilterState,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<bool, ClipboardXError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if next == self.view_filter && !self.snapshot_dirty {
+            self.ui_visible = true;
+            return Ok(true);
+        }
+        let previous_filter = std::mem::replace(&mut self.view_filter, next);
+        match self.publish_snapshot_cancellable(Some(cancelled)) {
+            Ok(false) => {
+                self.view_filter = previous_filter;
+                Ok(false)
+            }
+            result => {
+                self.ui_visible = true;
+                result
+            }
+        }
     }
 
     pub fn set_active_tab(&mut self, tab: FilterTab) -> Result<(), ClipboardXError> {
@@ -695,6 +748,7 @@ impl CoreEngine {
             active_group_id: self.view_filter.active_group_id,
             search_query: Arc::from(self.view_filter.search_query.as_str()),
             active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+            page_limit: self.view_filter.limit,
             clips: Arc::from([]),
             groups: Arc::clone(&self.groups_cache),
             all_tags: Arc::clone(&self.tags_cache),
@@ -715,6 +769,14 @@ impl CoreEngine {
     }
 
     pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        self.publish_snapshot_cancellable(None).map(|_| ())
+    }
+
+    fn publish_snapshot_cancellable(
+        &mut self,
+        cancelled: Option<&Arc<AtomicBool>>,
+    ) -> Result<bool, ClipboardXError> {
+        let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
         let parsed = parse_query(&self.view_filter.search_query);
         let invalid_regex = crate::search::validate_query_regex(&parsed)
             .err()
@@ -723,20 +785,30 @@ impl CoreEngine {
         let clips = if invalid_regex.is_some() {
             Vec::new()
         } else {
-            match self.query_summaries_hybrid(
-                self.view_filter.active_tab,
-                self.view_filter.active_group_id,
-                &self.view_filter.search_query,
+            match self.query_summaries_hybrid_with_spec(
+                ColdSearchQuery {
+                    tab: self.view_filter.active_tab,
+                    group_id: self.view_filter.active_group_id,
+                    free_text: &self.view_filter.search_query,
+                    tag_filters: &[],
+                    app_filter: None,
+                    exclude_favorites: self.config.portable.hide_favorites_in_all,
+                    limit: self.view_filter.limit,
+                    cancelled,
+                },
                 self.view_filter.active_app.as_deref(),
-                self.view_filter.limit,
             ) {
                 Ok(rows) => rows,
+                Err(_) if is_cancelled() => return Ok(false),
                 Err(err) => {
                     self.publish_query_error_snapshot(&err);
                     return Err(err);
                 }
             }
         };
+        if is_cancelled() {
+            return Ok(false);
+        }
 
         let vault_exists = self.vault.exists();
         let vault_has_passphrase = self.vault.has_passphrase_envelope();
@@ -765,6 +837,7 @@ impl CoreEngine {
                         self.vault_rows_cache = Arc::from([]);
                         self.vault_cache_query = None;
                     }
+                    Err(_) if is_cancelled() => return Ok(false),
                     Err(err) => {
                         self.publish_query_error_snapshot(&err);
                         return Err(err);
@@ -780,6 +853,10 @@ impl CoreEngine {
             Arc::clone(&self.vault_rows_cache)
         };
 
+        if is_cancelled() {
+            return Ok(false);
+        }
+
         self.snapshot_dirty = false;
         self.revision = self.revision.saturating_add(1);
         let next_revision = self.revision;
@@ -789,6 +866,7 @@ impl CoreEngine {
             active_group_id: self.view_filter.active_group_id,
             search_query: Arc::from(self.view_filter.search_query.as_str()),
             active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+            page_limit: self.view_filter.limit,
             clips: Arc::from(clips),
             groups: Arc::clone(&self.groups_cache),
             all_tags: Arc::clone(&self.tags_cache),
@@ -807,7 +885,7 @@ impl CoreEngine {
         if let Some(cb) = &self.wakeup {
             cb(next_revision);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

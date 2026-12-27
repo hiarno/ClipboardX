@@ -161,11 +161,38 @@ impl CoreEngine {
             current_unix_ms(),
             move_to_top,
         )?;
+        self.apply_paste_usage_effects(id, promoted)?;
+        Ok(promoted)
+    }
+
+    /// Attempts the paste write without waiting for an external SQLite writer.
+    pub(crate) fn try_record_paste_usage(
+        &mut self,
+        id: ClipItemId,
+        target_app_name: Option<&str>,
+        move_to_top: bool,
+    ) -> Result<Option<bool>, ClipboardXError> {
+        let promoted = self.store.clips().try_record_paste_usage(
+            id,
+            target_app_name,
+            current_unix_ms(),
+            move_to_top,
+        )?;
+        if let Some(promoted) = promoted {
+            self.apply_paste_usage_effects(id, promoted)?;
+        }
+        Ok(promoted)
+    }
+
+    fn apply_paste_usage_effects(
+        &mut self,
+        id: ClipItemId,
+        promoted: bool,
+    ) -> Result<(), ClipboardXError> {
         if self.hot_index.contains(id) || promoted {
             self.upsert_hot_item_from_storage(id)?;
         }
-        self.apply_effects(MutationEffects::SNAPSHOT)?;
-        Ok(promoted)
+        self.apply_effects(MutationEffects::SNAPSHOT)
     }
 
     pub fn update_alias(&mut self, id: ClipItemId, alias: &str) -> Result<(), ClipboardXError> {

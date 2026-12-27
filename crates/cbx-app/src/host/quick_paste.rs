@@ -14,7 +14,7 @@ use cbx_model::{
     ForegroundWindowToken, PasteActionMode, PlatformCapabilities, SoundCue,
     is_valid_quick_paste_slot,
 };
-use cbx_platform::PlatformBundle;
+use cbx_platform::{PasteShortcut, PlatformBundle, wait_for_paste_clipboard_read};
 
 use crate::daemon::paste_worker::PasteExecutor;
 
@@ -27,8 +27,8 @@ pub(crate) enum HeadlessQuickPasteOutcome {
     CopiedOnly,
     /// Clipboard was written; synthetic paste skipped because OS Accessibility permission is absent.
     CopiedMissingAccessibility,
-    /// Clipboard was written and native synthetic paste was enqueued onto the serial executor.
-    Pasted,
+    /// Clipboard write and synthetic paste were enqueued as a single serial task.
+    PasteQueued,
 }
 
 /// Pure dispatch decision for Stage-2 synthetic auto-paste after Stage-1 clipboard write succeeds.
@@ -133,10 +133,6 @@ pub(crate) struct QuickPasteTargetOverride {
 }
 
 /// Executes an out-of-panel `1..=9` history slot paste completely headless (zero GPU/UI).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "headless quick-paste coordinates engine, platform, serial executor, config, staging dir, slot, target override, and mutation hook"
-)]
 pub(crate) fn execute_headless_quick_paste_slot(
     engine: &CoreEngineActor,
     platform: &Arc<PlatformBundle>,
@@ -145,7 +141,6 @@ pub(crate) fn execute_headless_quick_paste_slot(
     paste_staging_dir: &Path,
     slot: u8,
     target_override: Option<QuickPasteTargetOverride>,
-    on_history_mutated: impl FnOnce(),
 ) -> Result<HeadlessQuickPasteOutcome, ClipboardXError> {
     if !is_valid_quick_paste_slot(slot) {
         return Ok(HeadlessQuickPasteOutcome::SlotEmpty);
@@ -162,10 +157,8 @@ pub(crate) fn execute_headless_quick_paste_slot(
                 (None, None)
             } else {
                 let win = platform.window_focus.capture_foreground_window();
-                let info = platform.window_focus.query_active_window_info();
-                let app = info
-                    .app_name
-                    .or(info.app_id)
+                let app = platform
+                    .foreground_app_name()
                     .filter(|name| !name.trim().is_empty());
                 (win, app)
             }
@@ -180,97 +173,88 @@ pub(crate) fn execute_headless_quick_paste_slot(
         false,
     );
 
-    let mut batch = engine.load_write_batch(clip_id, effective_plain, Some(caps.os_kind()))?;
-    attach_dual_channel_staged_image(
-        &mut batch,
-        cfg.portable.dual_channel_image_paste,
-        effective_plain,
-        paste_staging_dir,
-    );
-    platform.write_clipboard_batch(&batch)?;
-
-    if engine
-        .record_paste_usage(clip_id, active_app, cfg.portable.move_to_top_on_use)
-        .unwrap_or(false)
-    {
-        on_history_mutated();
-    }
-
-    if let Some(cue) = resolve_sound_cue_for_action(
+    let dispatch = classify_auto_paste_dispatch(false, cfg.portable.paste_mode, &caps);
+    let cue = resolve_sound_cue_for_action(
         false,
         cfg.portable.paste_mode,
         cfg.portable.sound_on_copy,
         cfg.portable.sound_on_paste,
-    ) {
-        platform.system.play_sound_cue(cue);
+    );
+    let engine = engine.clone();
+    let destination_os = caps.os_kind();
+    let dual_channel = cfg.portable.dual_channel_image_paste;
+    let staging_dir = paste_staging_dir.to_path_buf();
+    let move_to_top = cfg.portable.move_to_top_on_use;
+    let write_clipboard = move |platform: &PlatformBundle| -> Result<(), ClipboardXError> {
+        let mut batch = engine.load_write_batch(clip_id, effective_plain, Some(destination_os))?;
+        attach_dual_channel_staged_image(&mut batch, dual_channel, effective_plain, &staging_dir);
+        platform.write_clipboard_batch(&batch)?;
+        if let Err(error) = engine.enqueue_paste_usage(clip_id, active_app, move_to_top) {
+            tracing::warn!(%error, slot, "failed to enqueue quick-paste usage");
+        }
+        if let Some(cue) = cue {
+            platform.system.play_sound_cue(cue);
+        }
+        Ok(())
+    };
+
+    if dispatch == AutoPasteDispatch::EnqueueVerifyAndPaste {
+        if target_window.is_some() || !caps.foreground_window_capture {
+            let plat = Arc::clone(platform);
+            let write = write_clipboard.clone();
+            match paste_executor.enqueue(move || {
+                if let Err(error) = write(&plat) {
+                    tracing::warn!(slot, %error, "quick-paste clipboard write failed");
+                    return;
+                }
+                let result = match target_window {
+                    Some(target) => plat.verify_and_paste(target),
+                    // Pure Wayland can send a paste chord without an opaque foreground token.
+                    None => plat.simulate_paste_with_shortcut(PasteShortcut::PrimaryV),
+                };
+                match result {
+                    Ok(()) => wait_for_paste_clipboard_read(),
+                    Err(error) => tracing::warn!(
+                        slot,
+                        %error,
+                        "quick-paste dispatch failed; clipboard remains updated"
+                    ),
+                }
+            }) {
+                Ok(()) => return Ok(HeadlessQuickPasteOutcome::PasteQueued),
+                Err(error) => tracing::warn!(slot, %error, "failed to enqueue quick-paste worker"),
+            }
+        } else {
+            tracing::debug!(
+                slot,
+                "quick-paste skipped simulated keystrokes: no external foreground window"
+            );
+        }
     }
 
-    match classify_auto_paste_dispatch(false, cfg.portable.paste_mode, &caps) {
-        AutoPasteDispatch::SkipCopyOnly | AutoPasteDispatch::DegradeSilentUnsupported => {
-            Ok(HeadlessQuickPasteOutcome::CopiedOnly)
-        }
-        AutoPasteDispatch::BlockedMissingAccessibility => {
-            Ok(HeadlessQuickPasteOutcome::CopiedMissingAccessibility)
-        }
-        AutoPasteDispatch::EnqueueVerifyAndPaste => {
-            if let Some(tok) = target_window {
-                let plat = Arc::clone(platform);
-                if let Err(err) = paste_executor.enqueue(move || {
-                    if let Err(err) = plat.verify_and_paste(tok) {
-                        tracing::warn!(
-                            slot,
-                            error = %err,
-                            "quick-paste verify_and_paste failed; clipboard remains updated"
-                        );
-                    }
-                }) {
-                    tracing::warn!(
-                        slot,
-                        error = %err,
-                        "failed to enqueue quick-paste worker; clipboard remains updated"
-                    );
-                    Ok(HeadlessQuickPasteOutcome::CopiedOnly)
-                } else {
-                    Ok(HeadlessQuickPasteOutcome::Pasted)
-                }
-            } else if !caps.foreground_window_capture {
-                // Pure Wayland sessions with RemoteDesktop/EIS enabled cannot capture an opaque
-                // foreground window handle, so paste directly into the compositor's active focus.
-                let plat = Arc::clone(platform);
-                if let Err(err) = paste_executor.enqueue(move || {
-                    if let Err(err) =
-                        plat.simulate_paste_with_shortcut(cbx_platform::PasteShortcut::PrimaryV)
-                    {
-                        tracing::warn!(
-                            slot,
-                            error = %err,
-                            "quick-paste direct EIS paste failed; clipboard remains updated"
-                        );
-                    }
-                }) {
-                    tracing::warn!(
-                        slot,
-                        error = %err,
-                        "failed to enqueue direct EIS quick-paste worker; clipboard remains updated"
-                    );
-                    Ok(HeadlessQuickPasteOutcome::CopiedOnly)
-                } else {
-                    Ok(HeadlessQuickPasteOutcome::Pasted)
-                }
-            } else {
-                tracing::debug!(
-                    slot,
-                    "quick-paste skipped simulated keystrokes: no external foreground window"
-                );
-                Ok(HeadlessQuickPasteOutcome::CopiedOnly)
-            }
-        }
+    write_clipboard(platform)?;
+    if dispatch == AutoPasteDispatch::BlockedMissingAccessibility {
+        Ok(HeadlessQuickPasteOutcome::CopiedMissingAccessibility)
+    } else {
+        Ok(HeadlessQuickPasteOutcome::CopiedOnly)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipboardWatchMode, VaultEntryDraft};
+    use std::io;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use cbx_model::{
+        ClipboardEventHandler, ClipboardWatchMode, HotkeyEventKind, PlatformError, SimulatedKey,
+        VaultEntryDraft,
+    };
+    use cbx_platform::{
+        CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
+        GlobalHotkeySlots, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
+        SelfWriteSuppressor, SystemBackend, WindowFocusBackend,
+    };
 
     use super::*;
 
@@ -285,6 +269,210 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         dir
+    }
+
+    struct SlotPasteFixture {
+        clipboard: Mutex<Option<ClipboardPayload>>,
+        pasted: mpsc::Sender<Option<ClipboardPayload>>,
+    }
+
+    impl ClipboardBackend for SlotPasteFixture {
+        fn sequence_number(&self) -> Option<u64> {
+            None
+        }
+
+        fn has_confidential_marker(&self) -> bool {
+            false
+        }
+
+        fn native_png_format_name(&self) -> &'static str {
+            "PNG"
+        }
+
+        fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+            Ok(self.clipboard.lock().expect("test clipboard lock").clone())
+        }
+
+        fn write_payload(
+            &self,
+            payload: &ClipboardPayload,
+            _: &SelfWriteSuppressor,
+        ) -> Result<(), PlatformError> {
+            *self.clipboard.lock().expect("test clipboard lock") = Some(payload.clone());
+            Ok(())
+        }
+
+        fn clear(&self, _: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+            *self.clipboard.lock().expect("test clipboard lock") = None;
+            Ok(())
+        }
+
+        fn start_watcher(
+            &self,
+            _: CaptureGate,
+            _: SelfWriteSuppressor,
+            _: ForegroundWindowProbe,
+            _: ClipboardEventHandler,
+        ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+            Err(PlatformError::Unsupported("test clipboard".to_owned()))
+        }
+    }
+
+    impl InputBackend for SlotPasteFixture {
+        fn is_hotkey_modifier_held(&self, _: &str) -> bool {
+            false
+        }
+
+        fn is_hotkey_main_key_held(&self, _: &str) -> bool {
+            false
+        }
+
+        fn are_any_modifiers_held(&self) -> bool {
+            false
+        }
+
+        fn is_left_mouse_button_down(&self) -> bool {
+            false
+        }
+
+        fn is_any_mouse_button_down(&self) -> bool {
+            false
+        }
+
+        fn is_accessibility_trusted(&self) -> bool {
+            true
+        }
+
+        fn send_native_paste_with_shortcut(
+            &self,
+            _: PasteShortcut,
+        ) -> Option<Result<(), PlatformError>> {
+            Some(self.read_snapshot().and_then(|payload| {
+                self.pasted
+                    .send(payload)
+                    .map_err(|error| PlatformError::InputSimulation(error.to_string()))
+            }))
+        }
+
+        fn send_native_key_tap(&self, _: SimulatedKey) -> Option<Result<(), PlatformError>> {
+            None
+        }
+
+        fn register_global_hotkeys(
+            &self,
+            _: &GlobalHotkeySlots,
+            _: Option<HotkeyEventKind>,
+            _: HotkeyRegistrationIssueCallback,
+        ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+            Err(PlatformError::Unsupported("test input".to_owned()))
+        }
+    }
+
+    impl WindowFocusBackend for SlotPasteFixture {
+        fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
+            Some(ForegroundWindowToken(42))
+        }
+
+        fn is_foreground_window(&self, target: ForegroundWindowToken) -> bool {
+            self.capture_foreground_window() == Some(target)
+        }
+    }
+
+    impl SystemBackend for SlotPasteFixture {
+        fn detect_capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::macos_cocoa(true)
+        }
+
+        fn local_utc_offset_seconds(&self) -> i32 {
+            0
+        }
+
+        fn trim_process_working_set(&self) {}
+
+        fn show_native_confirm_dialog(&self, _: &str, _: &str, _: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn open_external_url(&self, _: &str) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("test system".to_owned()))
+        }
+
+        fn reveal_file_in_os(&self, _: &str) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("test system".to_owned()))
+        }
+    }
+
+    #[test]
+    fn counterexample_rapid_quick_paste_slots_inject_with_their_own_clipboard_contents()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _cleanup) = crate::daemon::launch::smoke_dir(None, "cbx_rapid_slots");
+        let paths = cbx_engine::AppPaths::from_root(dir.clone());
+        let mut cfg = AppConfig::default();
+        cfg.portable.paste_mode = PasteActionMode::AutoPaste;
+        cfg.portable.move_to_top_on_use = false;
+        let (engine, _creds) = crate::host::storage_worker::spawn_isolated_engine_actor_with_cap(
+            &paths,
+            cfg.clone(),
+            &PlatformCapabilities::macos_cocoa(true),
+            true,
+            None,
+            None,
+            || Ok(()),
+        )?;
+        let first_id = engine.create_text_item("slot-1", "", None)?;
+        let second_id = engine.create_text_item("slot-2", "", None)?;
+        engine.pin_item(first_id)?;
+        assert_eq!(engine.resolve_quick_paste_slot_clip_id(1)?, Some(first_id));
+        assert_eq!(engine.resolve_quick_paste_slot_clip_id(2)?, Some(second_id));
+
+        let (pasted, samples) = mpsc::channel();
+        let fixture = Arc::new(SlotPasteFixture {
+            clipboard: Mutex::new(None),
+            pasted,
+        });
+        let mut platform = PlatformBundle::detect();
+        platform.clipboard = fixture.clone();
+        platform.input = fixture.clone();
+        platform.window_focus = fixture.clone();
+        platform.system = fixture;
+        let platform = Arc::new(platform);
+
+        let executor = PasteExecutor::new();
+        let (release, barrier) = mpsc::channel();
+        executor.enqueue(move || {
+            let _ = barrier.recv();
+        })?;
+        for slot in [1, 2] {
+            assert_eq!(
+                execute_headless_quick_paste_slot(
+                    &engine, &platform, &executor, &cfg, &dir, slot, None,
+                )?,
+                HeadlessQuickPasteOutcome::PasteQueued,
+            );
+        }
+        // The selected ID survives reordering while the worker has not loaded either payload.
+        let later_id = engine.create_text_item("later clip", "", None)?;
+        engine.pin_item(later_id)?;
+        assert_ne!(engine.resolve_quick_paste_slot_clip_id(2)?, Some(second_id));
+        engine.set_derived_text(second_id, Some("slot-2 edited while queued".to_owned()))?;
+        let (finish, completed) = mpsc::channel();
+        executor.enqueue(move || {
+            let _ = finish.send(());
+        })?;
+        drop(executor);
+        release.send(())?;
+
+        completed.recv_timeout(Duration::from_secs(5))?;
+        let first = samples.try_recv();
+        let second = samples.try_recv();
+        engine.shutdown();
+        assert_eq!(
+            [first?, second?],
+            ["slot-1", "slot-2 edited while queued"].map(|plain| Some(ClipboardPayload::Text {
+                plain: plain.to_owned(),
+            })),
+        );
+        Ok(())
     }
 
     #[test]

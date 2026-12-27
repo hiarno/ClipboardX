@@ -1,16 +1,18 @@
 //! Keyboard shortcut dispatch, search debounce policy, row activation, and context menu execution.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cbx_model::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, PinMoveDirection,
-    ShortcutAction, resolve_panel_shortcut,
+    ShortcutAction, WindowShortcut, resolve_panel_shortcut,
 };
 use cbx_platform::AutofillAction;
 use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::handle_hotkey_key_down;
 use gpui_kit::{App, Context, Focusable, Global, KeyBinding, KeyDownEvent, Window};
 
+use super::clipboard_actions::ClipClipboardAction;
+use super::interactive_search::SearchAction;
 use super::{
     ContextMenuAction, HistoryPanel, INITIAL_FETCH_LIMIT, PanelRequest, RowEntry,
     SEARCH_DEBOUNCE_MS,
@@ -106,70 +108,9 @@ pub(crate) fn extract_type_to_search_char(
 }
 
 impl HistoryPanel {
-    /// Schedules search refresh: `0ms` immediate reset when clearing input, `60ms` debounce for typing.
-    pub(super) fn schedule_search_query(&mut self, text: String, cx: &mut Context<'_, Self>) {
-        let delay_ms = search_debounce_delay_ms(&text);
-        if delay_ms == 0 {
-            self.pending_search_query = None;
-            self.search_debounce_task = None;
-            if text != self.search_query {
-                self.search_query = text;
-                self.fetch_limit = INITIAL_FETCH_LIMIT;
-                self.active_index = None;
-                self.pointer_hovered_index = None;
-                self.multi_selection.clear();
-                self.refresh_items_with_scroll(cx, true);
-            }
-            return;
-        }
-        if self.pending_search_query.as_deref() == Some(text.as_str())
-            || (self.pending_search_query.is_none() && self.search_query == text)
-        {
-            return;
-        }
-        self.pending_search_query = Some(text.clone());
-        self.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(delay_ms))
-                .await;
-            let _ = weak.update(cx, |panel, cx| {
-                if panel.pending_search_query.as_deref() == Some(text.as_str()) {
-                    panel.flush_pending_search(cx);
-                }
-            });
-        }));
-    }
-
-    /// Synchronously applies any pending debounced search query (called before `Enter` / paste
-    /// activation so fast typists never paste a stale pre-filter entry).
-    pub(crate) fn flush_pending_search(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        self.search_debounce_task = None;
-        let pending = self.pending_search_query.take();
-        let live_text = self.search_input.read(cx).value().to_string();
-        let next = pending.unwrap_or(live_text);
-        if next == self.search_query {
-            return false;
-        }
-        self.search_query = next;
-        self.fetch_limit = INITIAL_FETCH_LIMIT;
-        self.active_index = None;
-        self.pointer_hovered_index = None;
-        self.multi_selection.clear();
-        self.refresh_items_with_scroll(cx, true);
-        true
-    }
-
-    /// Flushes any pending debounced search before activating the currently highlighted entry,
-    /// locking the concrete `ClipItemId` so asynchronous `move_to_top_on_use` reorders never mis-paste.
+    /// Activates the highlighted entry once its search filter has been applied.
     pub(super) fn activate_selected(&mut self, shift: bool, cx: &mut Context<'_, Self>) {
-        self.flush_pending_search(cx);
-        let Some(idx) = self.active_index else {
-            return;
-        };
-        let Some(row) = self.rows.get(idx).cloned() else {
-            return;
-        };
-        self.activate_row_entry(row, shift, cx);
+        self.run_search_action(SearchAction::PasteSelected { shift }, cx);
     }
 
     /// Activates a specific clip locked by `ClipItemId` (never re-indexing into a shifting row list).
@@ -180,6 +121,9 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.flush_pending_search(cx);
+        if self.search_is_pending() {
+            return;
+        }
         let matched = self
             .rows
             .iter()
@@ -193,26 +137,15 @@ impl HistoryPanel {
             self.activate_row_entry(RowEntry::Clip(summary), shift, cx);
             return;
         }
-        self.runtime.invalidate_history_paste();
-        match self.runtime.execute_paste(clip_id, shift, false) {
-            Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
-            Err(err) => {
-                tracing::warn!(error = %err, "clip activation by id failed");
-                self.show_toast(
-                    crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
-                    cx,
-                );
-            }
-        }
+        self.run_clipboard_action(clip_id, None, ClipClipboardAction::Paste { shift }, cx);
     }
 
     pub(super) fn activate_row_entry(
-        &self,
+        &mut self,
         row: RowEntry,
         shift: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let request = self.runtime.invalidate_history_paste();
         match row {
             RowEntry::Clip(summary) => {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
@@ -234,20 +167,12 @@ impl HistoryPanel {
                     }
                     return;
                 }
-                if summary.kind == ClipKind::Image {
-                    self.paste_history_image(summary.id, shift, request, cx);
-                    return;
-                }
-                match self.runtime.execute_paste(summary.id, shift, false) {
-                    Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "paste execution failed");
-                        self.runtime.push_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                        );
-                    }
-                }
+                self.run_clipboard_action(
+                    summary.id,
+                    Some(summary.kind),
+                    ClipClipboardAction::Paste { shift },
+                    cx,
+                );
             }
             RowEntry::Vault(entry) => {
                 let action = if shift {
@@ -261,77 +186,43 @@ impl HistoryPanel {
         }
     }
 
-    fn paste_history_image(
-        &self,
-        id: ClipItemId,
-        shift: bool,
-        request: u64,
-        cx: &mut Context<'_, Self>,
-    ) {
-        use std::sync::{Arc, atomic::Ordering};
-
-        let cfg = self.runtime.snapshot_config();
-        let effective_plain = self
-            .runtime
-            .resolve_effective_paste_plain(&cfg, shift, false);
-        let os = self.runtime.capabilities().os_kind();
-        let data_dir = self.runtime.data_dir().to_path_buf();
-        let dual_channel = cfg.portable.dual_channel_image_paste;
-        let engine = self.runtime.engine.clone();
-        let host = Arc::clone(&self.runtime.host);
-        let generation = Arc::clone(&self.runtime.history_paste_gen);
-        let target = self.runtime.current_foreground_target();
-        cx.spawn(async move |weak, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let batch = crate::runtime::paste_executor::prepare_history_paste(
-                        &engine,
-                        id,
-                        effective_plain,
-                        os,
-                        dual_channel,
-                        &data_dir,
-                    )?;
-                    if generation.load(Ordering::Acquire) == request {
-                        host.write_clipboard_batch(&batch)?;
-                    }
-                    Ok::<_, cbx_model::ClipboardXError>(())
-                })
-                .await;
-            let _ = weak.update(cx, |panel, _| {
-                if panel.runtime.history_paste_gen.load(Ordering::Acquire) != request
-                    || panel.runtime.current_foreground_target() != target
-                {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        panel.runtime.finish_history_paste(id, &cfg, false);
-                        (panel.on_request)(PanelRequest::AfterPaste);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "image paste failed");
-                        panel.runtime.push_toast(
-                            crate::t!("preview.copy_failed_toast", error = error.to_string())
-                                .into_owned(),
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
+    pub(super) fn activate_slot(&mut self, one_based_slot: usize, cx: &mut Context<'_, Self>) {
+        self.run_search_action(SearchAction::PasteSlot(one_based_slot), cx);
     }
 
-    pub(super) fn activate_slot(&mut self, one_based_slot: usize, cx: &mut Context<'_, Self>) {
-        self.flush_pending_search(cx);
-        let Some(idx) = one_based_slot.checked_sub(1) else {
-            return;
+    pub(super) fn perform_search_action(
+        &mut self,
+        action: SearchAction,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let index = match action {
+            SearchAction::PasteSlot(slot) => slot.checked_sub(1),
+            _ => self.active_index,
         };
-        let Some(row) = self.rows.get(idx).cloned() else {
-            return;
+        let Some(row) = index.and_then(|idx| self.rows.get(idx)).cloned() else {
+            return false;
         };
-        self.activate_row_entry(row, false, cx);
+        match action {
+            SearchAction::PasteSelected { shift } => self.activate_row_entry(row, shift, cx),
+            SearchAction::PasteSlot(_) => self.activate_row_entry(row, false, cx),
+            SearchAction::CopySelected { dismiss } => match row {
+                RowEntry::Clip(summary) => self.run_clipboard_action(
+                    summary.id,
+                    Some(summary.kind),
+                    ClipClipboardAction::CopyOnly { dismiss },
+                    cx,
+                ),
+                RowEntry::Vault(entry) => {
+                    if self.copy_vault_password_by_id(entry.id, cx) {
+                        self.record_copied_feedback("vault_password".to_owned(), cx);
+                        if dismiss {
+                            (self.on_request)(PanelRequest::AfterPaste);
+                        }
+                    }
+                }
+            },
+        }
+        true
     }
 
     pub(super) fn execute_context_menu_action(
@@ -341,38 +232,21 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         match action {
-            ContextMenuAction::ClipPaste { id, plain } => {
-                let res = if plain {
-                    self.runtime.execute_paste_with_mode(id, true, false)
+            ContextMenuAction::ClipPaste { id, kind, plain } => {
+                let action = if plain {
+                    ClipClipboardAction::PastePlain
                 } else {
-                    self.runtime.execute_paste(id, false, false)
+                    ClipClipboardAction::Paste { shift: false }
                 };
-                match res {
-                    Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "context menu clip paste failed");
-                        self.show_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                    }
-                }
+                self.run_clipboard_action(id, Some(kind), action, cx);
             }
-            ContextMenuAction::ClipCopyOnly(id) => {
-                match self.runtime.execute_paste_with_mode(id, false, true) {
-                    Ok(()) => {
-                        self.record_copied_feedback("clip".to_owned(), cx);
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "context menu copy-only failed");
-                        self.show_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                    }
-                }
+            ContextMenuAction::ClipCopyOnly { id, kind } => {
+                self.run_clipboard_action(
+                    id,
+                    Some(kind),
+                    ClipClipboardAction::CopyOnly { dismiss: false },
+                    cx,
+                );
             }
             ContextMenuAction::ClipCopyFilePaths(id) => {
                 self.copy_file_paths_for_clip(id, cx);
@@ -681,6 +555,18 @@ impl HistoryPanel {
             HotkeyKeyDecision::PassThrough => {}
         }
 
+        if let Some(shortcut) = crate::platform_bridge::command_window_shortcut(&ev.keystroke) {
+            match shortcut {
+                WindowShortcut::Close => self.request_hide_window(cx),
+                WindowShortcut::OpenSettings => {
+                    self.deferred_search_action = None;
+                    (self.on_request)(PanelRequest::OpenSettings);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "escape" && self.handle_escape_cascade(window, cx) {
             cx.stop_propagation();
             return;
@@ -822,6 +708,7 @@ impl HistoryPanel {
         if search_focused && !search_empty && action.yields_to_non_empty_focused_search() {
             return false;
         }
+        self.deferred_search_action = None;
 
         match action {
             ShortcutAction::UndoDelete => {
@@ -984,36 +871,7 @@ impl HistoryPanel {
                 true
             }
             ShortcutAction::CopyOnly => {
-                if let Some(idx) = self.active_index {
-                    match self.rows.get(idx).cloned() {
-                        Some(RowEntry::Clip(summary)) => {
-                            let id = summary.id;
-                            match self.runtime.execute_paste_with_mode(id, false, true) {
-                                Ok(()) => self.record_copied_feedback("clip".to_owned(), cx),
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "shortcut copy-only failed");
-                                    self.show_toast(
-                                        crate::t!(
-                                            "preview.copy_failed_toast",
-                                            error = err.to_string()
-                                        )
-                                        .into_owned(),
-                                        cx,
-                                    );
-                                }
-                            }
-                            return true;
-                        }
-                        Some(RowEntry::Vault(entry)) => {
-                            if self.copy_vault_password_by_id(entry.id, cx) {
-                                self.record_copied_feedback("vault_password".to_owned(), cx);
-                            }
-                            return true;
-                        }
-                        None => {}
-                    }
-                }
-                false
+                self.run_search_action(SearchAction::CopySelected { dismiss: false }, cx)
             }
             ShortcutAction::CopyOnlyAndDismiss => {
                 self.flush_pending_search(cx);
@@ -1023,43 +881,7 @@ impl HistoryPanel {
                     }
                     return true;
                 }
-                if let Some(idx) = self.active_index {
-                    match self.rows.get(idx).cloned() {
-                        Some(RowEntry::Clip(summary)) => {
-                            let id = summary.id;
-                            match self.runtime.execute_paste_with_mode(id, false, true) {
-                                Ok(()) => {
-                                    self.record_copied_feedback("clip".to_owned(), cx);
-                                    (self.on_request)(PanelRequest::AfterPaste);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "shortcut copy-only-and-dismiss failed"
-                                    );
-                                    self.show_toast(
-                                        crate::t!(
-                                            "preview.copy_failed_toast",
-                                            error = err.to_string()
-                                        )
-                                        .into_owned(),
-                                        cx,
-                                    );
-                                }
-                            }
-                            return true;
-                        }
-                        Some(RowEntry::Vault(entry)) => {
-                            if self.copy_vault_password_by_id(entry.id, cx) {
-                                self.record_copied_feedback("vault_password".to_owned(), cx);
-                                (self.on_request)(PanelRequest::AfterPaste);
-                            }
-                            return true;
-                        }
-                        None => {}
-                    }
-                }
-                false
+                self.run_search_action(SearchAction::CopySelected { dismiss: true }, cx)
             }
             ShortcutAction::HideOrClearSearch => {
                 if self.external_context_anchor_row.is_some() {
@@ -1080,11 +902,10 @@ impl HistoryPanel {
                     self.pending_search_query = None;
                     self.search_debounce_task = None;
                     self.search_query.clear();
-                    self.fetch_limit = INITIAL_FETCH_LIMIT;
                     self.search_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
                     self.focus_panel_host(window, cx);
-                    self.refresh_items_with_scroll(cx, true);
+                    self.submit_text_search(String::new(), cx);
                 } else {
                     self.request_hide_window(cx);
                 }

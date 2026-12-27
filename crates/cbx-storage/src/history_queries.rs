@@ -2,6 +2,8 @@
 //! cold payload loading, and archive export queries for [`HistoryStore`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, StorageError,
@@ -57,6 +59,7 @@ pub struct ColdSearchQuery<'a> {
     pub app_filter: Option<&'a str>,
     pub exclude_favorites: bool,
     pub limit: usize,
+    pub cancelled: Option<&'a Arc<AtomicBool>>,
 }
 
 const CANDIDATE_EXTRA_COLUMNS: &str =
@@ -492,6 +495,7 @@ impl ClipRepo<'_> {
             app_filter: None,
             exclude_favorites,
             limit,
+            cancelled: None,
         })
     }
 
@@ -504,8 +508,7 @@ impl ClipRepo<'_> {
             return Ok(Vec::new());
         }
         spec.free_text = spec.free_text.trim();
-        let conn = self.lock_conn()?;
-        self.run_candidate_query(&conn, spec)
+        self.run_cold_search(spec.cancelled, |conn| self.run_candidate_query(conn, spec))
     }
 
     /// Streams all active candidates matching SQL-pushed structural filters (`tab`, `group_id`,
@@ -520,7 +523,37 @@ impl ClipRepo<'_> {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn()?;
+        self.run_cold_search(spec.cancelled, |conn| {
+            Self::run_candidate_scan(conn, spec, &mut predicate)
+        })
+    }
+
+    fn run_cold_search(
+        &self,
+        cancelled: Option<&Arc<AtomicBool>>,
+        query: impl FnOnce(&Connection) -> Result<Vec<SearchCandidate>, StorageError>,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let Some(cancelled) = cancelled else {
+            return query(&conn);
+        };
+        let cancelled = Arc::clone(cancelled);
+        conn.progress_handler(1_000, Some(move || cancelled.load(Ordering::Relaxed)))
+            .map_err(|err| {
+                StorageError::Database(format!("install search progress hook: {err}"))
+            })?;
+        // Clear the hook before releasing the connection for unrelated reads and writes.
+        let result = query(&conn);
+        conn.progress_handler(0, None::<fn() -> bool>)
+            .map_err(|err| StorageError::Database(format!("clear search progress hook: {err}")))?;
+        result
+    }
+
+    fn run_candidate_scan(
+        conn: &Connection,
+        spec: ColdSearchQuery<'_>,
+        predicate: &mut impl FnMut(&SearchCandidate) -> bool,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
         let filters = PreparedStructuralFilters::from_spec(spec);
         let where_sql = format!("WHERE {}", filters.clauses.join(" AND "));
         let sql = format!(
@@ -1080,6 +1113,35 @@ mod tests {
                 text.as_bytes().to_vec(),
             )],
         }
+    }
+
+    #[test]
+    fn cancelled_query_interrupts_sqlite_and_does_not_leak_to_the_next_query() -> TestResult {
+        let dir = TempDirGuard::new("cancelled_query")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        const SERIES: &str = "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM series WHERE n < 16384)";
+        let result = store.clips().run_cold_search(Some(&cancelled), |conn| {
+            let read = || -> rusqlite::Result<Vec<SearchCandidate>> {
+                let sql = format!("{SERIES} SELECT n FROM series");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query([])?;
+                assert!(rows.next()?.is_some());
+                cancelled.store(true, Ordering::Relaxed);
+                while rows.next()?.is_some() {}
+                Ok(Vec::new())
+            };
+            read().map_err(|error| StorageError::Database(error.to_string()))
+        });
+        assert!(matches!(result, Err(StorageError::Database(err)) if err.contains("interrupted")));
+        let count: u32 = store.lock_conn()?.query_row(
+            &format!("{SERIES} SELECT COUNT(*) FROM series"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 16384);
+        Ok(())
     }
 
     #[test]

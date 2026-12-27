@@ -11,32 +11,30 @@ use crate::ffi::cocoa_display::{
     top_left_to_cocoa_origin,
 };
 use cbx_model::{
-    NativeWindowHandle, ScreenPoint, ScreenRect, SoundCue, WindowRole, select_work_area_for_point,
+    NativeWindowHandle, ScreenPoint, ScreenRect, WindowRole, select_work_area_for_point,
 };
 use cbx_platform_shared::{
     expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
     inset_visual_rect_by_shadow_margin,
 };
-use cbx_platform_shared::{sound_cue_wav_bytes, try_acquire_global_audio_cue_slot};
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
     msg_bool1_isize, msg_bool1_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size,
-    msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_ptr1_ptr,
-    msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0, msg_void1_bool,
-    msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize,
-    rust_to_nsstring, sel, slice_to_nsdata,
+    msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_ptr1_usize,
+    msg_rect0, msg_usize0, msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_isize,
+    msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, rust_to_nsstring, sel,
 };
 pub(crate) use super::pasteboard::{
     MacosPasteboardReadResult, clear_general_pasteboard, convert_tiff_to_png_with_dims,
     general_pasteboard_change_count, query_general_pasteboard_access_behavior,
-    read_general_pasteboard_types, read_pasteboard_raw, write_pasteboard_batch,
+    read_general_pasteboard_types, read_pasteboard_raw, write_pasteboard_batch_if_current,
     write_pasteboard_payload, write_pasteboard_payload_if_current,
 };
 
 #[repr(C)]
-struct DispatchQueueOpaque {
+pub(super) struct DispatchQueueOpaque {
     _private: [u8; 0],
 }
 
@@ -47,7 +45,7 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     static _dispatch_main_q: DispatchQueueOpaque;
-    fn dispatch_async_f(
+    pub(super) fn dispatch_async_f(
         queue: *const DispatchQueueOpaque,
         context: *mut c_void,
         work: unsafe extern "C" fn(*mut c_void),
@@ -1189,70 +1187,6 @@ pub(crate) unsafe fn build_nsimage_from_premultiplied_rgba(
         }
         msg_void1_ptr(img, sel(c"addRepresentation:"), rep);
         Some(img)
-    }
-}
-
-fn play_sound_cue_on_main_thread(cue: SoundCue) {
-    static COPY_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    static PASTE_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-    let _pool = AutoreleasePool::new();
-    let slot = match cue {
-        SoundCue::CopyCaptured => &COPY_NS_SOUND,
-        SoundCue::PasteDispatched => &PASTE_NS_SOUND,
-    };
-    let sound_addr = *slot.get_or_init(|| {
-        let wav = sound_cue_wav_bytes(cue);
-        // SAFETY: Allocates and retains a process-lifetime `NSSound*` on the main thread from
-        // valid in-memory RIFF/WAVE bytes wrapped in a temporary `NSData*`.
-        unsafe {
-            let Some(data) = slice_to_nsdata(wav) else {
-                return 0;
-            };
-            let raw = msg_ptr0(cls(c"NSSound"), sel(c"alloc"));
-            if raw.is_null() {
-                return 0;
-            }
-            let initialized = msg_ptr1_ptr(raw, sel(c"initWithData:"), data.cast_const());
-            initialized as usize
-        }
-    });
-    if sound_addr == 0 {
-        return;
-    }
-    let sound = sound_addr as *mut c_void;
-    // SAFETY: `sound` is a retained `NSSound*` initialized once on the main thread; stopping any
-    // overlapping playback before `[sound play]` restarts the short cue cleanly.
-    unsafe {
-        if msg_bool0(sound, sel(c"isPlaying")) {
-            msg_void0(sound, sel(c"stop"));
-        }
-        let _ = msg_bool0(sound, sel(c"play"));
-    }
-}
-
-unsafe extern "C" fn play_sound_cue_trampoline(ctx: *mut c_void) {
-    let cue = match ctx as usize {
-        1 => SoundCue::CopyCaptured,
-        _ => SoundCue::PasteDispatched,
-    };
-    play_sound_cue_on_main_thread(cue);
-}
-
-/// Plays a cached in-memory RIFF/WAVE cue via AppKit `NSSound`, marshalling onto the AppKit main
-/// thread whenever called from background clipboard watcher or paste worker threads.
-pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
-    if !try_acquire_global_audio_cue_slot() {
-        return;
-    }
-    if is_main_thread() {
-        play_sound_cue_on_main_thread(cue);
-    } else {
-        let tag: usize = match cue {
-            SoundCue::CopyCaptured => 1,
-            SoundCue::PasteDispatched => 2,
-        };
-        dispatch_main_async(tag as *mut c_void, play_sound_cue_trampoline);
     }
 }
 

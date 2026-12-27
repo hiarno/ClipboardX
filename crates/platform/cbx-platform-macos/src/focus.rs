@@ -207,11 +207,11 @@ mod macos_impl {
     use std::ptr::null_mut;
 
     use cbx_model::{
-        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
-        PlatformError, ScreenRect, WindowRole, compute_hover_popup_layout,
+        ActiveAppInfo, ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement,
+        NativeWindowHandle, PlatformError, ScreenRect, WindowRole, compute_hover_popup_layout,
         compute_transient_popup_origin, point_in_rect, rect_covers_display,
     };
-    use cbx_platform_shared::WindowFocusBackend;
+    use cbx_platform_shared::{PreparedFullscreenProbe, WindowFocusBackend};
     use cbx_platform_shared::{
         global_window_chrome, global_window_roles, main_window_interactive_box,
     };
@@ -237,8 +237,8 @@ mod macos_impl {
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementCreateSystemWide,
-        AXUIElementGetPid, CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID,
-        CFDictionaryGetValue, CFGetTypeID, CGWindowListCopyWindowInfo, CfGuard,
+        AXUIElementGetPid, AXUIElementSetMessagingTimeout, CFArrayGetCount, CFArrayGetValueAtIndex,
+        CFBooleanGetTypeID, CFDictionaryGetValue, CFGetTypeID, CGWindowListCopyWindowInfo, CfGuard,
         K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
         K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ax_value_get_value, cf_boolean_get_value, cf_str,
         cfnumber_to_i32, cfstring_to_rust, cg_rect_make_with_dict, is_accessibility_trusted,
@@ -249,6 +249,25 @@ mod macos_impl {
         msg_i32_0, msg_isize0, msg_ptr0, msg_ptr1_i32, msg_ptr1_usize, msg_usize0, msg_void0,
         msg_void1_isize, msg_void1_ptr, msg_void1_usize, nsstring_to_rust_trimmed, sel,
     };
+
+    const FULLSCREEN_AX_TIMEOUT_SECS: f32 = 0.025;
+
+    fn frontmost_application_info() -> Option<(ActiveAppInfo, i32)> {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Reads `frontmostApplication` metadata from `NSWorkspace` and copies the strings
+        // before leaving the autorelease pool.
+        unsafe {
+            let ws = shared_workspace();
+            let app = msg_ptr0(ws, sel(c"frontmostApplication"));
+            if app.is_null() {
+                return None;
+            }
+            let app_name = nsstring_to_rust_trimmed(msg_ptr0(app, sel(c"localizedName")));
+            let app_id = nsstring_to_rust_trimmed(msg_ptr0(app, sel(c"bundleIdentifier")));
+            let pid = msg_i32_0(app, sel(c"processIdentifier"));
+            Some((ActiveAppInfo { app_name, app_id }, pid))
+        }
+    }
 
     fn frontmost_application_pid() -> Option<i32> {
         let _pool = AutoreleasePool::new();
@@ -292,7 +311,7 @@ mod macos_impl {
         }
     }
 
-    fn copy_focused_ax_window(pid: i32) -> Option<CfGuard> {
+    fn copy_focused_ax_window(pid: i32, timeout_secs: Option<f32>) -> Option<CfGuard> {
         if pid <= 0 || !is_accessibility_trusted() {
             return None;
         }
@@ -302,6 +321,9 @@ mod macos_impl {
         unsafe {
             let app_ax = AXUIElementCreateApplication(pid);
             let app_guard = CfGuard::from_owned(app_ax.cast())?;
+            if let Some(timeout) = timeout_secs {
+                let _ = AXUIElementSetMessagingTimeout(app_ax, timeout);
+            }
             let mut win_raw: *mut c_void = null_mut();
             if AXUIElementCopyAttributeValue(
                 app_guard.as_ptr().cast_mut(),
@@ -316,7 +338,7 @@ mod macos_impl {
     }
 
     fn query_focused_window_title(pid: i32) -> Option<String> {
-        let win_guard = copy_focused_ax_window(pid)?;
+        let win_guard = copy_focused_ax_window(pid, None)?;
         let attr_title = cf_str("AXTitle")?;
         // SAFETY: Queries owned `AXTitle` on `win_guard` and immediately releases it via `CfGuard`.
         unsafe {
@@ -335,9 +357,16 @@ mod macos_impl {
     }
 
     fn query_ax_window_fullscreen(pid: i32, display_frames_pts: &[ScreenRect]) -> bool {
-        let Some(win_guard) = copy_focused_ax_window(pid) else {
+        let Some(win_guard) = copy_focused_ax_window(pid, Some(FULLSCREEN_AX_TIMEOUT_SECS)) else {
             return false;
         };
+        // SAFETY: Sets the timeout only on the live focused-window AX element owned by this probe.
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(
+                win_guard.as_ptr().cast_mut(),
+                FULLSCREEN_AX_TIMEOUT_SECS,
+            );
+        }
         if let Some(attr_fs) = cf_str("AXFullScreen") {
             // SAFETY: Queries optional `AXFullScreen` boolean attribute on the focused window.
             let is_fs = unsafe {
@@ -366,24 +395,27 @@ mod macos_impl {
         // SAFETY: Reads `AXPosition` (`CGPoint`) and `AXSize` (`CGSize`) into stack structs.
         let rect_pts = unsafe {
             let mut pos_raw: *mut c_void = null_mut();
-            let mut size_raw: *mut c_void = null_mut();
             if AXUIElementCopyAttributeValue(
                 win_guard.as_ptr().cast_mut(),
                 attr_pos.as_ptr(),
                 &mut pos_raw,
             ) != 0
-                || AXUIElementCopyAttributeValue(
-                    win_guard.as_ptr().cast_mut(),
-                    attr_size.as_ptr(),
-                    &mut size_raw,
-                ) != 0
             {
                 return false;
             }
-            let (Some(pos_guard), Some(size_guard)) = (
-                CfGuard::from_owned(pos_raw.cast()),
-                CfGuard::from_owned(size_raw.cast()),
-            ) else {
+            let Some(pos_guard) = CfGuard::from_owned(pos_raw.cast()) else {
+                return false;
+            };
+            let mut size_raw: *mut c_void = null_mut();
+            if AXUIElementCopyAttributeValue(
+                win_guard.as_ptr().cast_mut(),
+                attr_size.as_ptr(),
+                &mut size_raw,
+            ) != 0
+            {
+                return false;
+            }
+            let Some(size_guard) = CfGuard::from_owned(size_raw.cast()) else {
                 return false;
             };
             let mut pos = CgPoint::default();
@@ -513,18 +545,9 @@ mod macos_impl {
 
     impl WindowFocusBackend for MacosWindowFocusBackend {
         fn query_active_window_info(&self) -> ActiveWindowInfo {
-            let _pool = AutoreleasePool::new();
-            // SAFETY: Reads `frontmostApplication` metadata from `NSWorkspace`.
-            let (app_name, app_id, pid) = unsafe {
-                let ws = shared_workspace();
-                let app = msg_ptr0(ws, sel(c"frontmostApplication"));
-                if app.is_null() {
-                    return ActiveWindowInfo::default();
-                }
-                let app_name = nsstring_to_rust_trimmed(msg_ptr0(app, sel(c"localizedName")));
-                let app_id = nsstring_to_rust_trimmed(msg_ptr0(app, sel(c"bundleIdentifier")));
-                let pid = msg_i32_0(app, sel(c"processIdentifier"));
-                (app_name, app_id, pid)
+            let Some((ActiveAppInfo { app_name, app_id }, pid)) = frontmost_application_info()
+            else {
+                return ActiveWindowInfo::default();
             };
             let window_title = query_focused_window_title(pid);
             ActiveWindowInfo {
@@ -532,6 +555,12 @@ mod macos_impl {
                 app_id,
                 window_title,
             }
+        }
+
+        fn query_active_app_info(&self) -> ActiveAppInfo {
+            frontmost_application_info()
+                .map(|(info, _)| info)
+                .unwrap_or_default()
         }
 
         fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
@@ -678,17 +707,26 @@ mod macos_impl {
         }
 
         fn is_fullscreen_app_active(&self) -> bool {
-            let self_pid = std::process::id() as i32;
-            let Some(pid) = frontmost_application_pid() else {
-                return false;
-            };
-            if is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid()) {
-                return false;
+            match self.prepare_fullscreen_probe() {
+                PreparedFullscreenProbe::Ready(fullscreen) => fullscreen,
+                PreparedFullscreenProbe::Background { query, .. } => query(),
             }
+        }
+
+        fn prepare_fullscreen_probe(&self) -> PreparedFullscreenProbe {
+            let Some(target) = self.capture_foreground_window() else {
+                return PreparedFullscreenProbe::Ready(false);
+            };
+            let pid = target.0 as i32;
             let (_, space) = snapshot_display_space();
             let frames_pts = space.all_frames_pts();
-            query_ax_window_fullscreen(pid, &frames_pts)
-                || query_cg_window_list_fullscreen(pid, &frames_pts)
+            PreparedFullscreenProbe::Background {
+                target,
+                query: Box::new(move || {
+                    query_ax_window_fullscreen(pid, &frames_pts)
+                        || query_cg_window_list_fullscreen(pid, &frames_pts)
+                }),
+            }
         }
 
         fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {

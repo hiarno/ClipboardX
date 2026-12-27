@@ -1,6 +1,8 @@
 //! Pure-Rust screenshot pixel-buffer cropping, Z-order window hover-snap hit testing,
 //! and lossless BGRA-to-PNG encoding without `unsafe` or external capture crates.
 
+use std::borrow::Cow;
+
 use cbx_model::{
     CapturedDisplayFrame, PlatformError, ScreenPoint, ScreenRect, ScreenWindowRect, SelectionRect,
     point_in_rect,
@@ -20,12 +22,32 @@ pub fn crop_bgra_region(
     frame: &CapturedDisplayFrame,
     local_phys_rect: SelectionRect,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if !frame.is_valid() || local_phys_rect.is_empty() {
+    let (width, height, pixels) = crop_bgra_from_slice(
+        frame.width_px,
+        frame.height_px,
+        &frame.bgra_bytes,
+        local_phys_rect,
+    )?;
+    Some((width, height, pixels.into_owned()))
+}
+
+/// Clips a display-local selection to a tightly packed top-down BGRA buffer. Rows that
+/// already occupy a single contiguous slice are borrowed directly from the source.
+pub fn crop_bgra_from_slice(
+    width_px: u32,
+    height_px: u32,
+    bgra: &[u8],
+    local_phys_rect: SelectionRect,
+) -> Option<(u32, u32, Cow<'_, [u8]>)> {
+    let src_stride = usize::try_from(width_px).ok()?.checked_mul(4)?;
+    if bgra.len() != src_stride.checked_mul(usize::try_from(height_px).ok()?)?
+        || local_phys_rect.is_empty()
+    {
         return None;
     }
 
-    let fw = i64::from(frame.width_px);
-    let fh = i64::from(frame.height_px);
+    let fw = i64::from(width_px);
+    let fh = i64::from(height_px);
     let sl = i64::from(local_phys_rect.x);
     let st = i64::from(local_phys_rect.y);
     let sr = sl.checked_add(i64::from(local_phys_rect.width))?;
@@ -44,11 +66,18 @@ pub fn crop_bgra_region(
     let out_h_u32 = u32::try_from(cb - ct).ok()?;
     let out_w = usize::try_from(out_w_u32).ok()?;
     let out_h = usize::try_from(out_h_u32).ok()?;
-    let src_stride = usize::try_from(frame.width_px).ok()?.checked_mul(4)?;
     let dst_row_bytes = out_w.checked_mul(4)?;
     let out_total_bytes = dst_row_bytes.checked_mul(out_h)?;
     let start_col_bytes = usize::try_from(cl).ok()?.checked_mul(4)?;
     let start_row = usize::try_from(ct).ok()?;
+
+    if dst_row_bytes == src_stride || out_h == 1 {
+        let start = start_row
+            .checked_mul(src_stride)?
+            .checked_add(start_col_bytes)?;
+        let end = start.checked_add(out_total_bytes)?;
+        return Some((out_w_u32, out_h_u32, Cow::Borrowed(bgra.get(start..end)?)));
+    }
 
     let mut cropped = Vec::with_capacity(out_total_bytes);
     for row_idx in 0..out_h {
@@ -57,11 +86,11 @@ pub fn crop_bgra_region(
             .checked_mul(src_stride)?
             .checked_add(start_col_bytes)?;
         let row_end = row_offset.checked_add(dst_row_bytes)?;
-        let slice = frame.bgra_bytes.get(row_offset..row_end)?;
+        let slice = bgra.get(row_offset..row_end)?;
         cropped.extend_from_slice(slice);
     }
 
-    Some((out_w_u32, out_h_u32, cropped))
+    Some((out_w_u32, out_h_u32, Cow::Owned(cropped)))
 }
 
 /// Collects all visible window / UI-element snap rectangles under `cursor_phys`, ordered from
@@ -139,6 +168,15 @@ pub fn encode_bgra_to_png_bytes(
     height: u32,
     bgra: &[u8],
 ) -> Result<Vec<u8>, PlatformError> {
+    encode_cropped_bgra_to_png_bytes(width, height, Cow::Borrowed(bgra))
+}
+
+/// Encodes BGRA to lossless PNG, reusing the input allocation when the pixels are owned.
+pub fn encode_cropped_bgra_to_png_bytes(
+    width: u32,
+    height: u32,
+    bgra: Cow<'_, [u8]>,
+) -> Result<Vec<u8>, PlatformError> {
     if width == 0 || height == 0 {
         return Err(PlatformError::Screenshot(
             "cannot encode empty screenshot region to PNG".to_owned(),
@@ -158,7 +196,7 @@ pub fn encode_bgra_to_png_bytes(
         )));
     }
 
-    let mut rgba = bgra.to_vec();
+    let mut rgba = bgra.into_owned();
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
@@ -197,6 +235,21 @@ mod tests {
             height_px: h,
             bgra_bytes: bgra,
         }
+    }
+
+    #[test]
+    fn full_width_bgra_crop_borrows_original_scanlines() {
+        let frame = make_frame(8, 6);
+        let (width, height, pixels) = crop_bgra_from_slice(
+            frame.width_px,
+            frame.height_px,
+            &frame.bgra_bytes,
+            SelectionRect::new(0, 2, 8, 3),
+        )
+        .expect("valid full-width crop");
+        assert_eq!((width, height), (8, 3));
+        assert_eq!(pixels.as_ptr(), frame.bgra_bytes[2 * 8 * 4..].as_ptr());
+        assert_eq!(pixels.len(), 8 * 3 * 4);
     }
 
     #[test]

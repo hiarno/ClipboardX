@@ -1,11 +1,12 @@
 //! Background single-writer engine actor ([`CoreEngineActor`]) decoupling UI threads from
 //! SQLite locks via a compact closure command channel ([`EngineCommand`]).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
@@ -30,6 +31,11 @@ type BoxedEngineTask = Box<dyn FnOnce(&mut CoreEngine) + Send + 'static>;
 /// Compact serialized command envelope processed sequentially by [`CoreEngineActor`].
 pub enum EngineCommand {
     Task(BoxedEngineTask),
+    PasteUsage {
+        id: ClipItemId,
+        target_app_name: Option<String>,
+        move_to_top: bool,
+    },
     Shutdown,
 }
 
@@ -165,6 +171,29 @@ impl CoreEngineActor {
         self.fire_logged("set_filter", move |e| e.set_filter(filter))
     }
 
+    /// Enqueues a search and returns its published snapshot to the callback on the actor thread.
+    /// A superseded request reports `Ok(None)` and keeps the last committed filter.
+    pub fn search(
+        &self,
+        filter: ViewFilterState,
+        cancelled: Arc<AtomicBool>,
+        try_unlock_trusted: bool,
+        complete: impl FnOnce(Result<Option<Arc<RenderSnapshot>>, ClipboardXError>) + Send + 'static,
+    ) -> Result<(), ClipboardXError> {
+        self.send(EngineCommand::Task(Box::new(move |engine| {
+            if try_unlock_trusted
+                && !cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                && let Err(err) = engine.try_unlock_vault_trusted()
+            {
+                tracing::warn!(error = %err, "trusted vault unlock failed");
+            }
+            let result = engine
+                .set_filter_cancellable(filter, &cancelled)
+                .map(|applied| applied.then(|| engine.current_snapshot()));
+            complete(result);
+        })))
+    }
+
     pub fn set_active_tab(&self, tab: FilterTab) -> Result<(), ClipboardXError> {
         self.fire_logged("set_active_tab", move |e| e.set_active_tab(tab))
     }
@@ -210,13 +239,18 @@ impl CoreEngineActor {
         self.exec(move |e| e.move_pinned_to(id, target_index))
     }
 
-    pub fn record_paste_usage(
+    /// Enqueues paste statistics and optional history promotion after the clipboard write.
+    pub fn enqueue_paste_usage(
         &self,
         id: ClipItemId,
         target_app_name: Option<String>,
         move_to_top: bool,
-    ) -> Result<bool, ClipboardXError> {
-        self.exec(move |e| e.record_paste_usage(id, target_app_name.as_deref(), move_to_top))
+    ) -> Result<(), ClipboardXError> {
+        self.send(EngineCommand::PasteUsage {
+            id,
+            target_app_name,
+            move_to_top,
+        })
     }
 
     pub fn update_alias(
@@ -396,6 +430,7 @@ impl CoreEngineActor {
 
     /// Zero-I/O FIFO round-trip barrier ensuring all previously queued fire-and-forget commands
     /// (such as `set_filter` or `lock_vault`) have been applied to the published snapshot.
+    /// Paste usage waiting for another SQLite writer is retried independently of the barrier.
     pub fn sync_barrier(&self) -> Result<(), ClipboardXError> {
         self.exec(|_| Ok(()))
     }
@@ -710,12 +745,99 @@ fn actor_closed_error() -> ClipboardXError {
     ))
 }
 
+struct PendingPasteUsage {
+    id: ClipItemId,
+    target_app_name: Option<String>,
+    move_to_top: bool,
+}
+
+const PASTE_RETRY_DELAY: Duration = Duration::from_millis(25);
+const PASTE_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+fn try_write_next_paste_usage(
+    engine: &mut CoreEngine,
+    pending: &mut VecDeque<PendingPasteUsage>,
+) -> bool {
+    let Some(usage) = pending.front() else {
+        return true;
+    };
+    match engine.try_record_paste_usage(
+        usage.id,
+        usage.target_app_name.as_deref(),
+        usage.move_to_top,
+    ) {
+        Ok(None) => return false,
+        Ok(Some(_)) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "CoreEngineActor record_paste_usage failed");
+        }
+    }
+    pending.pop_front();
+    true
+}
+
+fn flush_paste_usage_on_shutdown(
+    engine: &mut CoreEngine,
+    pending: &mut VecDeque<PendingPasteUsage>,
+) {
+    let deadline = Instant::now() + PASTE_SHUTDOWN_BUDGET;
+    while !pending.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                remaining = pending.len(),
+                "SQLite contention prevented finishing paste statistics at shutdown"
+            );
+            return;
+        }
+        if !try_write_next_paste_usage(engine, pending) {
+            thread::sleep(PASTE_RETRY_DELAY.min(remaining));
+        }
+    }
+}
+
 fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
-    while let Ok(cmd) = rx.recv() {
+    let mut pending = VecDeque::<PendingPasteUsage>::new();
+    let mut retry_at = Instant::now();
+    loop {
+        if !pending.is_empty()
+            && Instant::now() >= retry_at
+            && !try_write_next_paste_usage(&mut engine, &mut pending)
+        {
+            retry_at = Instant::now() + PASTE_RETRY_DELAY;
+        }
+
+        let cmd = if pending.is_empty() {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(retry_at.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => cmd,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        };
         match cmd {
             EngineCommand::Task(task) => task(&mut engine),
+            EngineCommand::PasteUsage {
+                id,
+                target_app_name,
+                move_to_top,
+            } => {
+                if pending.is_empty() {
+                    retry_at = Instant::now();
+                }
+                pending.push_back(PendingPasteUsage {
+                    id,
+                    target_app_name,
+                    move_to_top,
+                });
+            }
             EngineCommand::Shutdown => break,
         }
     }
+    flush_paste_usage_on_shutdown(&mut engine, &mut pending);
     engine.checkpoint_wal_passive();
 }

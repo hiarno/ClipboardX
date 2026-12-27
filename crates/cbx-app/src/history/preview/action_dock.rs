@@ -348,6 +348,7 @@ pub(super) fn render_clean_action_bar(
     let zh = is_zh_locale();
 
     let id = item.summary.id;
+    let kind = item.summary.kind;
     let is_favorited = item.summary.is_favorite;
     let is_top_pinned = item.summary.is_top_pinned();
     let has_alias_or_group = !item.summary.alias.trim().is_empty()
@@ -380,8 +381,8 @@ pub(super) fn render_clean_action_bar(
         is_editable_text,
     );
 
-    let on_paste = Rc::clone(&callbacks.on_copy);
-    let on_paste_plain = Rc::clone(&callbacks.on_copy);
+    let on_paste = Rc::clone(&callbacks.on_paste);
+    let on_paste_plain = Rc::clone(&callbacks.on_paste);
     let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
     let on_open_url = Rc::clone(&callbacks.on_open_url);
     let on_run_ocr = Rc::clone(&callbacks.on_run_ocr);
@@ -417,7 +418,7 @@ pub(super) fn render_clean_action_bar(
             &layout,
             ui_scale,
             palette,
-            move |_, _, _| on_paste(id, false),
+            move |_, _, cx| on_paste(id, kind, false, cx),
         ));
 
     if let Some(snippet) = props.selected_snippet.clone() {
@@ -678,7 +679,7 @@ pub(super) fn render_clean_action_bar(
                         false,
                         ui_scale,
                         palette,
-                        move |_, _, _| on_paste_plain(id, true),
+                        move |_, _, cx| on_paste_plain(id, kind, true, cx),
                     ))
                     .child(action_dock_soft_btn(
                         "preview-act-clean",
@@ -700,7 +701,7 @@ pub(super) fn render_clean_action_bar(
                         plain_tip,
                         ui_scale,
                         palette,
-                        move |_, _, _| on_paste_plain(id, true),
+                        move |_, _, cx| on_paste_plain(id, kind, true, cx),
                     ))
                     .child(action_dock_soft_btn(
                         "preview-act-clean",
@@ -722,7 +723,7 @@ pub(super) fn render_clean_action_bar(
                         plain_tip,
                         ui_scale,
                         palette,
-                        move |_, _, _| on_paste_plain(id, true),
+                        move |_, _, cx| on_paste_plain(id, kind, true, cx),
                     ))
                     .child(adaptive_dock_icon_btn(
                         "preview-act-clean",

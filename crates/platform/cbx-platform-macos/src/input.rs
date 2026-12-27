@@ -488,6 +488,7 @@ impl InputBackend for MacosInputBackend {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        ax_cg::preload_paste_v_keycode();
         register_hotkey_slots(slots, required_slot, on_issue)
     }
 }

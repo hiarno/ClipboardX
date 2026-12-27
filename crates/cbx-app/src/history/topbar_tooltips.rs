@@ -1,7 +1,7 @@
 //! Tooltip catalog, dynamic state resolver, and GPUI attachment helper for the icon-only
 //! top-toolbar controls in the main history panel.
 
-use cbx_model::ShortcutAction;
+use cbx_model::{ShortcutAction, WindowShortcut};
 use cbx_ui_primitives::{COMPACT_TOOLTIP_SHOW_DELAY, ThemePalette, build_compact_tooltip};
 use gpui_kit::{SharedString, StatefulInteractiveElement};
 
@@ -96,14 +96,19 @@ pub(super) fn resolve_topbar_tooltip_spec(
             } else {
                 crate::t!("topbar.settings").into_owned()
             },
-            shortcut: None,
+            shortcut: ctx
+                .primary_is_command
+                .then(|| WindowShortcut::OpenSettings.command_label().to_owned()),
         },
         TopbarIconButton::ClosePanel => TopbarTooltipSpec {
             label: crate::t!("topbar.tooltip_close_panel").into_owned(),
             shortcut: Some(
-                ShortcutAction::HideOrClearSearch
-                    .cheatsheet_label(ctx.primary_is_command)
-                    .to_owned(),
+                if ctx.primary_is_command {
+                    WindowShortcut::Close.command_label()
+                } else {
+                    ShortcutAction::HideOrClearSearch.cheatsheet_label(false)
+                }
+                .to_owned(),
             ),
         },
     }

@@ -98,7 +98,7 @@ pub enum UiEvent {
     WorkerAdvancePasteQueue,
     WorkerQueueClipCaptured(ClipItemId),
     WorkerHotkeyIssueUpdated,
-    WorkerOpenSettings(Option<SettingsTab>),
+    OpenSettings(Option<SettingsTab>),
     WorkerHistoryReload,
     WorkerPausedChanged(bool),
     WorkerIgnoreNextCopyChanged(bool),
@@ -466,7 +466,7 @@ impl AppRuntime {
                         }
                         UiEvent::WorkerHotkeyIssueUpdated
                     }
-                    WorkerPushEvent::OpenSettings(tab) => UiEvent::WorkerOpenSettings(tab),
+                    WorkerPushEvent::OpenSettings(tab) => UiEvent::OpenSettings(tab),
                     WorkerPushEvent::HistoryUpdated => UiEvent::WorkerHistoryReload,
                     WorkerPushEvent::PausedChanged(p) => UiEvent::WorkerPausedChanged(p),
                     WorkerPushEvent::IgnoreNextCopyChanged(a) => {
@@ -1289,7 +1289,7 @@ impl AppRuntime {
         if !should_refresh_foreground_app_metadata(prev_token, token, has_cached_app) {
             return;
         }
-        let app_info = self.platform.window_focus.query_active_window_info();
+        let app_info = self.platform.window_focus.query_active_app_info();
         if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty()) {
             if let Ok(mut guard) = self.last_foreground_app.lock() {
                 *guard = Some(app_name.clone());

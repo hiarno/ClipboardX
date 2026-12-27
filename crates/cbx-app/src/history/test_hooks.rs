@@ -162,13 +162,81 @@ mod regression_tests {
     use std::rc::Rc;
 
     use cbx_model::{ClipItemId, FilterTab};
-    use cbx_shell_fsm::FocusTarget;
+    use cbx_shell_fsm::{FocusTarget, SearchFocusTrigger};
     use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
 
     use super::*;
-    use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
-    use crate::history::{ActiveOverlay, preview_text_fingerprint};
+    use crate::headless_ui_tests::{
+        IsolatedTestDir, acquire_headless_ui_test_lock, click_debug_selector, ingest_text,
+        redraw_headless,
+    };
+    use crate::history::{ActiveOverlay, PanelRequest, preview_text_fingerprint};
     use crate::runtime::AppRuntime;
+
+    #[gpui_kit::test]
+    fn compact_history_supports_mac_window_shortcuts_and_close_button(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("compact_history_window_shortcuts");
+        let runtime = AppRuntime::new_for_headless_ui_test(dir.path()).expect("isolated runtime");
+        runtime.update_config(|cfg| {
+            cfg.window.is_compact_mode = true;
+        });
+        cx.update(gpui_kit::init);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&requests);
+        let rt = Rc::clone(&runtime);
+        let handle = cx.open_window(size(px(300.0), px(500.0)), move |window, cx| {
+            let panel = cx.new(|cx| {
+                let view = HistoryPanel::new(
+                    rt,
+                    Rc::new(move |request| sink.borrow_mut().push(request)),
+                    window,
+                    cx,
+                );
+                view.focus_for_trigger(SearchFocusTrigger::PanelSummonOrRestore, window, cx);
+                view
+            });
+            cbx_ui_primitives::BorderlessWindowRoot::new(panel, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        redraw_headless(&mut vcx);
+        let is_command = crate::platform_bridge::primary_modifier_is_command();
+        assert_eq!(vcx.debug_bounds("btn-close").is_some(), is_command);
+        requests.borrow_mut().clear();
+        vcx.simulate_keystrokes("cmd-,");
+        vcx.run_until_parked();
+        assert_eq!(
+            requests
+                .borrow()
+                .iter()
+                .any(|request| matches!(request, PanelRequest::OpenSettings)),
+            is_command,
+        );
+        requests.borrow_mut().clear();
+        vcx.simulate_keystrokes("cmd-w");
+        vcx.run_until_parked();
+        assert_eq!(
+            requests
+                .borrow()
+                .iter()
+                .any(|request| matches!(request, PanelRequest::HideWindow)),
+            is_command,
+        );
+        if is_command {
+            requests.borrow_mut().clear();
+            click_debug_selector(&mut vcx, "btn-close", gpui_kit::Modifiers::none());
+            assert!(
+                requests
+                    .borrow()
+                    .iter()
+                    .any(|request| matches!(request, PanelRequest::HideWindow))
+            );
+        }
+        runtime.shutdown_gracefully();
+        runtime.engine.shutdown();
+    }
 
     #[test]
     fn preview_text_fingerprint_is_content_addressed_not_pointer_addressed() {

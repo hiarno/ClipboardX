@@ -5,6 +5,7 @@ app:
 search:
   placeholder_slim: "搜索历史 / 账号..."
   count_items: "%{count} 条"
+  searching: "正在搜索…"
   empty_title: "暂无匹配记录"
   empty_hint: "复制任意文本、图片、代码或文件即可自动安全入库"
   invalid_regex_title: "正则表达式语法无效"

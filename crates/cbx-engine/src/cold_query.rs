@@ -47,6 +47,36 @@ pub fn query_summaries_with_search_context(
     ctx: SearchContext<'_>,
     limit: usize,
 ) -> Result<Vec<ClipSummary>, ClipboardXError> {
+    query_summaries_with_spec(
+        store,
+        ColdSearchQuery {
+            tab,
+            group_id,
+            free_text: query,
+            tag_filters: &[],
+            app_filter: None,
+            exclude_favorites: hide_favorites_in_all,
+            limit,
+            cancelled: None,
+        },
+        ctx,
+    )
+}
+
+pub(crate) fn query_summaries_with_spec(
+    store: &HistoryStore,
+    request: ColdSearchQuery<'_>,
+    ctx: SearchContext<'_>,
+) -> Result<Vec<ClipSummary>, ClipboardXError> {
+    let ColdSearchQuery {
+        tab,
+        group_id,
+        free_text: query,
+        exclude_favorites: hide_favorites_in_all,
+        limit,
+        cancelled,
+        ..
+    } = request;
     if limit == 0 || tab == FilterTab::Accounts {
         return Ok(Vec::new());
     }
@@ -94,6 +124,7 @@ pub fn query_summaries_with_search_context(
         app_filter: parsed.app_filter.as_deref(),
         exclude_favorites,
         limit: usize::MAX / 2,
+        cancelled,
     };
     let candidates = if let Some(ref pat) = parsed.regex_pattern {
         let Some(re) = compile_safe_regex(pat) else {
