@@ -1368,6 +1368,7 @@ impl ShellController {
 
     pub(super) fn close_all_pin_stickers(&mut self, cx: &mut App) {
         self.pending_sticker_clips.clear();
+        self.stickers_hidden = false;
         for (_, handle, native, view) in self.pin_stickers.drain(..) {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));

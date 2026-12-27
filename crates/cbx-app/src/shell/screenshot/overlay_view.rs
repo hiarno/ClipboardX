@@ -1130,6 +1130,20 @@ impl ScreenshotOverlayView {
         (self.on_outcome)(outcome);
     }
 
+    /// Re-enable editing without discarding the frozen frame or committed annotation history.
+    pub(crate) fn restore_failed_commit(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let Some(selection) = self.pending_preview else {
+            return false;
+        };
+        if !self.fsm.restore_failed_commit(selection) {
+            return false;
+        }
+        self.pending_preview = None;
+        self.emitted = false;
+        cx.notify();
+        true
+    }
+
     pub(super) fn clear_selection_overlays(
         &mut self,
         window: &mut Window,
@@ -1161,7 +1175,7 @@ impl ScreenshotOverlayView {
         // Snapshot committed annotations BEFORE `clear_selection_overlays` resets the annotation
         // store on the `Selected -> Idle` commit transition; otherwise exported PNGs lose all marks.
         if let ScreenshotEffect::Commit {
-            action: ScreenshotAction::Pin | ScreenshotAction::Copy,
+            action: ScreenshotAction::Pin | ScreenshotAction::Copy | ScreenshotAction::Save,
             selection,
         } = &effect
         {

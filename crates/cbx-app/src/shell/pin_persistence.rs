@@ -474,14 +474,16 @@ impl PinStickerView {
         };
         let phys_x = (next_origin.0 * scale).round() as i32;
         let phys_y = (next_origin.1 * scale).round() as i32;
-        if !self
-            .runtime
-            .platform
-            .window_frame
-            .move_window_visual_to(handle, phys_x, phys_y)
-        {
-            return false;
-        }
+        let platform = Arc::clone(&self.runtime.platform);
+        cx.spawn(async move |_, _| {
+            if !platform
+                .window_frame
+                .move_window_visual_to(handle, phys_x, phys_y)
+            {
+                tracing::warn!("failed to move pin sticker");
+            }
+        })
+        .detach();
         self.gesture_state.nudge_origin = Some((next_origin.0, next_origin.1, Instant::now()));
         self.schedule_pin_persist(cx);
         cx.notify();
@@ -619,6 +621,10 @@ impl ShellController {
                             );
                             return (None, false);
                         }
+                        if shell.stickers_hidden {
+                            shell.toggle_all_stickers_hidden(cx);
+                            shell.stickers_hidden = false;
+                        }
                         shell.pin_stickers.push((
                             sticker_id,
                             handle.into(),
@@ -681,6 +687,7 @@ impl ShellController {
                             handle,
                             pos.origin_x,
                             pos.origin_y,
+                            (pos.fallback_phys_x, pos.fallback_phys_y),
                         )
                     });
                 if !opened_ok {
@@ -812,6 +819,9 @@ impl ShellController {
                     true
                 }
             });
+            if self.pin_stickers.is_empty() {
+                self.stickers_hidden = false;
+            }
             self.persist_pin_stickers(cx);
         }
     }

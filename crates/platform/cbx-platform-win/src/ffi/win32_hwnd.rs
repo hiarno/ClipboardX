@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi::subclass_table::global_subclass_chain_table;
-use cbx_model::{BASE_DPI, ScreenPoint, ScreenRect, WindowRole};
+use cbx_model::{BASE_DPI, NativeWindowHandle, ScreenPoint, ScreenRect, WindowRole};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -23,11 +23,76 @@ use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY,
-    WNDPROC, WS_EX_NOACTIVATE,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, PostMessageW,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_DISPLAY_AFFINITY, WM_APP, WM_NCDESTROY, WNDPROC, WS_EX_NOACTIVATE,
 };
 use windows::core::{PCSTR, PCWSTR};
+
+pub(crate) const WM_NUDGE_PIN_STICKER: u32 = WM_APP + 0x55;
+
+/// Queue logical deltas, resolving position and DPI only when the owner thread handles them.
+pub(crate) fn post_sticker_nudge(handle: NativeWindowHandle, dx: f32, dy: f32) -> bool {
+    let NativeWindowHandle::Win32Hwnd(raw) = handle else {
+        return false;
+    };
+    if !dx.is_finite() || !dy.is_finite() || !is_hwnd_live(raw.get() as usize) {
+        return false;
+    }
+    let hwnd = HWND(raw.get() as *mut core::ffi::c_void);
+    // SAFETY: Integer logical deltas contain no pointers; the HWND owns the message queue.
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_NUDGE_PIN_STICKER,
+            WPARAM(dx.round() as i32 as usize),
+            LPARAM(dy.round() as i32 as isize),
+        )
+        .is_ok()
+    }
+}
+
+pub(crate) fn sticker_nudge_origin(hwnd: HWND, dx: i32, dy: i32) -> Option<ScreenPoint> {
+    let mut rect = RECT::default();
+    // SAFETY: Read-only window geometry query using stack storage.
+    unsafe {
+        GetWindowRect(hwnd, &mut rect).ok()?;
+    }
+    let scale = f64::from(query_window_dpi(hwnd).max(48)) / f64::from(BASE_DPI);
+    Some((
+        rect.left
+            .saturating_add((f64::from(dx) * scale).round() as i32),
+        rect.top
+            .saturating_add((f64::from(dy) * scale).round() as i32),
+    ))
+}
+
+/// Reveal an already positioned sticker synchronously outside UI borrows.
+pub(crate) fn reveal_positioned_sticker(handle: NativeWindowHandle) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    };
+    let NativeWindowHandle::Win32Hwnd(raw) = handle else {
+        return false;
+    };
+    if !is_hwnd_live(raw.get() as usize) {
+        return false;
+    }
+    let hwnd = HWND(raw.get() as *mut core::ffi::c_void);
+    // SAFETY: The live owner-thread window has already been positioned.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        )
+        .is_ok()
+    }
+}
 
 /// Encodes a UTF-8 string into a NUL-terminated UTF-16 buffer stripping embedded NUL code units.
 pub(crate) fn encode_utf16_nul(text: &str) -> Vec<u16> {

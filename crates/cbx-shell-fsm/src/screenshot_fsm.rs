@@ -152,6 +152,21 @@ impl ScreenshotFsm {
         }
     }
 
+    /// Restores the committed selection after an unsuccessful external side effect.
+    pub fn restore_failed_commit(&mut self, selection: SelectionRect) -> bool {
+        if self.state != ScreenshotState::Idle
+            || selection.is_empty()
+            || selection.clamp_to_bounds(self.display_bounds) != selection
+        {
+            return false;
+        }
+        self.state = ScreenshotState::Selected {
+            selection,
+            drag: None,
+        };
+        true
+    }
+
     /// Applies one pure input event and returns any resulting terminal [`ScreenshotEffect`].
     pub fn transition(&mut self, input: ScreenshotInput) -> ScreenshotEffect {
         match input {

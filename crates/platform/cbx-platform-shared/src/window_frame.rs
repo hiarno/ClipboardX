@@ -208,7 +208,13 @@ pub trait WindowFrameBackend: Send + Sync {
     }
 
     /// Positions, paints, and reveals a hidden screenshot sticker outside any UI borrows.
-    fn show_positioned_sticker(&self, _handle: NativeWindowHandle, _x: f32, _y: f32) -> bool {
+    fn show_positioned_sticker(
+        &self,
+        _handle: NativeWindowHandle,
+        _x: f32,
+        _y: f32,
+        _physical: ScreenPoint,
+    ) -> bool {
         false
     }
 

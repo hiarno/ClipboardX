@@ -60,7 +60,7 @@ mod win_impl {
     };
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
@@ -69,9 +69,10 @@ mod win_impl {
         SRCCOPY, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        EnumWindows, GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowDisplayAffinity,
+        WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
     use windows::core::BOOL;
 
@@ -460,7 +461,107 @@ mod win_impl {
         areas
     }
 
-    pub(super) fn capture_all_displays() -> Result<Vec<CapturedDisplayFrame>, String> {
+    static CAPTURE_EXCLUSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn window_capture_affinity(hwnd: HWND) -> Option<u32> {
+        let mut affinity = 0;
+        // SAFETY: Query writes a single u32 for a live HWND.
+        unsafe {
+            GetWindowDisplayAffinity(hwnd, &mut affinity).ok()?;
+        }
+        Some(affinity)
+    }
+
+    /// Temporarily excludes visible own non-sticker windows without relaxing privacy protection.
+    struct OwnWindowExclusions {
+        changed: Vec<HWND>,
+    }
+
+    impl OwnWindowExclusions {
+        fn acquire() -> Result<Self, String> {
+            unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let mut pid = 0;
+                // SAFETY: EnumWindows invokes this synchronously with the stack-pinned vector.
+                unsafe {
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == std::process::id()
+                        && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                    {
+                        (&mut *(lparam.0 as *mut Vec<HWND>)).push(hwnd);
+                    }
+                }
+                BOOL(1)
+            }
+            let mut hwnds = Vec::<HWND>::new();
+            // SAFETY: Callback cannot outlive this vector.
+            unsafe {
+                EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut _ as isize))
+                    .map_err(|err| err.to_string())?;
+            }
+            let stickers = global_window_roles().pin_stickers();
+            let mut guard = Self {
+                changed: Vec::new(),
+            };
+            for hwnd in hwnds {
+                if stickers.contains(&(hwnd.0 as usize)) {
+                    continue;
+                }
+                // GetWindowDisplayAffinity can reject non-layered HWNDs. The process
+                // owns the capture-protection policy; never clear a known protected affinity.
+                if window_capture_affinity(hwnd).is_some_and(|value| value != WDA_NONE.0) {
+                    continue;
+                }
+                // SAFETY: HWND is a visible top-level window owned by this process.
+                unsafe {
+                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                        .map_err(|err| err.to_string())?;
+                }
+                if !cbx_platform_shared::global_window_chrome().desired_capture_protection() {
+                    guard.changed.push(hwnd);
+                }
+            }
+            // SAFETY: Wait for DWM to acknowledge the exclusion before BitBlt.
+            unsafe {
+                DwmFlush().map_err(|err| err.to_string())?;
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for OwnWindowExclusions {
+        fn drop(&mut self) {
+            if cbx_platform_shared::global_window_chrome().desired_capture_protection() {
+                return;
+            }
+            for hwnd in self.changed.drain(..) {
+                let mut pid = 0;
+                // SAFETY: Restore only still-owned HWNDs whose temporary affinity remains installed.
+                unsafe {
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == std::process::id()
+                        && window_capture_affinity(hwnd)
+                            .is_none_or(|value| value == WDA_EXCLUDEFROMCAPTURE.0)
+                        && let Err(err) = SetWindowDisplayAffinity(hwnd, WDA_NONE)
+                    {
+                        tracing::warn!(error = %err, "failed to restore screenshot window affinity");
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn capture_all_displays(
+        exclude_own_windows: bool,
+    ) -> Result<Vec<CapturedDisplayFrame>, String> {
+        let _lock = CAPTURE_EXCLUSION_LOCK
+            .lock()
+            .map_err(|_| "capture exclusion lock poisoned".to_owned())?;
+        let _exclusions = if exclude_own_windows {
+            Some(OwnWindowExclusions::acquire()?)
+        } else {
+            None
+        };
         unsafe extern "system" fn enum_monitor_rects_cb(
             hmonitor: HMONITOR,
             _hdc: HDC,
@@ -591,7 +692,9 @@ mod win_impl {
             }
             if ctx.exclude_own_windows
                 && pid == ctx.own_pid
-                && !ctx.stickers.contains(&(hwnd.0 as usize))
+                && (!ctx.stickers.contains(&(hwnd.0 as usize))
+                    || cbx_platform_shared::global_window_chrome().desired_capture_protection()
+                    || window_capture_affinity(hwnd).is_some_and(|value| value != WDA_NONE.0))
             {
                 return BOOL(1);
             }
@@ -688,9 +791,9 @@ impl DisplayBackend for WinDisplayBackend {
 
     fn capture_all_displays(
         &self,
-        _exclude_own_windows: bool,
+        exclude_own_windows: bool,
     ) -> Vec<cbx_model::CapturedDisplayFrame> {
-        win_impl::capture_all_displays().unwrap_or_else(|err| {
+        win_impl::capture_all_displays(exclude_own_windows).unwrap_or_else(|err| {
             tracing::warn!(error = %err, "Windows screenshot capture failed");
             Vec::new()
         })

@@ -30,6 +30,42 @@ use proptest::test_runner::{Config, TestCaseError, TestRunner};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn latest_history_ignores_pin_order_and_current_view_filter() -> TestResult {
+    let dir = TempDirGuard::new("latest_history_independent")?;
+    let (history, vault) = open_services(dir.path())?;
+    let engine = CoreEngine::with_options(history, vault, AppConfig::default(), 64, None)?;
+    let actor = CoreEngineActor::spawn(engine)?;
+    assert_eq!(actor.latest_active_clip_id()?, None);
+    let ingest = |plain: &str, captured_at_ms| {
+        actor.ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: plain.to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: None,
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms,
+        })
+    };
+    let old = ingest("old pinned item", 10_000)?.ok_or("missing old item")?;
+    let latest = ingest("newest item", 20_000)?.ok_or("missing newest item")?;
+    actor.pin_item(old)?;
+    assert_eq!(
+        actor.current_snapshot().clips.first().map(|clip| clip.id),
+        Some(old)
+    );
+    actor.set_active_tab(FilterTab::Image)?;
+    actor.sync_barrier()?;
+    assert!(actor.current_snapshot().clips.is_empty());
+    assert_eq!(actor.latest_active_clip_id()?, Some(latest));
+    actor.delete_item(latest)?;
+    assert_eq!(actor.latest_active_clip_id()?, Some(old));
+    actor.shutdown();
+    Ok(())
+}
+
+#[test]
 fn paste_usage_returns_while_history_writes_are_locked() -> TestResult {
     let dir = TempDirGuard::new("paste_usage_writer_lock")?;
     let (history, vault) = open_services(dir.path())?;

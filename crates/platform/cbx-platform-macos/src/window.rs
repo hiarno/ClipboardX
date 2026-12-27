@@ -944,7 +944,13 @@ mod macos_impl {
             true
         }
 
-        fn show_positioned_sticker(&self, handle: NativeWindowHandle, x: f32, y: f32) -> bool {
+        fn show_positioned_sticker(
+            &self,
+            handle: NativeWindowHandle,
+            x: f32,
+            y: f32,
+            _physical: cbx_model::ScreenPoint,
+        ) -> bool {
             crate::ffi::overlay_window::show_positioned_sticker(handle, x, y)
         }
 

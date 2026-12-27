@@ -90,6 +90,19 @@ fn headless_screenshot_pin_commit_preserves_text_annotation(cx: &mut TestAppCont
             assert!(!ov.annotations.items.is_empty());
         });
     });
+    let _ = vcx.update_window(win.into(), |_, window, cx| {
+        view.update(cx, |ov, cx| {
+            assert!(ov.restore_failed_commit(cx));
+            assert_eq!(
+                ov.fsm.active_selection(),
+                Some(SelectionRect::new(60, 60, 300, 200))
+            );
+            assert!(ov.pending_preview.is_none());
+            assert!(!ov.emitted);
+            assert!(!ov.annotations.items.is_empty());
+            ov.trigger_commit(ScreenshotAction::Copy, window, cx);
+        });
+    });
     let Ok(keystroke) = Keystroke::parse("escape") else {
         panic!("Escape must parse");
     };
@@ -110,8 +123,8 @@ fn headless_screenshot_pin_commit_preserves_text_annotation(cx: &mut TestAppCont
     let captured = outcomes.borrow();
     assert_eq!(
         captured.len(),
-        2,
-        "expected pin commit followed by cancellation"
+        3,
+        "expected pin commit, retried copy, then cancellation"
     );
     assert!(matches!(
         captured.as_slice(),
@@ -119,7 +132,7 @@ fn headless_screenshot_pin_commit_preserves_text_annotation(cx: &mut TestAppCont
             action: ScreenshotAction::Pin,
             annotations,
             ..
-        }, ScreenshotOutcome::Cancelled] if annotations.iter().any(|it| matches!(
+        }, ScreenshotOutcome::Commit { action: ScreenshotAction::Copy, annotations: retried, .. }, ScreenshotOutcome::Cancelled] if annotations == retried && annotations.iter().any(|it| matches!(
             &it.kind,
             AnnotationKind::Text { text, .. } if text == "PinText"
         ))

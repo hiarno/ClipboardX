@@ -568,6 +568,11 @@ impl CoreEngineActor {
         self.exec(move |e| e.load_cold_clip(id))
     }
 
+    /// Resolves the latest active history item without changing the current view filter.
+    pub fn latest_active_clip_id(&self) -> Result<Option<ClipItemId>, ClipboardXError> {
+        self.exec(|engine| Ok(engine.store().clips().latest_active_clip_id()?))
+    }
+
     /// Returns all unprotected (neither favorited nor top-pinned) clip IDs matching `filter`
     /// without mutating the actor's active view filter or publishing a snapshot.
     pub fn query_unprotected_ids_for_filter(

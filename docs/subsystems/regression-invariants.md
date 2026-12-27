@@ -140,3 +140,7 @@ cargo test -p cbx-shell-fsm --test fsm_model_check exhaustive_bfs -- --nocapture
 | `ee90e78` `4784f65` | 桌面贴图与 DWM 窗口行为 | M | 待环境验证 |
 | `13aa604` | 快捷键冲突与平台降级 | R | `fourth_queue_hotkey_slot_validates_conflicts_degrades_gracefully_and_supports_win_hooks` |
 | `aa28f63` | Ditto 浮点置顶列与界面颜色 | P+R+M | `regression_real_sticky_columns_and_group_pinning_to_favorites`<br>`property_ditto_favorites_match_any_positive_sticky_column_or_retention_flag` |
+
+## 截图提交与贴图
+
+F3 贴图独立于当前历史视图、筛选和置顶排序，按活动记录更新时间及 ID 取得最新历史项。复制、保存或贴图仅在提交成功后关闭截图会话；失败或取消保存须恢复选区和标注编辑状态，过期异步回调不得影响新会话。手动创建贴图时恢复已隐藏的贴图组；关闭最后一张贴图或全部贴图时重置隐藏状态。

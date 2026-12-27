@@ -521,17 +521,20 @@ pub(super) fn execute_copy_action(
             if shell.screenshot_session_gen.load(Ordering::Acquire) != session {
                 return;
             }
-            shell.close_all_screenshot_overlays(cx);
-            shell.restore_focus_after_screenshot(cx);
             match &written {
-                Ok(Some(_)) => sink.push_toast(crate::t!("screenshot.copied_toast").into_owned()),
+                Ok(Some(_)) => {
+                    shell.close_all_screenshot_overlays(cx);
+                    shell.restore_focus_after_screenshot(cx);
+                    sink.push_toast(crate::t!("screenshot.copied_toast").into_owned());
+                }
                 Err(error) => {
+                    shell.restore_failed_screenshot_commit(cx);
                     tracing::warn!(%error, "screenshot clipboard write failed");
                     sink.push_toast(
                         crate::t!("screenshot.copy_failed", error = error.as_str()).into_owned(),
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => shell.restore_failed_screenshot_commit(cx),
             }
         });
 
@@ -652,14 +655,15 @@ pub(crate) fn execute_ocr_action(
 /// Crops `selection` and saves PNG off the UI thread either directly into the configured
 /// `screenshot_save_dir` or via the native save-file dialog (`cx.prompt_for_new_path`).
 pub(crate) fn execute_save_action(
-    runtime: &Rc<AppRuntime>,
+    shell: &mut ShellController,
     frame: ScreenshotFrameSource,
     selection: SelectionRect,
     annotations: Vec<AnnotationItem>,
     cx: &mut App,
 ) {
-    let cfg = runtime.snapshot_config();
-    let configured_dir = cfg
+    let runtime = Rc::clone(&shell.runtime);
+    let configured_dir = runtime
+        .snapshot_config()
         .portable
         .screenshot_save_dir
         .as_deref()
@@ -668,91 +672,107 @@ pub(crate) fn execute_save_action(
         .map(PathBuf::from);
     let suggested = format!("clipboardx-screenshot-{}.png", now_epoch_ms());
     let sink = runtime.event_sink();
-
-    if let Some(dir) = configured_dir {
-        let sink_err = sink.clone();
-        let _ = spawn_tracked_task(
-            "cbx-screenshot-save",
-            move || {
-                let encoded = match crop_and_encode_selection(&frame, selection, &annotations) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        sink.push_toast(
-                            crate::t!("screenshot.save_failed", error = err).into_owned(),
-                        );
-                        return;
-                    }
-                };
-                if let Err(err) = std::fs::create_dir_all(&dir) {
-                    sink.push_toast(
-                        crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
-                    );
-                    return;
-                }
-                let target = dir.join(&suggested);
-                match cbx_engine::write_bytes_atomic(&target, &encoded.png_bytes) {
-                    Ok(()) => {
-                        sink.push_toast(
-                            crate::t!("screenshot.saved_toast", name = suggested).into_owned(),
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "screenshot direct save failed");
-                        sink.push_toast(
-                            crate::t!("screenshot.save_failed", error = err.to_string())
-                                .into_owned(),
-                        );
-                    }
-                }
-            },
-            move |err| {
-                sink_err.push_toast(
-                    crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
-                );
-            },
-        );
-        return;
-    }
-
+    let weak_shell = shell.weak_self.clone();
+    let generation = Arc::clone(&shell.screenshot_session_gen);
+    let session = generation.load(Ordering::Acquire);
+    let platform = Arc::clone(&runtime.platform);
+    let native_overlays: Vec<_> = shell
+        .screenshot_overlays
+        .iter()
+        .filter_map(|overlay| overlay.native)
+        .collect();
     let encode_task = cx
         .background_executor()
         .spawn(async move { crop_and_encode_selection(&frame, selection, &annotations) });
-
+    let dialog_needed = configured_dir.is_none();
     let default_dir = runtime.backup_dir();
-    let modal_guard = runtime.enter_modal_dialog();
-    let path_rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+    let modal_guard = dialog_needed.then(|| runtime.enter_modal_dialog());
     cx.spawn(async move |cx| {
-        let _modal_guard = modal_guard;
-        let Ok(Ok(Some(path))) = path_rx.await else {
-            return;
+        let modal_guard = modal_guard;
+        let path = if let Some(dir) = configured_dir {
+            Ok(Some(dir.join(&suggested)))
+        } else {
+            let mut hidden = true;
+            for &native in &native_overlays {
+                hidden &= platform.window_frame.set_window_visible(native, false);
+            }
+            if hidden {
+                match cx
+                    .update(|cx| cx.prompt_for_new_path(&default_dir, Some(&suggested)))
+                    .await
+                {
+                    Ok(Ok(path)) => Ok(path),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                Err("failed to hide screenshot overlay for save dialog".to_owned())
+            }
         };
-        let encoded = match encode_task.await {
-            Ok(res) => res,
-            Err(err) => {
-                sink.push_toast(crate::t!("screenshot.save_failed", error = err).into_owned());
+        drop(modal_guard);
+        let result = match path {
+            Ok(Some(path)) if generation.load(Ordering::Acquire) == session => {
+                match encode_task.await {
+                    Ok(encoded) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&suggested)
+                            .to_owned();
+                        cx.background_executor()
+                            .spawn(async move {
+                                if generation.load(Ordering::Acquire) != session {
+                                    return Ok(None);
+                                }
+                                if !dialog_needed && let Some(dir) = path.parent() {
+                                    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+                                }
+                                cbx_engine::write_bytes_atomic(&path, &encoded.png_bytes)
+                                    .map_err(|err| err.to_string())?;
+                                Ok(Some(name))
+                            })
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(err) => Err(err),
+        };
+        cx.update(|cx| {
+            let Some(ctrl) = weak_shell.upgrade() else {
+                return;
+            };
+            let mut shell = ctrl.borrow_mut();
+            if shell.screenshot_session_gen.load(Ordering::Acquire) != session {
                 return;
             }
-        };
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&suggested)
-            .to_owned();
-        let write_result = cx
-            .background_executor()
-            .spawn(async move { cbx_engine::write_bytes_atomic(&path, &encoded.png_bytes) })
-            .await;
-        match write_result {
-            Ok(()) => {
-                sink.push_toast(crate::t!("screenshot.saved_toast", name = file_name).into_owned());
+            match result {
+                Ok(Some(name)) => {
+                    shell.close_all_screenshot_overlays(cx);
+                    shell.restore_focus_after_screenshot(cx);
+                    sink.push_toast(crate::t!("screenshot.saved_toast", name = name).into_owned());
+                }
+                result => {
+                    if dialog_needed {
+                        for &native in &native_overlays {
+                            if !platform.window_frame.set_window_visible(native, true) {
+                                tracing::warn!(
+                                    "failed to reveal screenshot overlay after save dialog"
+                                );
+                            }
+                        }
+                    }
+                    shell.restore_failed_screenshot_commit(cx);
+                    if let Err(err) = result {
+                        tracing::warn!(error = %err, "screenshot save failed");
+                        sink.push_toast(
+                            crate::t!("screenshot.save_failed", error = err).into_owned(),
+                        );
+                    }
+                }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "screenshot dialog save failed");
-                sink.push_toast(
-                    crate::t!("screenshot.save_failed", error = err.to_string()).into_owned(),
-                );
-            }
-        }
+        });
     })
     .detach();
 }
@@ -798,8 +818,7 @@ pub(crate) fn execute_pin_action(
                 if let Some(ctrl) = weak_shell.upgrade() {
                     let mut shell = ctrl.borrow_mut();
                     if shell.screenshot_session_gen.load(Ordering::Acquire) == session_gen {
-                        shell.close_all_screenshot_overlays(cx);
-                        shell.restore_focus_after_screenshot(cx);
+                        shell.restore_failed_screenshot_commit(cx);
                         sink_ui.push_toast(crate::t!("screenshot.pin_failed", error = "empty screenshot crop").into_owned());
                     }
                 }
@@ -819,14 +838,14 @@ pub(crate) fn execute_pin_action(
                     if shell.screenshot_session_gen.load(Ordering::Acquire) != session_gen {
                         return;
                     }
-                    shell.close_all_screenshot_overlays(cx);
                     if !opened_ok {
-                        shell.restore_focus_after_screenshot(cx);
+                        shell.restore_failed_screenshot_commit(cx);
                         shell.runtime.push_toast(
                             crate::t!("screenshot.pin_failed", error = "sticker window failed to open").into_owned(),
                         );
                         return;
                     }
+                    shell.close_all_screenshot_overlays(cx);
                     shell.screenshot_prev_foreground = None;
                     let weak_shell = shell.weak_self.clone();
                     cx.spawn(async move |cx| {

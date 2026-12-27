@@ -251,6 +251,19 @@ impl ClipRepo<'_> {
         )
     }
 
+    /// Latest active history item by timeline recency, independent of UI filters and pin order.
+    pub fn latest_active_clip_id(&self) -> Result<Option<ClipItemId>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id FROM clip_items WHERE lifecycle_state = 'active'
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0).map(ClipItemId),
+        )
+        .optional()
+        .map_err(|err| StorageError::Database(format!("query latest active clip failed: {err}")))
+    }
+
     /// Queries lightweight list summaries filtered by tab, optional group, and optional query.
     pub fn query_summaries(
         &self,

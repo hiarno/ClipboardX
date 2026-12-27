@@ -554,6 +554,23 @@ impl ShellController {
         .detach();
     }
 
+    /// Reopens the committed selection after its requested side effect fails.
+    pub(super) fn restore_failed_screenshot_commit(&mut self, cx: &mut App) {
+        self.screenshot_commit_pending = false;
+        for overlay in &self.screenshot_overlays {
+            if overlay
+                .view
+                .update(cx, |view, cx| view.restore_failed_commit(cx))
+                && let Some(native) = overlay.native
+            {
+                self.runtime
+                    .platform
+                    .window_frame
+                    .focus_screenshot_overlay_window(native);
+            }
+        }
+    }
+
     /// Handles the terminal outcome from any per-display screenshot overlay.
     pub(crate) fn handle_screenshot_outcome(&mut self, outcome: ScreenshotOutcome, cx: &mut App) {
         if self.screenshot_commit_pending && !matches!(outcome, ScreenshotOutcome::Cancelled) {
@@ -602,20 +619,8 @@ impl ShellController {
                     self.restore_focus_after_screenshot(cx);
                 }
                 ScreenshotAction::Save => {
-                    self.close_all_screenshot_overlays(cx);
-                    let has_direct_dir = self
-                        .runtime
-                        .snapshot_config()
-                        .portable
-                        .screenshot_save_dir
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
-                    execute_save_action(&self.runtime, frame, selection, annotations, cx);
-                    if has_direct_dir {
-                        self.restore_focus_after_screenshot(cx);
-                    } else {
-                        self.screenshot_prev_foreground = None;
-                    }
+                    self.screenshot_commit_pending = true;
+                    execute_save_action(self, frame, selection, annotations, cx);
                 }
                 ScreenshotAction::Pin => {
                     self.screenshot_commit_pending = true;
@@ -632,12 +637,17 @@ impl ShellController {
     /// Pins the most recent clipboard history item as a desktop sticker using the existing
     /// `open_pin_sticker` pipeline.
     pub(crate) fn pin_latest_clipboard(&mut self, cx: &mut App) {
-        let snap = self.runtime.render_snapshot();
-        if let Some(latest) = snap.clips.first() {
-            self.open_pin_sticker(latest.id, cx);
-        } else {
-            self.runtime
-                .push_toast(crate::t!("screenshot.pin_latest_empty_toast").into_owned());
+        match self.runtime.engine.latest_active_clip_id() {
+            Ok(Some(id)) => self.open_pin_sticker(id, cx),
+            Ok(None) => self
+                .runtime
+                .push_toast(crate::t!("screenshot.pin_latest_empty_toast").into_owned()),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to resolve latest clipboard history item");
+                self.runtime.push_toast(
+                    crate::t!("screenshot.pin_failed", error = err.to_string()).into_owned(),
+                );
+            }
         }
     }
 
@@ -648,6 +658,7 @@ impl ShellController {
         use crate::shell::effect_executor::schedule_pin_sticker_window_bind;
 
         if self.pin_stickers.is_empty() {
+            self.stickers_hidden = false;
             return;
         }
         self.stickers_hidden = !self.stickers_hidden;

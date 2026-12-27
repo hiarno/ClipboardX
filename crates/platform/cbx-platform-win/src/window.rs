@@ -568,6 +568,19 @@ mod frame {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == crate::ffi::win32_hwnd::WM_NUDGE_PIN_STICKER {
+            if global_window_roles().role_of(hwnd.0 as usize) == Some(WindowRole::PinSticker)
+                && let Some(raw) = std::num::NonZeroIsize::new(hwnd.0 as isize)
+                && let Some((x, y)) = crate::ffi::win32_hwnd::sticker_nudge_origin(
+                    hwnd,
+                    wparam.0 as i32,
+                    lparam.0 as i32,
+                )
+            {
+                let _ = move_window_visual_to(NativeWindowHandle::Win32Hwnd(raw), x, y);
+            }
+            return LRESULT(0);
+        }
         if msg == WM_ENTERSIZEMOVE {
             global_window_chrome().set_main_os_size_move_active(true);
         } else if msg == WM_EXITSIZEMOVE || msg == WM_NCDESTROY {
@@ -1247,6 +1260,21 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         true
     }
 
+    fn supports_positioned_sticker_show(&self) -> bool {
+        true
+    }
+
+    fn show_positioned_sticker(
+        &self,
+        handle: NativeWindowHandle,
+        _x: f32,
+        _y: f32,
+        physical: ScreenPoint,
+    ) -> bool {
+        frame::move_window_visual_to(handle, physical.0, physical.1)
+            && crate::ffi::win32_hwnd::reveal_positioned_sticker(handle)
+    }
+
     fn configure_screenshot_overlay_window(
         &self,
         handle: NativeWindowHandle,
@@ -1265,6 +1293,10 @@ impl WindowFrameBackend for WinWindowFrameBackend {
 
     fn set_window_visible(&self, handle: NativeWindowHandle, visible: bool) -> bool {
         frame::set_window_visible(handle, visible)
+    }
+
+    fn nudge_window_by_logical_delta(&self, handle: NativeWindowHandle, dx: f32, dy: f32) -> bool {
+        crate::ffi::win32_hwnd::post_sticker_nudge(handle, dx, dy)
     }
 
     fn move_window_visual_to(
